@@ -1,3 +1,5 @@
+![WebP to MP4 程式預覽介面](assets/preview.png)
+
 # WebP to MP4 Batch Converter (H.265 / CPU)
 
 [繁體中文](#繁體中文) | [English](#english)
