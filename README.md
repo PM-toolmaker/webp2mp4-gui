@@ -27,6 +27,7 @@
   * 先輸出至 `.mp4.tmp` 暫存檔，待編碼與封裝完全成功後再原子取代目標檔案，避免中途取消或異常時破壞既有影片。
   * 目標檔已存在時提供三種策略：**覆蓋**、**檔名後綴(數字)遞增**（如 `name(1).mp4`）、**略過不轉檔**（於清單標示 `[已略過]` 且絕不誤刪來源原檔）。
   * 可選「完成後刪除原檔」。
+  * **使用刪除原檔或覆蓋模式前請先備份重要檔案。**
 * **即時預覽與四語介面**
   * 單檔轉檔時提供低負擔背景縮放的即時影格預覽，並可選「預覽固定為輸出解析度（自動調整視窗大小）」；多檔並行轉檔時自動停用預覽以釋放效能。
   * 內建 **正體中文**、**简体中文**、**English**、**日本語** 四種介面語言，首次啟動自動偵測系統語系，並可於介面即時切換免重開。
@@ -92,6 +93,7 @@ An offline desktop GUI tool for batch-converting animated WebP files into H.265 
   * Writes to a `.mp4.tmp` file first and atomically replaces the target on completion, preventing partial files or accidental loss of existing MP4s on abort/error.
   * Configurable conflict policy when the target MP4 already exists: **Overwrite**, **Append (number)** (`name(1).mp4`, `name(2).mp4`, ...), or **Skip** (marked as `[Skipped]` in the queue and never deletes the source file).
   * Optional "Delete source after conversion".
+  * Please back up important files before using the "**Delete source after conversion**" or "**Overwrite**" mode.
 * **Live Preview & Multilingual UI**
   * Asynchronous background-scaled preview during single-file conversion with an optional exact-resolution auto-resize mode (automatically disabled during parallel conversion).
   * Embedded UI translations for **Traditional Chinese**, **Simplified Chinese**, **English**, and **Japanese** with live switching and OS locale auto-detection.
