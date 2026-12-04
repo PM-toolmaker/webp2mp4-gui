@@ -68,7 +68,7 @@ pyinstaller --noconfirm --onedir --windowed --name WebP2MP4 webp2mp4_gui.py
 * `webp2mp4_autosave_queue.json`：程式關閉時自動保存尚未轉檔完成的清單，下次開啟自動還原。
 
 ### 其它事項
-本專案透過 AI 協作開發
+本工具由作者主導功能規劃、實測與迭代調整，並搭配 AI 協助撰寫程式碼。
 ---
 
 ## English
@@ -123,5 +123,4 @@ The standalone bundle will be generated in `dist/WebP2MP4/`.
 
 If you distribute binary builds bundled with `PyAV` / `libx265`, please ensure compliance with the **GPL-3.0** license terms of `x265`.
 
-### Other
-This project was developed through AI collaboration.
+**Note**: This project was designed, tested, and iteratively refined by the author with AI-assisted coding.
