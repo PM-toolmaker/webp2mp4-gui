@@ -67,6 +67,8 @@ pyinstaller --noconfirm --onedir --windowed --name WebP2MP4 webp2mp4_gui.py
 * `webp2mp4_config.json`：記憶介面語言、視窗大小位置與各項轉檔設定。
 * `webp2mp4_autosave_queue.json`：程式關閉時自動保存尚未轉檔完成的清單，下次開啟自動還原。
 
+### 其它事項
+本專案透過 AI 協作開發
 ---
 
 ## English
@@ -120,3 +122,6 @@ The standalone bundle will be generated in `dist/WebP2MP4/`.
 ### License
 
 If you distribute binary builds bundled with `PyAV` / `libx265`, please ensure compliance with the **GPL-3.0** license terms of `x265`.
+
+### Other
+This project was developed through AI collaboration.
