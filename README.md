@@ -93,6 +93,7 @@ git clone [https://github.com/PM-toolmaker/webp2mp4-gui.git](https://github.com/
 cd webp2mp4-gui
 pip install -r requirements.txt
 python webp2mp4_gui.py
+```
 
 ### Key Features
 
