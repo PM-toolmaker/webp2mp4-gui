@@ -26,7 +26,7 @@ git clone [https://github.com/PM-toolmaker/webp2mp4-gui.git](https://github.com/
 cd webp2mp4-gui
 pip install -r requirements.txt
 python webp2mp4_gui.py
-
+```
 ### 打包為 Windows 執行檔（選用）
 
 ```powershell
