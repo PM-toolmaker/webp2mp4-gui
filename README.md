@@ -10,6 +10,32 @@
 
 一套專為 Windows 設計的離線動態 WebP 批次轉 MP4（H.265 / `libx265` 純 CPU 預設畫質）桌面工具，採用 Python Tkinter 打造，內建原生 VFR 影格延遲保留、多檔並行轉檔、即時單幀預覽與四語介面。
 
+### 下載與使用（Windows 執行檔，免安裝 Python）
+
+1. 前往 **[Releases 最新版本頁面](https://github.com/PM-toolmaker/webp2mp4-gui/releases/latest)** 下載最新壓縮檔（或執行檔）。
+2. 解壓縮至任意資料夾後，直接雙擊 `WebP2MP4.exe` 即可啟動。
+
+> **注意事項**
+> * 首次執行時若 Windows Defender SmartScreen 跳出「Windows 已保護您的電腦」提示（因個人開源專案未購買商業數位簽章），點擊「**其他資訊**」→「**仍要執行**」即可；若對執行檔有疑慮，建議直接由下方原始碼執行。
+> * 啟用「**完成後刪除原檔**」或目標衝突模式設為「**覆蓋**」前，請先備份重要檔案。
+
+### 從原始碼執行（開發者）
+
+```bash
+git clone [https://github.com/PM-toolmaker/webp2mp4-gui.git](https://github.com/PM-toolmaker/webp2mp4-gui.git)
+cd webp2mp4-gui
+pip install -r requirements.txt
+python webp2mp4_gui.py
+
+### 打包為 Windows 執行檔（選用）
+
+```powershell
+pip install pyinstaller
+pyinstaller --noconfirm --onedir --windowed --name WebP2MP4 webp2mp4_gui.py
+```
+
+打包產物會輸出至 `dist/WebP2MP4/` 資料夾。
+
 ### 主要功能
 
 * **原生 VFR 與 CFR 輸出**
@@ -37,31 +63,6 @@
 * **作業系統**：Windows 10 / 11（亦可在 macOS / Linux 執行，原生拖放功能為 Windows 專屬）
 * **Python**：3.10 或以上版本（需包含內建 `tkinter`）
 
-### 安裝與執行
-
-1. 複製或下載本儲存庫：
-   ```bash
-   git clone https://github.com/PM-toolmaker/webp2mp4-gui.git
-   cd webp2mp4-gui
-   ```
-2. 安裝相依套件：
-   ```bash
-   pip install -r requirements.txt
-   ```
-3. 啟動程式：
-   ```bash
-   python webp2mp4_gui.py
-   ```
-
-### 打包為 Windows 執行檔（選用）
-
-```powershell
-pip install pyinstaller
-pyinstaller --noconfirm --onedir --windowed --name WebP2MP4 webp2mp4_gui.py
-```
-
-打包產物會輸出至 `dist/WebP2MP4/` 資料夾。
-
 ### 產生之本機設定檔
 
 程式執行期間會於同目錄下自動讀寫以下兩個本機檔案（已列入 `.gitignore`）：
@@ -75,6 +76,23 @@ pyinstaller --noconfirm --onedir --windowed --name WebP2MP4 webp2mp4_gui.py
 ## English
 
 An offline desktop GUI tool for batch-converting animated WebP files into H.265 MP4 videos (`libx265` CPU encoding with default quality), built with Python and Tkinter. Features native VFR timing preservation, multi-file parallel conversion, live frame preview, and a 4-language UI.
+
+### Download & Usage (Windows Standalone — No Python Required)
+
+1. Go to the **[Latest Release](https://github.com/PM-toolmaker/webp2mp4-gui/releases/latest)** page and download the latest Windows package.
+2. Extract the archive and run `WebP2MP4.exe`.
+
+> **Notes**
+> * On first launch, Windows Defender SmartScreen may display a warning because this open-source build is not commercially code-signed. Click **More info** → **Run anyway**, or run directly from source below.
+> * Please back up important files before enabling **Delete source after conversion** or **Overwrite** mode.
+
+### Run from Source
+
+```bash
+git clone [https://github.com/PM-toolmaker/webp2mp4-gui.git](https://github.com/PM-toolmaker/webp2mp4-gui.git)
+cd webp2mp4-gui
+pip install -r requirements.txt
+python webp2mp4_gui.py
 
 ### Key Features
 
@@ -102,15 +120,6 @@ An offline desktop GUI tool for batch-converting animated WebP files into H.265 
 
 * **OS**: Windows 10 / 11 (native drag-and-drop uses Win32 APIs; core UI also runs on macOS / Linux)
 * **Python**: 3.10+ (with `tkinter`)
-
-### Installation & Usage
-
-```bash
-git clone https://github.com/PM-toolmaker/webp2mp4-gui.git
-cd webp2mp4-gui
-pip install -r requirements.txt
-python webp2mp4_gui.py
-```
 
 ### Building a Windows Executable (Optional)
 
