@@ -19,6 +19,8 @@ from tkinter import filedialog, font as tkfont, messagebox, scrolledtext, ttk
 import av
 from PIL import Image, ImageSequence, ImageTk
 
+APP_VERSION = "v1.0.1"
+
 PREVIEW_MAX_CACHE = (3840, 2160)
 PREVIEW_MAX_FPS = 30  # 待機動畫預覽最高更新率（30 Hz）
 CONV_PREVIEW_MAX_FPS = 12  # 轉檔中預覽推送上限（12 Hz，降低對編碼效能的影響）
@@ -37,6 +39,8 @@ CONCURRENCY_OPTIONS = ("1", "2", "3", "4")
 DEFAULT_CONCURRENCY = 1
 CONFLICT_KEYS = ("overwrite", "rename", "skip")
 DEFAULT_CONFLICT_POLICY = "overwrite"
+DEFAULT_AVG_BITRATE_KBPS = 2000
+MAX_AVG_BITRATE_KBPS = 1000000
 
 # 內嵌多語介面設定
 LANGUAGE_OPTIONS = [
@@ -56,7 +60,7 @@ LANG_FONT_CANDIDATES = {
 
 TRANSLATIONS: dict[str, dict[str, str]] = {
     "zh_TW": {
-        "app_title": "WebP 批次轉 MP4 (H.265 / CPU)",
+        "app_title": "WebP 批次轉 MP4 {version} (H.265 / CPU)",
         "preset_ultrafast": "最快 (ultrafast)",
         "preset_veryfast": "極快 (veryfast)",
         "preset_fast": "快速 (fast)",
@@ -79,6 +83,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "btn_stop": "中斷",
         "lbl_preset": "編碼速度:",
         "lbl_concurrency": "同時轉檔:",
+        "chk_avg_bitrate": "平均bitrate",
         "lbl_scale": "輸出比例:",
         "chk_delete": "完成後刪除原檔",
         "lbl_conflict": "目標檔已存在:",
@@ -89,8 +94,10 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "chk_preview": "顯示即時預覽 (最新轉檔影格)",
         "lbl_language": "語言:",
         "chk_exact_preview": "↳ 預覽固定為輸出解析度 (自動調整視窗大小)",
+        "chk_upscale_preview": "↳ 允許放大",
         "lbl_file_prog": "目前檔案:",
         "lbl_overall_prog": "整體進度:",
+        "prog_eta_fmt": "{pct}% | 剩餘約 {eta}",
         "btn_save_queue": "💾 儲存清單",
         "btn_load_queue": "📂 讀取清單",
         "btn_clear_done": "✔ 清除已完成",
@@ -123,6 +130,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "msg_queue_empty_start": "待轉檔清單是空的, 請先選擇目標路徑或拖放 .webp 檔案/資料夾.",
         "msg_all_done_reconvert": "清單中的所有檔案都已轉檔完成, 是否要全部重新轉檔?",
         "msg_invalid_fps": "輸出 FPS 必須是正整數 (例如 24, 30, 60).",
+        "msg_invalid_bitrate": "平均bitrate 必須是 1 ~ 1000000 的正整數 (單位: k, 例如 1500, 2000).",
         "msg_batch_done": "批次轉檔結束!\n成功: {success} / {total}",
         "msg_batch_done_skip": "批次轉檔結束!\n成功: {success} / 略過: {skipped} / 共: {total}",
         "dir_dropped_files": "[已拖放 {count} 個 WebP 檔案]",
@@ -158,6 +166,9 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "log_cannot_reorder_started": "  [提示] 所選項目已開始或完成轉檔, 無法重新排序.",
         "log_reorder_skip_note": " (已固定正在轉檔中/已完成項目)",
         "log_reordered": "  [重新排序] 已調整 {count} 個待轉檔項目順序{skip_note}",
+        "log_cannot_remove_processing": "  [提示] 正在轉檔中的項目無法移除.",
+        "log_remove_skip_processing_note": " (保留正在轉檔中項目)",
+        "log_removed_during_run": "  [移除項目] 已自清單移除 {count} 個項目{skip_note}",
         "log_saved_queue": "  [儲存清單] 已儲存 {count} 個檔案與預讀資訊至: {path}",
         "log_miss_note_paren": " (略過 {count} 個不存在的檔案)",
         "log_loaded_queue": "  [讀取清單] 已載入 {count} 個檔案{miss_note}: {path}",
@@ -169,9 +180,11 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "log_added_to_batch": "  [新增佇列] 已加入 {count} 個檔案接續轉檔{dup_note} (本次批次共 {total} 個)",
         "log_added_after_end": "  [提示] 原轉檔批次已結束或中斷, 新增的 {count} 個檔案已加入清單尾端{dup_note}, 請按\"開始\"繼續.",
         "log_added_after_done": "  [新增檔案] 已保留已完成清單, 並加入 {count} 個新檔案至清單尾端{dup_note}, 請按\"開始\"繼續轉檔.",
+        "log_added_to_queue": "  [新增檔案] 已加入 {count} 個新檔案至清單尾端{dup_note} (清單共 {total} 個)",
         "log_toggle_delete": "  [設定變更] 完成後刪除原檔已{status}",
         "log_toggle_preview": "  [設定變更] 即時預覽已{status}",
         "log_toggle_exact": "  [設定變更] 預覽固定輸出解析度並調整視窗已{status}",
+        "log_toggle_upscale": "  [設定變更] 允許放大已{status}",
         "log_paused": "  [已暫停] 等待使用者繼續...",
         "log_resumed": "  [繼續轉檔]",
         "log_stopping": "  [中斷中] 正在停止並清理未完成檔案...",
@@ -200,7 +213,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "log_batch_finished_skip": "\n全部處理完成! 成功 {success} / 略過 {skipped} / 共 {total} 個檔案.",
     },
     "zh_CN": {
-        "app_title": "WebP 批量转 MP4 (H.265 / CPU)",
+        "app_title": "WebP 批量转 MP4 {version} (H.265 / CPU)",
         "preset_ultrafast": "最快 (ultrafast)",
         "preset_veryfast": "极快 (veryfast)",
         "preset_fast": "快速 (fast)",
@@ -223,6 +236,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "btn_stop": "中断",
         "lbl_preset": "编码速度:",
         "lbl_concurrency": "同时转码:",
+        "chk_avg_bitrate": "平均bitrate",
         "lbl_scale": "输出比例:",
         "chk_delete": "完成后删除原文件",
         "lbl_conflict": "目标文件已存在:",
@@ -233,8 +247,10 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "chk_preview": "显示实时预览 (最新转码帧)",
         "lbl_language": "语言:",
         "chk_exact_preview": "↳ 预览固定为输出分辨率 (自动调整窗口大小)",
+        "chk_upscale_preview": "↳ 允许放大",
         "lbl_file_prog": "当前文件:",
         "lbl_overall_prog": "总体进度:",
+        "prog_eta_fmt": "{pct}% | 剩余约 {eta}",
         "btn_save_queue": "💾 保存列表",
         "btn_load_queue": "📂 读取列表",
         "btn_clear_done": "✔ 清除已完成",
@@ -267,6 +283,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "msg_queue_empty_start": "待转码列表为空, 请先选择目标路径或拖放 .webp 文件/文件夹.",
         "msg_all_done_reconvert": "列表中的所有文件都已转码完成, 是否要全部重新转码?",
         "msg_invalid_fps": "输出 FPS 必须是正整数 (例如 24, 30, 60).",
+        "msg_invalid_bitrate": "平均bitrate 必须是 1 ~ 1000000 的正整数 (单位: k, 例如 1500, 2000).",
         "msg_batch_done": "批量转码结束!\n成功: {success} / {total}",
         "msg_batch_done_skip": "批量转码结束!\n成功: {success} / 跳过: {skipped} / 共: {total}",
         "dir_dropped_files": "[已拖放 {count} 个 WebP 文件]",
@@ -302,6 +319,9 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "log_cannot_reorder_started": "  [提示] 所选项目已开始或完成转码, 无法重新排序.",
         "log_reorder_skip_note": " (已固定正在转码中/已完成项目)",
         "log_reordered": "  [重新排序] 已调整 {count} 个待转码项目顺序{skip_note}",
+        "log_cannot_remove_processing": "  [提示] 正在转码中的项目无法移除.",
+        "log_remove_skip_processing_note": " (保留正在转码中项目)",
+        "log_removed_during_run": "  [移除项目] 已从列表移除 {count} 个项目{skip_note}",
         "log_saved_queue": "  [保存列表] 已保存 {count} 个文件与预读信息至: {path}",
         "log_miss_note_paren": " (跳过 {count} 个不存在的文件)",
         "log_loaded_queue": "  [读取列表] 已载入 {count} 个文件{miss_note}: {path}",
@@ -313,9 +333,11 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "log_added_to_batch": "  [新增队列] 已加入 {count} 个文件接续转码{dup_note} (本次批次共 {total} 个)",
         "log_added_after_end": "  [提示] 原转码批次已结束或中断, 新增的 {count} 个文件已加入列表尾端{dup_note}, 请按\"开始\"继续.",
         "log_added_after_done": "  [新增文件] 已保留已完成列表, 并加入 {count} 个新文件至列表尾端{dup_note}, 请按\"开始\"继续转码.",
+        "log_added_to_queue": "  [新增文件] 已加入 {count} 个新文件至列表尾端{dup_note} (列表共 {total} 个)",
         "log_toggle_delete": "  [设置变更] 完成后删除原文件已{status}",
         "log_toggle_preview": "  [设置变更] 实时预览已{status}",
         "log_toggle_exact": "  [设置变更] 预览固定输出分辨率并调整窗口已{status}",
+        "log_toggle_upscale": "  [设置变更] 允许放大已{status}",
         "log_paused": "  [已暂停] 等待用户继续...",
         "log_resumed": "  [继续转码]",
         "log_stopping": "  [中断中] 正在停止并清理未完成文件...",
@@ -344,7 +366,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "log_batch_finished_skip": "\n全部处理完成! 成功 {success} / 跳过 {skipped} / 共 {total} 个文件.",
     },
     "en": {
-        "app_title": "WebP to MP4 Batch Converter (H.265 / CPU)",
+        "app_title": "WebP to MP4 Batch Converter {version} (H.265 / CPU)",
         "preset_ultrafast": "Ultra Fast (ultrafast)",
         "preset_veryfast": "Very Fast (veryfast)",
         "preset_fast": "Fast (fast)",
@@ -367,6 +389,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "btn_stop": "Stop",
         "lbl_preset": "Speed:",
         "lbl_concurrency": "Parallel:",
+        "chk_avg_bitrate": "Avg bitrate",
         "lbl_scale": "Output Scale:",
         "chk_delete": "Delete source after conversion",
         "lbl_conflict": "If exists:",
@@ -377,8 +400,10 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "chk_preview": "Live preview (latest frame)",
         "lbl_language": "Language:",
         "chk_exact_preview": "↳ Match output resolution (auto-resize window)",
+        "chk_upscale_preview": "↳ Allow upscale",
         "lbl_file_prog": "Current File:",
         "lbl_overall_prog": "Overall:",
+        "prog_eta_fmt": "{pct}% | ETA {eta}",
         "btn_save_queue": "💾 Save List",
         "btn_load_queue": "📂 Load List",
         "btn_clear_done": "✔ Clear Done",
@@ -411,6 +436,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "msg_queue_empty_start": "The file queue is empty. Please choose a path or drag and drop .webp files/folders.",
         "msg_all_done_reconvert": "All files in the list are already converted. Convert all again?",
         "msg_invalid_fps": "Output FPS must be a positive integer (e.g. 24, 30, 60).",
+        "msg_invalid_bitrate": "Avg bitrate must be an integer between 1 and 1000000 (unit: k, e.g. 1500, 2000).",
         "msg_batch_done": "Batch conversion finished!\nSucceeded: {success} / {total}",
         "msg_batch_done_skip": "Batch conversion finished!\nSucceeded: {success} / Skipped: {skipped} / Total: {total}",
         "dir_dropped_files": "[Dropped {count} WebP files]",
@@ -446,6 +472,9 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "log_cannot_reorder_started": "  [Info] Selected item(s) already started or finished and cannot be reordered.",
         "log_reorder_skip_note": " (processing/done items kept pinned)",
         "log_reordered": "  [Reorder] Moved {count} pending item(s){skip_note}",
+        "log_cannot_remove_processing": "  [Info] Item(s) currently converting cannot be removed.",
+        "log_remove_skip_processing_note": " (kept currently converting item(s))",
+        "log_removed_during_run": "  [Queue Removed] Removed {count} item(s) from list{skip_note}",
         "log_saved_queue": "  [Save List] Saved {count} item(s) with metadata to: {path}",
         "log_miss_note_paren": " (skipped {count} missing file(s))",
         "log_loaded_queue": "  [Load List] Loaded {count} file(s){miss_note}: {path}",
@@ -457,9 +486,11 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "log_added_to_batch": "  [Queue Added] Appended {count} file(s) to active batch{dup_note} (batch total: {total})",
         "log_added_after_end": "  [Info] Previous batch ended or stopped. Added {count} file(s) to end of list{dup_note}; click \"Start\" to continue.",
         "log_added_after_done": "  [Files Added] Kept completed items and appended {count} new file(s){dup_note}; click \"Start\" to convert.",
+        "log_added_to_queue": "  [Files Added] Appended {count} new file(s) to queue{dup_note} (total: {total})",
         "log_toggle_delete": "  [Setting] Delete source after conversion: {status}",
         "log_toggle_preview": "  [Setting] Live preview: {status}",
         "log_toggle_exact": "  [Setting] Match output resolution & resize window: {status}",
+        "log_toggle_upscale": "  [Setting] Allow upscale: {status}",
         "log_paused": "  [Paused] Waiting to resume...",
         "log_resumed": "  [Resumed]",
         "log_stopping": "  [Stopping] Aborting and cleaning up incomplete file...",
@@ -488,7 +519,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "log_batch_finished_skip": "\nAll done! Succeeded: {success} / Skipped: {skipped} / Total: {total}.",
     },
     "ja": {
-        "app_title": "WebP 一括 MP4 変換 (H.265 / CPU)",
+        "app_title": "WebP 一括 MP4 変換 {version} (H.265 / CPU)",
         "preset_ultrafast": "最速 (ultrafast)",
         "preset_veryfast": "超高速 (veryfast)",
         "preset_fast": "高速 (fast)",
@@ -511,6 +542,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "btn_stop": "中止",
         "lbl_preset": "変換速度:",
         "lbl_concurrency": "同時変換:",
+        "chk_avg_bitrate": "平均bitrate",
         "lbl_scale": "出力比率:",
         "chk_delete": "完了後に元ファイルを削除",
         "lbl_conflict": "既存ファイル:",
@@ -521,8 +553,10 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "chk_preview": "リアルタイムプレビュー (最新フレーム)",
         "lbl_language": "言語:",
         "chk_exact_preview": "↳ 出力解像度で固定表示 (ウィンドウ自動調整)",
+        "chk_upscale_preview": "↳ 拡大を許可",
         "lbl_file_prog": "現在ファイル:",
         "lbl_overall_prog": "全体の進捗:",
+        "prog_eta_fmt": "{pct}% | 残り約 {eta}",
         "btn_save_queue": "💾 リスト保存",
         "btn_load_queue": "📂 リスト読込",
         "btn_clear_done": "✔ 完了を消去",
@@ -555,6 +589,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "msg_queue_empty_start": "変換リストが空です. パスを選択するか .webp ファイル/フォルダをドロップしてください.",
         "msg_all_done_reconvert": "リスト内のすべてのファイルは変換済みです. すべて再変換しますか?",
         "msg_invalid_fps": "出力 FPS には正の整数を入力してください (例: 24, 30, 60).",
+        "msg_invalid_bitrate": "平均bitrate は 1 ~ 1000000 の正の整数を入力してください (単位: k, 例: 1500, 2000).",
         "msg_batch_done": "一括変換が完了しました!\n成功: {success} / {total}",
         "msg_batch_done_skip": "一括変換が完了しました!\n成功: {success} / スキップ: {skipped} / 計 {total} 件",
         "dir_dropped_files": "[{count} 件の WebP ファイルをドロップ]",
@@ -590,6 +625,9 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "log_cannot_reorder_started": "  [情報] 選択項目は変換開始済みまたは完了済みのため並び替えできません.",
         "log_reorder_skip_note": " (変換中/完了済みの項目は固定)",
         "log_reordered": "  [並び替え] 待機中の {count} 件の順番を変更しました{skip_note}",
+        "log_cannot_remove_processing": "  [情報] 変換中の項目は削除できません.",
+        "log_remove_skip_processing_note": " (変換中の項目は保持)",
+        "log_removed_during_run": "  [リスト削除] リストから {count} 件を削除しました{skip_note}",
         "log_saved_queue": "  [リスト保存] {count} 件と事前情報を保存しました: {path}",
         "log_miss_note_paren": " (存在しない {count} 件をスキップ)",
         "log_loaded_queue": "  [リスト読込] {count} 件を読み込みました{miss_note}: {path}",
@@ -601,9 +639,11 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "log_added_to_batch": "  [キュー追加] {count} 件を変換キューに追加しました{dup_note} (今回計 {total} 件)",
         "log_added_after_end": "  [情報] 元の変換は終了または中止されました. {count} 件を末尾に追加しました{dup_note}, \"開始\"を押して続行してください.",
         "log_added_after_done": "  [ファイル追加] 完了済みリストを保持し {count} 件を末尾に追加しました{dup_note}, \"開始\"を押して変換してください.",
+        "log_added_to_queue": "  [ファイル追加] {count} 件をリスト末尾に追加しました{dup_note} (計 {total} 件)",
         "log_toggle_delete": "  [設定変更] 完了後に元ファイルを削除: {status}",
         "log_toggle_preview": "  [設定変更] リアルタイムプレビュー: {status}",
         "log_toggle_exact": "  [設定変更] 出力解像度固定とウィンドウ調整: {status}",
+        "log_toggle_upscale": "  [設定変更] 拡大を許可: {status}",
         "log_paused": "  [一時停止] 再開を待っています...",
         "log_resumed": "  [変換再開]",
         "log_stopping": "  [中止中] 停止して未完了ファイルを削除しています...",
@@ -686,9 +726,53 @@ QUEUE_STATUS_STYLE = {
 }
 QUEUE_ROW_BG = ("#ffffff", "#f5f7fa")  # 雙列檔案卡片交替底色
 
-# Windows 拖放常數
+# Windows 原生拖放與 GDI 預覽常數
+WM_SIZE = 0x0005
+WM_PAINT = 0x000F
+WM_ERASEBKGND = 0x0014
+WM_NCHITTEST = 0x0084
+WM_ENTERSIZEMOVE = 0x0231
+WM_EXITSIZEMOVE = 0x0232
 WM_DROPFILES = 0x0233
 GWLP_WNDPROC = -4
+GWL_STYLE = -16
+WS_CHILD = 0x40000000
+WS_CLIPSIBLINGS = 0x04000000
+WS_CLIPCHILDREN = 0x02000000
+SW_HIDE = 0
+SW_SHOWNOACTIVATE = 4
+SWP_NOZORDER = 0x0004
+SWP_NOACTIVATE = 0x0010
+SWP_NOCOPYBITS = 0x0100
+HTTRANSPARENT = -1
+BI_RGB = 0
+DIB_RGB_COLORS = 0
+SRCCOPY = 0x00CC0020
+COLORONCOLOR = 3
+HALFTONE = 4
+
+# Direct2D 1.0 原生 GPU 預覽常數（純 ctypes COM，免額外套件）
+DXGI_FORMAT_UNKNOWN = 0
+DXGI_FORMAT_B8G8R8A8_UNORM = 87
+D2D1_FACTORY_TYPE_SINGLE_THREADED = 0
+D2D1_ALPHA_MODE_UNKNOWN = 0
+D2D1_ALPHA_MODE_IGNORE = 3
+D2D1_RENDER_TARGET_TYPE_DEFAULT = 0
+D2D1_RENDER_TARGET_USAGE_NONE = 0
+D2D1_FEATURE_LEVEL_DEFAULT = 0
+D2D1_PRESENT_OPTIONS_NONE = 0
+D2D1_PRESENT_OPTIONS_IMMEDIATELY = 2
+D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR = 0
+D2D1_BITMAP_INTERPOLATION_MODE_LINEAR = 1
+D2DERR_RECREATE_TARGET = 0x8899000C
+
+# Windows 行程／執行緒優先權常數（轉檔期間自動讓路給前景與背景程式）
+NORMAL_PRIORITY_CLASS = 0x00000020
+IDLE_PRIORITY_CLASS = 0x00000040
+BELOW_NORMAL_PRIORITY_CLASS = 0x00004000
+THREAD_PRIORITY_NORMAL = 0
+THREAD_PRIORITY_ABOVE_NORMAL = 1
+THREAD_PRIORITY_ERROR_RETURN = 0x7FFFFFFF
 
 
 def get_config_path() -> Path:
@@ -718,6 +802,100 @@ def enable_windows_dpi_awareness():
       pass
 
 
+class WindowsPriorityGuard:
+  """轉檔期間自動降低 Windows 行程優先權並維持 UI 主執行緒順暢，結束後自動還原"""
+
+  def __init__(self):
+    self._active = False
+    self._lock = threading.Lock()
+    self._kernel32 = None
+    self._saved_proc_class: int | None = None
+    self._saved_ui_thread_prio: int | None = None
+
+    if sys.platform != "win32":
+      return
+
+    try:
+      k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+      k32.GetCurrentProcess.argtypes = []
+      k32.GetCurrentProcess.restype = wintypes.HANDLE
+      k32.GetPriorityClass.argtypes = [wintypes.HANDLE]
+      k32.GetPriorityClass.restype = wintypes.DWORD
+      k32.SetPriorityClass.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+      k32.SetPriorityClass.restype = wintypes.BOOL
+      k32.GetCurrentThread.argtypes = []
+      k32.GetCurrentThread.restype = wintypes.HANDLE
+      k32.GetThreadPriority.argtypes = [wintypes.HANDLE]
+      k32.GetThreadPriority.restype = ctypes.c_int
+      k32.SetThreadPriority.argtypes = [wintypes.HANDLE, ctypes.c_int]
+      k32.SetThreadPriority.restype = wintypes.BOOL
+      self._kernel32 = k32
+    except Exception:
+      self._kernel32 = None
+
+  def enter_conversion(self):
+    """主執行緒呼叫：降低行程優先權至 BELOW_NORMAL，同時略微提升 UI 主執行緒避免介面卡頓"""
+    k32 = self._kernel32
+    if k32 is None:
+      return
+    with self._lock:
+      if self._active:
+        return
+      try:
+        h_proc = k32.GetCurrentProcess()
+        cur_class = int(k32.GetPriorityClass(h_proc))
+        if cur_class and cur_class not in (
+            IDLE_PRIORITY_CLASS,
+            BELOW_NORMAL_PRIORITY_CLASS,
+        ):
+          if k32.SetPriorityClass(h_proc, BELOW_NORMAL_PRIORITY_CLASS):
+            self._saved_proc_class = cur_class
+
+        if threading.current_thread() is threading.main_thread():
+          h_thread = k32.GetCurrentThread()
+          cur_prio = int(k32.GetThreadPriority(h_thread))
+          if (
+              cur_prio != THREAD_PRIORITY_ERROR_RETURN
+              and cur_prio < THREAD_PRIORITY_ABOVE_NORMAL
+          ):
+            if k32.SetThreadPriority(h_thread, THREAD_PRIORITY_ABOVE_NORMAL):
+              self._saved_ui_thread_prio = cur_prio
+
+        self._active = True
+      except Exception:
+        pass
+
+  def leave_conversion(self):
+    """還原行程優先權（於主執行緒呼叫時同步還原 UI 主執行緒優先權）"""
+    k32 = self._kernel32
+    if k32 is None:
+      return
+    with self._lock:
+      if not self._active:
+        return
+      try:
+        if self._saved_proc_class is not None:
+          h_proc = k32.GetCurrentProcess()
+          k32.SetPriorityClass(h_proc, self._saved_proc_class)
+          self._saved_proc_class = None
+
+        if (
+            self._saved_ui_thread_prio is not None
+            and threading.current_thread() is threading.main_thread()
+        ):
+          h_thread = k32.GetCurrentThread()
+          k32.SetThreadPriority(h_thread, self._saved_ui_thread_prio)
+          self._saved_ui_thread_prio = None
+
+        if (
+            self._saved_proc_class is None
+            and self._saved_ui_thread_prio is None
+        ):
+          self._active = False
+      except Exception:
+        pass
+
+
 def resolve_ui_font_family(root: tk.Misc, lang: str = DEFAULT_LANGUAGE) -> str:
   """依語系選擇系統統一的介面字型，確保所有元件與資訊視窗字型一致"""
   candidates = LANG_FONT_CANDIDATES.get(
@@ -745,6 +923,94 @@ def truncate_filename_middle(name: str, max_chars: int = 44) -> str:
   return f"{name[:keep_head]}...{name[-keep_tail:]}"
 
 
+def compute_preview_display_size(
+    src_w: int,
+    src_h: int,
+    canvas_w: int,
+    canvas_h: int,
+    exact: bool,
+    exact_target: tuple[int, int] | None,
+    allow_upscale: bool,
+) -> tuple[int, int]:
+  """依預覽模式計算最終顯示像素尺寸（等比例縮放，不變形、不裁切）"""
+  if exact:
+    if exact_target is not None:
+      return max(1, int(exact_target[0])), max(1, int(exact_target[1]))
+    return max(1, int(src_w)), max(1, int(src_h))
+
+  if src_w <= 0 or src_h <= 0:
+    return 1, 1
+
+  max_w = min(PREVIEW_MAX_CACHE[0], max(1, int(canvas_w)))
+  max_h = min(PREVIEW_MAX_CACHE[1], max(1, int(canvas_h)))
+
+  if allow_upscale or src_w > max_w or src_h > max_h:
+    scale = min(max_w / src_w, max_h / src_h)
+    return max(1, int(round(src_w * scale))), max(1, int(round(src_h * scale)))
+
+  return int(src_w), int(src_h)
+
+
+def compute_hover_tip_position(
+    x_root: int,
+    y_root: int,
+    tip_w: int,
+    tip_h: int,
+    screen_w: int,
+    screen_h: int,
+) -> tuple[int, int]:
+  """計算跟隨游標的浮動路徑列座標（避開游標本身，並於主螢幕範圍內防溢出邊界）"""
+  tx = x_root + 14
+  ty = y_root + 18
+
+  if screen_w > 0 and 0 <= x_root < screen_w:
+    if tx + tip_w > screen_w - 6:
+      tx = max(4, screen_w - tip_w - 6)
+
+  if screen_h > 0 and 0 <= y_root < screen_h:
+    if ty + tip_h > screen_h - 6:
+      ty = max(4, y_root - tip_h - 12)
+
+  return int(tx), int(ty)
+
+
+def compute_drag_autoscroll(
+    y: int, lb_height: int, edge_zone: int = 24
+) -> tuple[int, int]:
+  """依拖拉游標相對清單 Y 座標計算自動捲動量與間隔：(step_units, delay_ms)。
+  - 接近邊界內側時以單列緩慢微調捲動
+  - 超出清單邊界越遠，捲動步進與更新頻率越快
+  """
+  if lb_height <= 0:
+    return 0, 0
+
+  eff_zone = max(8, min(int(edge_zone), lb_height // 4))
+  if y < eff_zone:
+    direction = -1
+    dist_from_inner = eff_zone - y
+  elif y > lb_height - eff_zone:
+    direction = 1
+    dist_from_inner = y - (lb_height - eff_zone)
+  else:
+    return 0, 0
+
+  overshoot = max(0, dist_from_inner - eff_zone)
+  if overshoot == 0:
+    ratio = min(1.0, max(0.0, dist_from_inner / float(eff_zone)))
+    delay_ms = int(round(90 - 45 * ratio))
+    return direction * 1, delay_ms
+
+  if overshoot <= 20:
+    return direction * 2, 38
+  if overshoot <= 50:
+    return direction * 4, 32
+  if overshoot <= 95:
+    return direction * 6, 26
+  if overshoot <= 150:
+    return direction * 10, 22
+  return direction * 16, 20
+
+
 def format_fps(fps: float | int) -> str:
   """將 FPS 格式化為簡潔字串（整數不帶小數點，其餘保留 1 位小數）"""
   val = float(fps)
@@ -760,12 +1026,99 @@ def format_proc_fps(fps: float, lang: str = DEFAULT_LANGUAGE) -> str:
   return tr(lang, "proc_fps_fmt", fps=fps_num)
 
 
+def format_eta(seconds: float | None) -> str:
+  """將估算剩餘秒數格式化為 MM:SS 或 HH:MM:SS（未穩定或無效時回傳 --:--）"""
+  if seconds is None or seconds < 0:
+    return "--:--"
+  total_sec = max(0, int(round(seconds)))
+  hours, rem = divmod(total_sec, 3600)
+  minutes, secs = divmod(rem, 60)
+  if hours > 0:
+    return f"{hours:02d}:{minutes:02d}:{secs:02d}"
+  return f"{minutes:02d}:{secs:02d}"
+
+
+def estimate_webp_pixel_work(
+    meta_raw: tuple[int | None, int | None, int] | None,
+    frame_durations: list[int] | None,
+    info_text: str = "",
+    scale_pct: int = 100,
+) -> float | None:
+  """依預讀解析度、縮放比例與總幀數估算單檔轉檔像素工作量（寬 x 高 x 總幀數）"""
+  src_w: int | None = None
+  src_h: int | None = None
+  if meta_raw is not None and meta_raw[0] and meta_raw[1]:
+    src_w = int(meta_raw[0])
+    src_h = int(meta_raw[1])
+  elif info_text:
+    first_part = info_text.split(" | ", 1)[0].strip()
+    if "x" in first_part:
+      parts = first_part.split("x", 1)
+      if parts[0].isdigit() and parts[1].isdigit():
+        w_val, h_val = int(parts[0]), int(parts[1])
+        if w_val > 0 and h_val > 0:
+          src_w, src_h = w_val, h_val
+
+  if not src_w or not src_h:
+    return None
+
+  base_w = (src_w // 2) * 2
+  base_h = (src_h // 2) * 2
+  if scale_pct == 100:
+    dst_w = max(2, base_w)
+    dst_h = max(2, base_h)
+  else:
+    sf = scale_pct / 100.0
+    dst_w = max(2, (int(round(base_w * sf)) // 2) * 2)
+    dst_h = max(2, (int(round(base_h * sf)) // 2) * 2)
+
+  n_frames = len(frame_durations) if (frame_durations and len(frame_durations) > 1) else 1
+  return float(dst_w * dst_h * n_frames)
+
+
 def fps_to_rate(fps: float | int) -> Fraction:
   """將 FPS 轉為 PyAV 編碼器相容的精確 Fraction（自動對齊相近整數並限制合理範圍）"""
   val = max(0.1, min(240.0, float(fps)))
   if abs(val - round(val)) < 0.05 and round(val) >= 1:
     return Fraction(int(round(val)), 1)
   return Fraction(max(1, int(round(val * 10))), 10)
+
+
+def compute_libx265_thread_params(
+    worker_count: int = 1, total_cores: int | None = None
+) -> tuple[int, int]:
+  """依 CPU 邏輯核心數與同時轉檔數切分 libx265 執行緒池，並保留系統核心避免多檔並行過度訂閱"""
+  cores = max(
+      1, int(total_cores if total_cores is not None else (os.cpu_count() or 4))
+  )
+  workers = max(1, int(worker_count))
+  reserve = 2 if cores >= 6 else (1 if cores >= 3 else 0)
+  usable_cores = max(1, cores - reserve)
+  pool_threads = max(1, usable_cores // workers)
+  frame_threads = 1 if pool_threads <= 2 else min(3, pool_threads)
+  return pool_threads, frame_threads
+
+
+def build_libx265_rate_control(
+    preset_key: str,
+    avg_bitrate_kbps: int | None,
+    worker_count: int = 1,
+    total_cores: int | None = None,
+) -> tuple[int | None, dict[str, str]]:
+  """組裝 libx265 編碼選項；自動切分執行緒池並保留系統核心，啟用平均 bitrate 時套用 -b:v / -maxrate(=N) / -bufsize(=2N)"""
+  pool_threads, frame_threads = compute_libx265_thread_params(
+      worker_count=worker_count, total_cores=total_cores
+  )
+  opts: dict[str, str] = {
+      "preset": preset_key,
+      "x265-params": f"pools={pool_threads}:frame-threads={frame_threads}",
+  }
+  if avg_bitrate_kbps is not None and avg_bitrate_kbps > 0:
+    bitrate_bps = int(avg_bitrate_kbps) * 1000
+    opts["maxrate"] = str(bitrate_bps)
+    opts["bufsize"] = str(bitrate_bps * 2)
+    return bitrate_bps, opts
+  return None, opts
 
 
 def parse_webp_riff_info(
@@ -1025,11 +1378,12 @@ def read_webp_metadata(
 
 
 class WindowsDropHelper:
-  """純 ctypes 實作 Windows 原生拖放檔案與資料夾（透過安全佇列輪詢，避免在 WNDPROC 中重入 Tcl/Tk 導致崩潰）"""
+  """純 ctypes 實作 Windows 原生拖放與視窗縮放事件掛鉤（絕不在 WNDPROC 中重入 Tcl/Tk）"""
 
-  def __init__(self, widget: tk.Misc, callback):
+  def __init__(self, widget: tk.Misc, callback, on_sizemove_change=None):
     self.widget = widget
     self.callback = callback
+    self._on_sizemove_change = on_sizemove_change
     self._drop_queue: queue.Queue[list[str]] = queue.Queue()
     self._old_wndproc = None
     self._new_wndproc = None
@@ -1123,6 +1477,20 @@ class WindowsDropHelper:
           except Exception:
             pass
           return 0
+        if msg == WM_ENTERSIZEMOVE:
+          cb = self._on_sizemove_change
+          if cb is not None:
+            try:
+              cb(True)
+            except Exception:
+              pass
+        elif msg == WM_EXITSIZEMOVE:
+          cb = self._on_sizemove_change
+          if cb is not None:
+            try:
+              cb(False)
+            except Exception:
+              pass
         return user32.CallWindowProcW(
             self._old_wndproc, h, msg, wparam, lparam
         )
@@ -1171,8 +1539,1118 @@ class WindowsDropHelper:
       self._old_wndproc = None
 
 
+
+class _GUID(ctypes.Structure):
+  _fields_ = [
+      ("Data1", ctypes.c_uint32),
+      ("Data2", ctypes.c_uint16),
+      ("Data3", ctypes.c_uint16),
+      ("Data4", ctypes.c_ubyte * 8),
+  ]
+
+
+class _D2D1_PIXEL_FORMAT(ctypes.Structure):
+  _fields_ = [
+      ("format", ctypes.c_uint32),
+      ("alphaMode", ctypes.c_uint32),
+  ]
+
+
+class _D2D1_RENDER_TARGET_PROPERTIES(ctypes.Structure):
+  _fields_ = [
+      ("type", ctypes.c_uint32),
+      ("pixelFormat", _D2D1_PIXEL_FORMAT),
+      ("dpiX", ctypes.c_float),
+      ("dpiY", ctypes.c_float),
+      ("usage", ctypes.c_uint32),
+      ("minLevel", ctypes.c_uint32),
+  ]
+
+
+class _D2D1_SIZE_U(ctypes.Structure):
+  _fields_ = [
+      ("width", ctypes.c_uint32),
+      ("height", ctypes.c_uint32),
+  ]
+
+
+class _D2D1_HWND_RENDER_TARGET_PROPERTIES(ctypes.Structure):
+  _fields_ = [
+      ("hwnd", wintypes.HWND),
+      ("pixelSize", _D2D1_SIZE_U),
+      ("presentOptions", ctypes.c_uint32),
+  ]
+
+
+class _D2D1_BITMAP_PROPERTIES(ctypes.Structure):
+  _fields_ = [
+      ("pixelFormat", _D2D1_PIXEL_FORMAT),
+      ("dpiX", ctypes.c_float),
+      ("dpiY", ctypes.c_float),
+  ]
+
+
+class _D2D1_RECT_F(ctypes.Structure):
+  _fields_ = [
+      ("left", ctypes.c_float),
+      ("top", ctypes.c_float),
+      ("right", ctypes.c_float),
+      ("bottom", ctypes.c_float),
+  ]
+
+
+class _D2D1_COLOR_F(ctypes.Structure):
+  _fields_ = [
+      ("r", ctypes.c_float),
+      ("g", ctypes.c_float),
+      ("b", ctypes.c_float),
+      ("a", ctypes.c_float),
+  ]
+
+
+class _BITMAPINFOHEADER(ctypes.Structure):
+  _fields_ = [
+      ("biSize", ctypes.c_uint32),
+      ("biWidth", ctypes.c_int32),
+      ("biHeight", ctypes.c_int32),
+      ("biPlanes", ctypes.c_uint16),
+      ("biBitCount", ctypes.c_uint16),
+      ("biCompression", ctypes.c_uint32),
+      ("biSizeImage", ctypes.c_uint32),
+      ("biXPelsPerMeter", ctypes.c_int32),
+      ("biYPelsPerMeter", ctypes.c_int32),
+      ("biClrUsed", ctypes.c_uint32),
+      ("biClrImportant", ctypes.c_uint32),
+  ]
+
+
+class _BITMAPINFO(ctypes.Structure):
+  _fields_ = [
+      ("bmiHeader", _BITMAPINFOHEADER),
+      ("bmiColors", ctypes.c_uint32 * 1),
+  ]
+
+
+class _PAINTSTRUCT(ctypes.Structure):
+  _fields_ = [
+      ("hdc", wintypes.HDC),
+      ("fErase", wintypes.BOOL),
+      ("rcPaint", wintypes.RECT),
+      ("fRestore", wintypes.BOOL),
+      ("fIncUpdate", wintypes.BOOL),
+      ("rgbReserved", ctypes.c_byte * 32),
+  ]
+
+
+class Win32PreviewSurface:
+  """純 ctypes Windows 原生預覽繪圖表面（Direct2D GPU 優先，失敗自動無縫回退 Win32 GDI）"""
+
+  def __init__(self, parent_canvas: tk.Canvas):
+    self.parent_canvas = parent_canvas
+    self.enabled = False
+    self.backend = "Tkinter"
+
+    self._user32 = None
+    self._gdi32 = None
+    self._d2d1 = None
+    self._set_wnd_proc = None
+    self._parent_hwnd = None
+    self._child_hwnd = None
+    self._parent_old_wndproc = None
+    self._child_old_wndproc = None
+    self._parent_wndproc = None
+    self._child_wndproc = None
+    self._orig_parent_style = None
+
+    # Direct2D COM 狀態與預編譯函式原型
+    self._d2d_active = False
+    self._d2d_factory = None
+    self._d2d_rt = None
+    self._d2d_rt_size = (0, 0)
+    self._d2d_bitmap = None
+    self._d2d_bmp_size = (0, 0)
+    self._d2d_bitmap_dirty = False
+    self._d2d_bg_color = _D2D1_COLOR_F(240 / 255.0, 240 / 255.0, 240 / 255.0, 1.0)
+    self._fn_release = None
+    self._fn_create_hwnd_rt = None
+    self._fn_create_bitmap = None
+    self._fn_draw_bitmap = None
+    self._fn_clear = None
+    self._fn_begin_draw = None
+    self._fn_end_draw = None
+    self._fn_set_dpi = None
+    self._fn_resize = None
+    self._fn_copy_from_mem = None
+
+    # Win32 GDI 雙緩衝備援狀態（Direct2D 不可用或裝置異常時即時接手）
+    self._bg_brush = None
+    self._back_dc = None
+    self._back_bmp = None
+    self._back_old_bmp = None
+    self._back_w = 0
+    self._back_h = 0
+
+    self._visible = False
+    self._client_w = 0
+    self._client_h = 0
+    self._in_sizemove = False
+    self._in_sash_resize = False
+    self._force_fast = False
+
+    self._dib_bytes: bytes | None = None
+    self._src_w = 0
+    self._src_h = 0
+    self._exact = False
+    self._exact_target: tuple[int, int] | None = None
+    self._upscale = False
+    self._bmi = _BITMAPINFO()
+    self._bmi.bmiHeader.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
+    self._bmi.bmiHeader.biPlanes = 1
+    self._bmi.bmiHeader.biBitCount = 32
+    self._bmi.bmiHeader.biCompression = BI_RGB
+
+    if sys.platform != "win32":
+      return
+
+    try:
+      self.parent_canvas.update_idletasks()
+      parent_hwnd = self.parent_canvas.winfo_id()
+      if not parent_hwnd:
+        return
+
+      user32 = ctypes.WinDLL("user32", use_last_error=True)
+      gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
+      self._user32 = user32
+      self._gdi32 = gdi32
+      self._parent_hwnd = parent_hwnd
+
+      is_64bit = sys.maxsize > 2**32
+      LRESULT = ctypes.c_ssize_t if is_64bit else ctypes.c_long
+      WNDPROC = ctypes.WINFUNCTYPE(
+          LRESULT,
+          wintypes.HWND,
+          wintypes.UINT,
+          wintypes.WPARAM,
+          wintypes.LPARAM,
+      )
+
+      user32.CreateWindowExW.argtypes = [
+          wintypes.DWORD,
+          wintypes.LPCWSTR,
+          wintypes.LPCWSTR,
+          wintypes.DWORD,
+          ctypes.c_int,
+          ctypes.c_int,
+          ctypes.c_int,
+          ctypes.c_int,
+          wintypes.HWND,
+          ctypes.c_void_p,
+          ctypes.c_void_p,
+          ctypes.c_void_p,
+      ]
+      user32.CreateWindowExW.restype = wintypes.HWND
+
+      user32.DestroyWindow.argtypes = [wintypes.HWND]
+      user32.DestroyWindow.restype = wintypes.BOOL
+
+      user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+      user32.ShowWindow.restype = wintypes.BOOL
+
+      user32.SetWindowPos.argtypes = [
+          wintypes.HWND,
+          wintypes.HWND,
+          ctypes.c_int,
+          ctypes.c_int,
+          ctypes.c_int,
+          ctypes.c_int,
+          wintypes.UINT,
+      ]
+      user32.SetWindowPos.restype = wintypes.BOOL
+
+      user32.GetClientRect.argtypes = [
+          wintypes.HWND,
+          ctypes.POINTER(wintypes.RECT),
+      ]
+      user32.GetClientRect.restype = wintypes.BOOL
+
+      user32.InvalidateRect.argtypes = [
+          wintypes.HWND,
+          ctypes.c_void_p,
+          wintypes.BOOL,
+      ]
+      user32.InvalidateRect.restype = wintypes.BOOL
+
+      user32.ValidateRect.argtypes = [wintypes.HWND, ctypes.c_void_p]
+      user32.ValidateRect.restype = wintypes.BOOL
+
+      user32.UpdateWindow.argtypes = [wintypes.HWND]
+      user32.UpdateWindow.restype = wintypes.BOOL
+
+      user32.BeginPaint.argtypes = [
+          wintypes.HWND,
+          ctypes.POINTER(_PAINTSTRUCT),
+      ]
+      user32.BeginPaint.restype = wintypes.HDC
+
+      user32.EndPaint.argtypes = [
+          wintypes.HWND,
+          ctypes.POINTER(_PAINTSTRUCT),
+      ]
+      user32.EndPaint.restype = wintypes.BOOL
+
+      user32.FillRect.argtypes = [
+          wintypes.HDC,
+          ctypes.POINTER(wintypes.RECT),
+          wintypes.HBRUSH,
+      ]
+      user32.FillRect.restype = ctypes.c_int
+
+      user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+      user32.GetWindowLongW.restype = ctypes.c_long
+
+      user32.SetWindowLongW.argtypes = [
+          wintypes.HWND,
+          ctypes.c_int,
+          ctypes.c_long,
+      ]
+      user32.SetWindowLongW.restype = ctypes.c_long
+
+      if is_64bit:
+        set_wnd_proc = user32.SetWindowLongPtrW
+        set_wnd_proc.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_void_p]
+        set_wnd_proc.restype = ctypes.c_void_p
+      else:
+        set_wnd_proc = user32.SetWindowLongW
+      self._set_wnd_proc = set_wnd_proc
+
+      user32.CallWindowProcW.argtypes = [
+          ctypes.c_void_p,
+          wintypes.HWND,
+          wintypes.UINT,
+          wintypes.WPARAM,
+          wintypes.LPARAM,
+      ]
+      user32.CallWindowProcW.restype = LRESULT
+
+      gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
+      gdi32.CreateCompatibleDC.restype = wintypes.HDC
+
+      gdi32.DeleteDC.argtypes = [wintypes.HDC]
+      gdi32.DeleteDC.restype = wintypes.BOOL
+
+      gdi32.CreateCompatibleBitmap.argtypes = [
+          wintypes.HDC,
+          ctypes.c_int,
+          ctypes.c_int,
+      ]
+      gdi32.CreateCompatibleBitmap.restype = wintypes.HBITMAP
+
+      gdi32.SelectObject.argtypes = [wintypes.HDC, wintypes.HGDIOBJ]
+      gdi32.SelectObject.restype = wintypes.HGDIOBJ
+
+      gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+      gdi32.DeleteObject.restype = wintypes.BOOL
+
+      gdi32.CreateSolidBrush.argtypes = [wintypes.COLORREF]
+      gdi32.CreateSolidBrush.restype = wintypes.HBRUSH
+
+      gdi32.SetStretchBltMode.argtypes = [wintypes.HDC, ctypes.c_int]
+      gdi32.SetStretchBltMode.restype = ctypes.c_int
+
+      gdi32.SetBrushOrgEx.argtypes = [
+          wintypes.HDC,
+          ctypes.c_int,
+          ctypes.c_int,
+          ctypes.c_void_p,
+      ]
+      gdi32.SetBrushOrgEx.restype = wintypes.BOOL
+
+      gdi32.StretchDIBits.argtypes = [
+          wintypes.HDC,
+          ctypes.c_int,
+          ctypes.c_int,
+          ctypes.c_int,
+          ctypes.c_int,
+          ctypes.c_int,
+          ctypes.c_int,
+          ctypes.c_int,
+          ctypes.c_int,
+          ctypes.c_char_p,
+          ctypes.POINTER(_BITMAPINFO),
+          wintypes.UINT,
+          wintypes.DWORD,
+      ]
+      gdi32.StretchDIBits.restype = ctypes.c_int
+
+      gdi32.BitBlt.argtypes = [
+          wintypes.HDC,
+          ctypes.c_int,
+          ctypes.c_int,
+          ctypes.c_int,
+          ctypes.c_int,
+          wintypes.HDC,
+          ctypes.c_int,
+          ctypes.c_int,
+          wintypes.DWORD,
+      ]
+      gdi32.BitBlt.restype = wintypes.BOOL
+
+      # 讀取 Tkinter Canvas 背景色，同步建立 Direct2D 背景色與 GDI 備援筆刷
+      r8, g8, b8 = 240, 240, 240
+      try:
+        bg_name = self.parent_canvas.cget("bg")
+        r16, g16, b16 = self.parent_canvas.winfo_rgb(bg_name)
+        r8, g8, b8 = (r16 >> 8), (g16 >> 8), (b16 >> 8)
+      except Exception:
+        pass
+      colorref = r8 | (g8 << 8) | (b8 << 16)
+      self._bg_brush = gdi32.CreateSolidBrush(colorref)
+      self._d2d_bg_color = _D2D1_COLOR_F(
+          r8 / 255.0, g8 / 255.0, b8 / 255.0, 1.0
+      )
+
+      # 為父層 Canvas 加上 WS_CLIPCHILDREN，避免 Tk DisplayCanvas 蓋過原生子視窗
+      orig_style = user32.GetWindowLongW(parent_hwnd, GWL_STYLE)
+      self._orig_parent_style = orig_style
+      if not (orig_style & WS_CLIPCHILDREN):
+        user32.SetWindowLongW(
+            parent_hwnd, GWL_STYLE, orig_style | WS_CLIPCHILDREN
+        )
+
+      rc = wintypes.RECT()
+      if user32.GetClientRect(parent_hwnd, ctypes.byref(rc)):
+        self._client_w = max(0, rc.right - rc.left)
+        self._client_h = max(0, rc.bottom - rc.top)
+
+      child_hwnd = user32.CreateWindowExW(
+          0,
+          "STATIC",
+          "",
+          WS_CHILD | WS_CLIPSIBLINGS,
+          0,
+          0,
+          max(1, self._client_w),
+          max(1, self._client_h),
+          parent_hwnd,
+          None,
+          None,
+          None,
+      )
+      if not child_hwnd:
+        self.cleanup()
+        return
+      self._child_hwnd = child_hwnd
+
+      # 優先初始化 Direct2D GPU 渲染管線；失敗時自動靜默回退 Win32 GDI
+      if self._init_d2d():
+        self._d2d_active = True
+        self.backend = "Direct2D"
+      else:
+        self._d2d_active = False
+        self.backend = "GDI"
+
+      def _child_proc(h, msg, wparam, lparam):
+        if msg == WM_NCHITTEST:
+          # 讓滑鼠點擊穿透至父層 Tkinter Canvas，維持點選外部取消清單選取的行為
+          return HTTRANSPARENT
+        if msg == WM_ERASEBKGND:
+          return 1
+        if msg == WM_PAINT:
+          if self._d2d_active:
+            if self._render_d2d(h):
+              return 0
+          self._handle_paint_gdi(h)
+          return 0
+        if self._child_old_wndproc:
+          return user32.CallWindowProcW(
+              self._child_old_wndproc, h, msg, wparam, lparam
+          )
+        return 0
+
+      def _parent_proc(h, msg, wparam, lparam):
+        if msg == WM_ERASEBKGND and self._visible and self._dib_bytes is not None:
+          return 1
+        if msg == WM_SIZE and self._child_hwnd:
+          cw = lparam & 0xFFFF
+          ch = (lparam >> 16) & 0xFFFF
+          if cw != self._client_w or ch != self._client_h:
+            self._client_w = cw
+            self._client_h = ch
+            self._in_sash_resize = True
+            user32.SetWindowPos(
+                self._child_hwnd,
+                None,
+                0,
+                0,
+                max(1, cw),
+                max(1, ch),
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS,
+            )
+            if self._d2d_active and self._d2d_rt and cw > 0 and ch > 0:
+              self._resize_d2d_rt(cw, ch)
+            if self._visible and self._dib_bytes is not None:
+              user32.InvalidateRect(self._child_hwnd, None, False)
+        if self._parent_old_wndproc:
+          return user32.CallWindowProcW(
+              self._parent_old_wndproc, h, msg, wparam, lparam
+          )
+        return 0
+
+      self._child_wndproc = WNDPROC(_child_proc)
+      self._child_old_wndproc = set_wnd_proc(
+          child_hwnd,
+          GWLP_WNDPROC,
+          ctypes.cast(self._child_wndproc, ctypes.c_void_p).value,
+      )
+
+      self._parent_wndproc = WNDPROC(_parent_proc)
+      self._parent_old_wndproc = set_wnd_proc(
+          parent_hwnd,
+          GWLP_WNDPROC,
+          ctypes.cast(self._parent_wndproc, ctypes.c_void_p).value,
+      )
+      self.enabled = True
+    except Exception:
+      self.cleanup()
+
+  # ----------------- Direct2D COM 輔助與 GPU 渲染管線 -----------------
+  def _com_fn(self, obj_ptr: int, vtbl_index: int, proto):
+    vtbl_addr = ctypes.cast(
+        ctypes.c_void_p(obj_ptr), ctypes.POINTER(ctypes.c_void_p)
+    )[0]
+    fn_addr = ctypes.cast(
+        ctypes.c_void_p(vtbl_addr), ctypes.POINTER(ctypes.c_void_p)
+    )[vtbl_index]
+    return proto(fn_addr)
+
+  def _com_release(self, obj_ptr: int | None):
+    if obj_ptr and self._fn_release is not None:
+      try:
+        self._com_fn(obj_ptr, 2, self._fn_release)(obj_ptr)
+      except Exception:
+        pass
+
+  def _init_d2d(self) -> bool:
+    """初始化 Direct2D Factory 與 HwndRenderTarget；任何失敗皆清理並回傳 False 回退 GDI"""
+    try:
+      d2d1 = ctypes.WinDLL("d2d1", use_last_error=True)
+      self._d2d1 = d2d1
+
+      d2d1.D2D1CreateFactory.argtypes = [
+          ctypes.c_uint32,
+          ctypes.POINTER(_GUID),
+          ctypes.c_void_p,
+          ctypes.POINTER(ctypes.c_void_p),
+      ]
+      d2d1.D2D1CreateFactory.restype = ctypes.c_int32
+
+      # 預先建立所有 Direct2D COM vtable 函式原型（繪圖熱迴圈零動態建型別）
+      self._fn_release = ctypes.WINFUNCTYPE(ctypes.c_uint32, ctypes.c_void_p)
+      self._fn_create_hwnd_rt = ctypes.WINFUNCTYPE(
+          ctypes.c_int32,
+          ctypes.c_void_p,
+          ctypes.POINTER(_D2D1_RENDER_TARGET_PROPERTIES),
+          ctypes.POINTER(_D2D1_HWND_RENDER_TARGET_PROPERTIES),
+          ctypes.POINTER(ctypes.c_void_p),
+      )
+      self._fn_create_bitmap = ctypes.WINFUNCTYPE(
+          ctypes.c_int32,
+          ctypes.c_void_p,
+          ctypes.c_uint64,
+          ctypes.c_char_p,
+          ctypes.c_uint32,
+          ctypes.POINTER(_D2D1_BITMAP_PROPERTIES),
+          ctypes.POINTER(ctypes.c_void_p),
+      )
+      self._fn_draw_bitmap = ctypes.WINFUNCTYPE(
+          None,
+          ctypes.c_void_p,
+          ctypes.c_void_p,
+          ctypes.POINTER(_D2D1_RECT_F),
+          ctypes.c_float,
+          ctypes.c_uint32,
+          ctypes.POINTER(_D2D1_RECT_F),
+      )
+      self._fn_clear = ctypes.WINFUNCTYPE(
+          None, ctypes.c_void_p, ctypes.POINTER(_D2D1_COLOR_F)
+      )
+      self._fn_begin_draw = ctypes.WINFUNCTYPE(None, ctypes.c_void_p)
+      self._fn_end_draw = ctypes.WINFUNCTYPE(
+          ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p
+      )
+      self._fn_set_dpi = ctypes.WINFUNCTYPE(
+          None, ctypes.c_void_p, ctypes.c_float, ctypes.c_float
+      )
+      self._fn_resize = ctypes.WINFUNCTYPE(
+          ctypes.c_int32, ctypes.c_void_p, ctypes.POINTER(_D2D1_SIZE_U)
+      )
+      self._fn_copy_from_mem = ctypes.WINFUNCTYPE(
+          ctypes.c_int32,
+          ctypes.c_void_p,
+          ctypes.c_void_p,
+          ctypes.c_char_p,
+          ctypes.c_uint32,
+      )
+
+      # IID_ID2D1Factory = {06152247-6f50-465a-9245-118bfd3b6007}
+      iid_factory = _GUID(
+          0x06152247,
+          0x6F50,
+          0x465A,
+          (ctypes.c_ubyte * 8)(0x92, 0x45, 0x11, 0x8B, 0xFD, 0x3B, 0x60, 0x07),
+      )
+      factory_ptr = ctypes.c_void_p()
+      hr = d2d1.D2D1CreateFactory(
+          D2D1_FACTORY_TYPE_SINGLE_THREADED,
+          ctypes.byref(iid_factory),
+          None,
+          ctypes.byref(factory_ptr),
+      )
+      if hr < 0 or not factory_ptr.value:
+        return False
+      self._d2d_factory = factory_ptr.value
+
+      init_w = max(1, self._client_w)
+      init_h = max(1, self._client_h)
+      if not self._create_d2d_render_target(init_w, init_h):
+        self._release_d2d_all()
+        return False
+      return True
+    except Exception:
+      self._release_d2d_all()
+      return False
+
+  def _create_d2d_render_target(self, cw: int, ch: int) -> bool:
+    if not self._d2d_factory or not self._child_hwnd:
+      return False
+    self._release_d2d_device_resources()
+
+    w = max(1, int(cw))
+    h = max(1, int(ch))
+    create_rt = self._com_fn(self._d2d_factory, 14, self._fn_create_hwnd_rt)
+
+    # 優先使用 IMMEDIATELY 避免拖曳縮放時阻塞於 VSync（由 Windows DWM 合成防撕裂）
+    attempts = (
+        (
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+            D2D1_ALPHA_MODE_IGNORE,
+            D2D1_PRESENT_OPTIONS_IMMEDIATELY,
+        ),
+        (
+            DXGI_FORMAT_UNKNOWN,
+            D2D1_ALPHA_MODE_UNKNOWN,
+            D2D1_PRESENT_OPTIONS_IMMEDIATELY,
+        ),
+        (
+            DXGI_FORMAT_UNKNOWN,
+            D2D1_ALPHA_MODE_UNKNOWN,
+            D2D1_PRESENT_OPTIONS_NONE,
+        ),
+    )
+    for fmt, alpha_mode, present_opt in attempts:
+      rt_props = _D2D1_RENDER_TARGET_PROPERTIES(
+          type=D2D1_RENDER_TARGET_TYPE_DEFAULT,
+          pixelFormat=_D2D1_PIXEL_FORMAT(format=fmt, alphaMode=alpha_mode),
+          dpiX=96.0,
+          dpiY=96.0,
+          usage=D2D1_RENDER_TARGET_USAGE_NONE,
+          minLevel=D2D1_FEATURE_LEVEL_DEFAULT,
+      )
+      hwnd_props = _D2D1_HWND_RENDER_TARGET_PROPERTIES(
+          hwnd=self._child_hwnd,
+          pixelSize=_D2D1_SIZE_U(width=w, height=h),
+          presentOptions=present_opt,
+      )
+      rt_ptr = ctypes.c_void_p()
+      hr = create_rt(
+          self._d2d_factory,
+          ctypes.byref(rt_props),
+          ctypes.byref(hwnd_props),
+          ctypes.byref(rt_ptr),
+      )
+      if hr >= 0 and rt_ptr.value:
+        self._d2d_rt = rt_ptr.value
+        self._d2d_rt_size = (w, h)
+        # 強制 96 DPI 使座標系統 1 DIP == 1 實體像素，避免高 DPI 螢幕重複縮放
+        try:
+          self._com_fn(self._d2d_rt, 51, self._fn_set_dpi)(
+              self._d2d_rt, 96.0, 96.0
+          )
+        except Exception:
+          pass
+        self._d2d_bitmap_dirty = True
+        return True
+    return False
+
+  def _release_d2d_bitmap(self):
+    if self._d2d_bitmap:
+      self._com_release(self._d2d_bitmap)
+      self._d2d_bitmap = None
+    self._d2d_bmp_size = (0, 0)
+    self._d2d_bitmap_dirty = True
+
+  def _release_d2d_device_resources(self):
+    self._release_d2d_bitmap()
+    if self._d2d_rt:
+      self._com_release(self._d2d_rt)
+      self._d2d_rt = None
+    self._d2d_rt_size = (0, 0)
+
+  def _release_d2d_all(self):
+    self._release_d2d_device_resources()
+    if self._d2d_factory:
+      self._com_release(self._d2d_factory)
+      self._d2d_factory = None
+    self._d2d_active = False
+
+  def _disable_d2d_fallback_to_gdi(self):
+    """Direct2D 遇到不可恢復錯誤時安全釋放 COM 資源並即時切換至 Win32 GDI 備援"""
+    self._release_d2d_all()
+    self._d2d_active = False
+    self.backend = "GDI"
+
+  def _resize_d2d_rt(self, cw: int, ch: int) -> bool:
+    if not self._d2d_rt or cw <= 0 or ch <= 0:
+      return False
+    if (cw, ch) == self._d2d_rt_size:
+      return True
+    try:
+      sz = _D2D1_SIZE_U(width=int(cw), height=int(ch))
+      hr = self._com_fn(self._d2d_rt, 58, self._fn_resize)(
+          self._d2d_rt, ctypes.byref(sz)
+      )
+      if hr >= 0:
+        self._d2d_rt_size = (int(cw), int(ch))
+        return True
+      if (hr & 0xFFFFFFFF) == D2DERR_RECREATE_TARGET:
+        self._release_d2d_device_resources()
+        return False
+      self._disable_d2d_fallback_to_gdi()
+      return False
+    except Exception:
+      self._disable_d2d_fallback_to_gdi()
+      return False
+
+  def _sync_d2d_bitmap(self, dib_bytes: bytes, src_w: int, src_h: int) -> int:
+    """確保最新影格已上傳 GPU VRAM；解析度未變時原地 CopyFromMemory，拖曳縮放期間零上傳"""
+    if not self._d2d_rt:
+      return -1
+    pitch = src_w * 4
+    if self._d2d_bitmap and self._d2d_bmp_size == (src_w, src_h):
+      if not self._d2d_bitmap_dirty:
+        return 0
+      hr = self._com_fn(self._d2d_bitmap, 10, self._fn_copy_from_mem)(
+          self._d2d_bitmap, None, dib_bytes, pitch
+      )
+      if hr >= 0:
+        self._d2d_bitmap_dirty = False
+        return 0
+      self._release_d2d_bitmap()
+      if (hr & 0xFFFFFFFF) == D2DERR_RECREATE_TARGET:
+        return hr
+
+    self._release_d2d_bitmap()
+    size_u64 = (int(src_w) & 0xFFFFFFFF) | ((int(src_h) & 0xFFFFFFFF) << 32)
+    bmp_props = _D2D1_BITMAP_PROPERTIES(
+        pixelFormat=_D2D1_PIXEL_FORMAT(
+            format=DXGI_FORMAT_B8G8R8A8_UNORM,
+            alphaMode=D2D1_ALPHA_MODE_IGNORE,
+        ),
+        dpiX=96.0,
+        dpiY=96.0,
+    )
+    bmp_ptr = ctypes.c_void_p()
+    hr = self._com_fn(self._d2d_rt, 4, self._fn_create_bitmap)(
+        self._d2d_rt,
+        size_u64,
+        dib_bytes,
+        pitch,
+        ctypes.byref(bmp_props),
+        ctypes.byref(bmp_ptr),
+    )
+    if hr < 0 or not bmp_ptr.value:
+      return hr if hr < 0 else -1
+    self._d2d_bitmap = bmp_ptr.value
+    self._d2d_bmp_size = (src_w, src_h)
+    self._d2d_bitmap_dirty = False
+    return 0
+
+  def _render_d2d(self, hwnd, _allow_recreate: bool = True) -> bool:
+    """純 Direct2D GPU 繪製：不呼叫任何 Tcl/Tk；失敗時自動清理並回傳 False 交由 GDI 立即補繪"""
+    user32 = self._user32
+    if user32 is None or not self._d2d_active:
+      return False
+    try:
+      rc = wintypes.RECT()
+      if not user32.GetClientRect(hwnd, ctypes.byref(rc)):
+        return False
+      cw = rc.right - rc.left
+      ch = rc.bottom - rc.top
+      if cw <= 0 or ch <= 0:
+        user32.ValidateRect(hwnd, None)
+        return True
+
+      if not self._d2d_rt:
+        if not self._create_d2d_render_target(cw, ch):
+          self._disable_d2d_fallback_to_gdi()
+          return False
+      elif (cw, ch) != self._d2d_rt_size:
+        if not self._resize_d2d_rt(cw, ch):
+          if not self._d2d_active:
+            return False
+          if _allow_recreate and self._create_d2d_render_target(cw, ch):
+            return self._render_d2d(hwnd, _allow_recreate=False)
+          self._disable_d2d_fallback_to_gdi()
+          return False
+
+      dib_bytes = self._dib_bytes
+      src_w = self._src_w
+      src_h = self._src_h
+      if dib_bytes is not None and src_w > 0 and src_h > 0:
+        hr_bmp = self._sync_d2d_bitmap(dib_bytes, src_w, src_h)
+        if hr_bmp < 0:
+          if (
+              (hr_bmp & 0xFFFFFFFF) == D2DERR_RECREATE_TARGET
+              and _allow_recreate
+          ):
+            self._release_d2d_device_resources()
+            return self._render_d2d(hwnd, _allow_recreate=False)
+          self._disable_d2d_fallback_to_gdi()
+          return False
+
+      rt = self._d2d_rt
+      self._com_fn(rt, 48, self._fn_begin_draw)(rt)
+      self._com_fn(rt, 47, self._fn_clear)(rt, ctypes.byref(self._d2d_bg_color))
+
+      if self._d2d_bitmap and dib_bytes is not None and src_w > 0 and src_h > 0:
+        tw, th = compute_preview_display_size(
+            src_w,
+            src_h,
+            cw,
+            ch,
+            self._exact,
+            self._exact_target,
+            self._upscale,
+        )
+        dx = (cw - tw) // 2
+        dy = (ch - th) // 2
+        dest_rect = _D2D1_RECT_F(
+            float(dx), float(dy), float(dx + tw), float(dy + th)
+        )
+        interp = (
+            D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR
+            if (tw == src_w and th == src_h)
+            else D2D1_BITMAP_INTERPOLATION_MODE_LINEAR
+        )
+        self._com_fn(rt, 26, self._fn_draw_bitmap)(
+            rt,
+            self._d2d_bitmap,
+            ctypes.byref(dest_rect),
+            1.0,
+            interp,
+            None,
+        )
+
+      hr_end = self._com_fn(rt, 49, self._fn_end_draw)(rt, None, None)
+      if hr_end < 0:
+        if (hr_end & 0xFFFFFFFF) == D2DERR_RECREATE_TARGET and _allow_recreate:
+          self._release_d2d_device_resources()
+          return self._render_d2d(hwnd, _allow_recreate=False)
+        self._disable_d2d_fallback_to_gdi()
+        return False
+
+      user32.ValidateRect(hwnd, None)
+      return True
+    except Exception:
+      self._disable_d2d_fallback_to_gdi()
+      return False
+
+  # ----------------- Win32 GDI 雙緩衝備援管線 -----------------
+  def _release_backbuffer(self):
+    gdi32 = self._gdi32
+    if gdi32 is None:
+      return
+    if self._back_dc and self._back_old_bmp:
+      try:
+        gdi32.SelectObject(self._back_dc, self._back_old_bmp)
+      except Exception:
+        pass
+      self._back_old_bmp = None
+    if self._back_bmp:
+      try:
+        gdi32.DeleteObject(self._back_bmp)
+      except Exception:
+        pass
+      self._back_bmp = None
+    if self._back_dc:
+      try:
+        gdi32.DeleteDC(self._back_dc)
+      except Exception:
+        pass
+      self._back_dc = None
+    self._back_w = 0
+    self._back_h = 0
+
+  def _ensure_backbuffer(self, hdc, cw: int, ch: int) -> bool:
+    """維護 128px 分桶大小的雙緩衝離屏點陣圖，縮放過程中大幅減少 GDI 物件重建"""
+    gdi32 = self._gdi32
+    if gdi32 is None or cw <= 0 or ch <= 0:
+      return False
+    need_alloc = (
+        not self._back_dc
+        or not self._back_bmp
+        or cw > self._back_w
+        or ch > self._back_h
+        or (self._back_w - cw) > 384
+        or (self._back_h - ch) > 384
+    )
+    if not need_alloc:
+      return True
+
+    alloc_w = ((cw + 127) // 128) * 128
+    alloc_h = ((ch + 127) // 128) * 128
+    if not self._back_dc:
+      self._back_dc = gdi32.CreateCompatibleDC(hdc)
+      if not self._back_dc:
+        return False
+    elif self._back_old_bmp:
+      gdi32.SelectObject(self._back_dc, self._back_old_bmp)
+      self._back_old_bmp = None
+
+    if self._back_bmp:
+      gdi32.DeleteObject(self._back_bmp)
+      self._back_bmp = None
+
+    bmp = gdi32.CreateCompatibleBitmap(hdc, alloc_w, alloc_h)
+    if not bmp:
+      self._back_w = 0
+      self._back_h = 0
+      return False
+
+    self._back_old_bmp = gdi32.SelectObject(self._back_dc, bmp)
+    self._back_bmp = bmp
+    self._back_w = alloc_w
+    self._back_h = alloc_h
+    return True
+
+  def _handle_paint_gdi(self, hwnd):
+    """純 Win32 GDI 雙緩衝備援繪製：不呼叫任何 Tcl/Tk，確保零閃爍與極速縮放"""
+    user32 = self._user32
+    gdi32 = self._gdi32
+    if user32 is None or gdi32 is None:
+      return
+
+    ps = _PAINTSTRUCT()
+    hdc = user32.BeginPaint(hwnd, ctypes.byref(ps))
+    if not hdc:
+      return
+    try:
+      rc = wintypes.RECT()
+      if not user32.GetClientRect(hwnd, ctypes.byref(rc)):
+        return
+      cw = rc.right - rc.left
+      ch = rc.bottom - rc.top
+      if cw <= 0 or ch <= 0:
+        return
+
+      dib_bytes = self._dib_bytes
+      src_w = self._src_w
+      src_h = self._src_h
+      use_back = self._ensure_backbuffer(hdc, cw, ch)
+      target_dc = self._back_dc if use_back else hdc
+
+      if self._bg_brush:
+        user32.FillRect(target_dc, ctypes.byref(rc), self._bg_brush)
+
+      if dib_bytes is not None and src_w > 0 and src_h > 0:
+        tw, th = compute_preview_display_size(
+            src_w,
+            src_h,
+            cw,
+            ch,
+            self._exact,
+            self._exact_target,
+            self._upscale,
+        )
+        dx = (cw - tw) // 2
+        dy = (ch - th) // 2
+
+        fast_mode = (
+            self._in_sizemove
+            or self._in_sash_resize
+            or self._force_fast
+            or (tw == src_w and th == src_h)
+        )
+        if fast_mode:
+          gdi32.SetStretchBltMode(target_dc, COLORONCOLOR)
+        else:
+          gdi32.SetStretchBltMode(target_dc, HALFTONE)
+          gdi32.SetBrushOrgEx(target_dc, 0, 0, None)
+
+        self._bmi.bmiHeader.biWidth = src_w
+        self._bmi.bmiHeader.biHeight = -src_h  # Top-down DIB，免上下翻轉
+        self._bmi.bmiHeader.biSizeImage = len(dib_bytes)
+        gdi32.StretchDIBits(
+            target_dc,
+            dx,
+            dy,
+            tw,
+            th,
+            0,
+            0,
+            src_w,
+            src_h,
+            dib_bytes,
+            ctypes.byref(self._bmi),
+            DIB_RGB_COLORS,
+            SRCCOPY,
+        )
+
+      if use_back:
+        gdi32.BitBlt(hdc, 0, 0, cw, ch, self._back_dc, 0, 0, SRCCOPY)
+    finally:
+      user32.EndPaint(hwnd, ctypes.byref(ps))
+
+  # ----------------- 對外生命週期控制介面 -----------------
+  def set_sizemove(self, active: bool):
+    """由頂層視窗 WM_ENTERSIZEMOVE / WM_EXITSIZEMOVE 呼叫（純 Python + Win32，無 Tcl 呼叫）"""
+    if not self.enabled:
+      return
+    self._in_sizemove = bool(active)
+    if not active:
+      self._in_sash_resize = False
+      if (
+          not self._d2d_active
+          and self._visible
+          and self._dib_bytes is not None
+          and self._child_hwnd
+      ):
+        self._user32.InvalidateRect(self._child_hwnd, None, False)
+
+  def set_frame(
+      self,
+      dib_bytes: bytes,
+      src_w: int,
+      src_h: int,
+      exact: bool,
+      exact_target: tuple[int, int] | None,
+      upscale: bool,
+      fast: bool = False,
+  ):
+    """主執行緒限定：更新原始 32-bit BGRX 影格緩衝並以 Direct2D（或備援 GDI）立即重繪"""
+    if not self.enabled or not self._child_hwnd:
+      return
+    self._dib_bytes = dib_bytes
+    self._src_w = int(src_w)
+    self._src_h = int(src_h)
+    self._exact = bool(exact)
+    self._exact_target = exact_target
+    self._upscale = bool(upscale)
+    self._force_fast = bool(fast)
+    self._d2d_bitmap_dirty = True
+
+    if not self._visible:
+      self._visible = True
+      rc = wintypes.RECT()
+      if self._user32.GetClientRect(self._parent_hwnd, ctypes.byref(rc)):
+        self._client_w = max(1, rc.right - rc.left)
+        self._client_h = max(1, rc.bottom - rc.top)
+        self._user32.SetWindowPos(
+            self._child_hwnd,
+            None,
+            0,
+            0,
+            self._client_w,
+            self._client_h,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS,
+        )
+        if self._d2d_active and self._d2d_rt:
+          self._resize_d2d_rt(self._client_w, self._client_h)
+      self._user32.ShowWindow(self._child_hwnd, SW_SHOWNOACTIVATE)
+
+    self._user32.InvalidateRect(self._child_hwnd, None, False)
+    if not (self._in_sizemove or self._in_sash_resize):
+      self._user32.UpdateWindow(self._child_hwnd)
+
+  def request_hq_repaint(self):
+    """拖曳／拉動分隔線停手後補繪（Direct2D 全程 GPU 線性濾鏡無須補鋸齒；GDI 切回 HALFTONE）"""
+    if not self.enabled or not self._child_hwnd:
+      return
+    self._in_sash_resize = False
+    self._force_fast = False
+    if not self._d2d_active and self._visible and self._dib_bytes is not None:
+      self._user32.InvalidateRect(self._child_hwnd, None, False)
+      self._user32.UpdateWindow(self._child_hwnd)
+
+  def clear(self):
+    """隱藏原生子視窗並釋放影格緩衝／GPU 貼圖，讓底層 Tkinter Canvas 顯示狀態文字"""
+    self._dib_bytes = None
+    self._src_w = 0
+    self._src_h = 0
+    self._release_d2d_bitmap()
+    if not self.enabled or not self._child_hwnd:
+      return
+    if self._visible:
+      self._visible = False
+      self._user32.ShowWindow(self._child_hwnd, SW_HIDE)
+      if self._parent_hwnd:
+        self._user32.InvalidateRect(self._parent_hwnd, None, True)
+
+  def cleanup(self):
+    """關閉視窗前先還原 WNDPROC，再依序釋放 Direct2D COM、子視窗與 Win32 GDI 資源"""
+    self.enabled = False
+    self._dib_bytes = None
+    user32 = self._user32
+    gdi32 = self._gdi32
+
+    if user32 and self._set_wnd_proc:
+      if self._parent_hwnd and self._parent_old_wndproc:
+        try:
+          self._set_wnd_proc(
+              self._parent_hwnd, GWLP_WNDPROC, self._parent_old_wndproc
+          )
+        except Exception:
+          pass
+        self._parent_old_wndproc = None
+
+      if self._child_hwnd and self._child_old_wndproc:
+        try:
+          self._set_wnd_proc(
+              self._child_hwnd, GWLP_WNDPROC, self._child_old_wndproc
+          )
+        except Exception:
+          pass
+        self._child_old_wndproc = None
+
+    if user32 and self._parent_hwnd and self._orig_parent_style is not None:
+      try:
+        user32.SetWindowLongW(
+            self._parent_hwnd, GWL_STYLE, self._orig_parent_style
+        )
+      except Exception:
+        pass
+      self._orig_parent_style = None
+
+    # 先釋放 Direct2D COM 資源（Bitmap -> RenderTarget -> Factory），再銷毀目標 HWND
+    self._release_d2d_all()
+
+    if user32 and self._child_hwnd:
+      try:
+        user32.DestroyWindow(self._child_hwnd)
+      except Exception:
+        pass
+      self._child_hwnd = None
+
+    self._release_backbuffer()
+    if gdi32 and self._bg_brush:
+      try:
+        gdi32.DeleteObject(self._bg_brush)
+      except Exception:
+        pass
+      self._bg_brush = None
+
 class PercentProgressBar(tk.Canvas):
-  """自繪進度條，在正中間顯示百分比文字"""
+  """自繪進度條，支援平滑推進並於正中間顯示百分比與剩餘時間文字"""
 
   def __init__(self, master, height=22, font_family="Microsoft JhengHei UI", **kwargs):
     super().__init__(
@@ -1185,22 +2663,39 @@ class PercentProgressBar(tk.Canvas):
         **kwargs,
     )
     self._font_family = font_family
-    self._percent = 0
+    self._percent: float = 0.0
+    self._label_text: str | None = None
+    self._fill_id = self.create_rectangle(0, 0, 0, 0, fill="#06b025", outline="")
+    self._text_id = self.create_text(
+        0,
+        0,
+        text="0%",
+        fill="#111111",
+        font=(self._font_family, 9, "bold"),
+    )
     self.bind("<Configure>", self._redraw)
 
-  def set_percent(self, percent: int):
-    percent = max(0, min(100, int(percent)))
-    if percent != self._percent:
-      self._percent = percent
+  def set_progress(self, percent: float | int, label_text: str | None = None):
+    pct = max(0.0, min(100.0, float(percent)))
+    if abs(pct - self._percent) >= 0.05 or label_text != self._label_text:
+      self._percent = pct
+      self._label_text = label_text
       self._redraw()
+
+  def set_percent(self, percent: int):
+    self.set_progress(percent, None)
 
   def set_font_family(self, font_family: str):
     if font_family != self._font_family:
       self._font_family = font_family
-      self._redraw()
+      try:
+        self.itemconfigure(self._text_id, font=(self._font_family, 9, "bold"))
+      except tk.TclError:
+        pass
 
   def reset(self):
-    self._percent = 0
+    self._percent = 0.0
+    self._label_text = None
     self._redraw()
 
   def _redraw(self, _event=None):
@@ -1210,18 +2705,15 @@ class PercentProgressBar(tk.Canvas):
       if w <= 2 or h <= 2:
         return
 
-      self.delete("all")
-      fill_w = int(w * (self._percent / 100.0))
-      if fill_w > 0:
-        self.create_rectangle(0, 0, fill_w, h, fill="#06b025", outline="")
-
-      self.create_text(
-          w // 2,
-          h // 2,
-          text=f"{self._percent}%",
-          fill="#111111",
-          font=(self._font_family, 9, "bold"),
+      fill_w = int(round(w * (self._percent / 100.0)))
+      self.coords(self._fill_id, 0, 0, fill_w, h)
+      self.coords(self._text_id, w // 2, h // 2)
+      text = (
+          self._label_text
+          if self._label_text is not None
+          else f"{int(round(self._percent))}%"
       )
+      self.itemconfigure(self._text_id, text=text)
     except tk.TclError:
       pass
 
@@ -1317,7 +2809,7 @@ class WebPConverterApp:
 
     self._rebuild_preset_maps()
     self._rebuild_conflict_maps()
-    self.root.title(self.t("app_title"))
+    self.root.title(self.t("app_title", version=APP_VERSION))
 
     # 依語系統一整體程式介面與資訊視窗字型
     self.ui_font_family = resolve_ui_font_family(self.root, self.language)
@@ -1354,6 +2846,16 @@ class WebPConverterApp:
       saved_conc_int = DEFAULT_CONCURRENCY
     self.saved_concurrency = saved_conc_int
 
+    self.use_avg_bitrate = bool(self.config.get("use_avg_bitrate", False))
+    saved_br = self.config.get("avg_bitrate_kbps", DEFAULT_AVG_BITRATE_KBPS)
+    try:
+      saved_br_int = int(saved_br)
+      if not (1 <= saved_br_int <= MAX_AVG_BITRATE_KBPS):
+        saved_br_int = DEFAULT_AVG_BITRATE_KBPS
+    except (TypeError, ValueError):
+      saved_br_int = DEFAULT_AVG_BITRATE_KBPS
+    self.saved_avg_bitrate_kbps = str(saved_br_int)
+
     saved_scale = self.config.get("scale_pct", 100)
     try:
       stepped_scale = int(round(float(saved_scale) / 10)) * 10
@@ -1374,6 +2876,9 @@ class WebPConverterApp:
     self.exact_preview_size = bool(
         self.config.get("exact_preview_size", False)
     )
+    self.upscale_preview = bool(self.config.get("upscale_preview", False))
+    if self.exact_preview_size and self.upscale_preview:
+      self.upscale_preview = False
 
     # 固定套用前一次視窗大小與位置
     saved_geom = self.config.get("geometry")
@@ -1389,6 +2894,7 @@ class WebPConverterApp:
     self.resume_event = threading.Event()
     self.resume_event.set()
     self.stop_event = threading.Event()
+    self._priority_guard = WindowsPriorityGuard()
 
     # 動態批次佇列控制（支援多檔並行、轉檔中拖放追加與待轉檔重新排序）
     self._batch_lock = threading.Lock()
@@ -1410,6 +2916,22 @@ class WebPConverterApp:
     self._batch_success_count = 0
     self._batch_skipped_count = 0
     self._reserved_output_paths: set[Path] = set()
+    # 整體進度（依像素工作量加權平滑推進）與剩餘時間估算狀態
+    self._batch_scale_pct = 100
+    self._batch_item_weights: dict[int, float] = {}
+    self._batch_active_done_work: dict[int, float] = {}
+    self._batch_encoded_work = 0.0
+    self._batch_default_item_work = 1_000_000.0
+    self._batch_start_ts: float | None = None
+    self._batch_pause_started_ts: float | None = None
+    self._batch_paused_total_sec = 0.0
+    self._batch_work_samples: deque[tuple[float, float]] = deque()
+    self._batch_ema_rate: float | None = None
+    self._batch_last_eta_ts = 0.0
+    self._batch_last_eta_sec: float | None = None
+    self._overall_progress_pct = 0.0
+    self._overall_progress_active = False
+    self._eta_tick_after_id = None
 
     # 待轉檔清單狀態（以唯一 item_id 追蹤，與 Listbox 雙列配對同步：第 i 筆檔案對應列 2*i 與 2*i+1）
     self._scan_token = 0
@@ -1440,6 +2962,18 @@ class WebPConverterApp:
     self._drag_had_locked = False
     self._drag_target_slot: int | None = None
     self._drag_autoscroll_id = None
+    self._drag_autoscroll_delay = 0
+
+    # 清單滑鼠懸停浮動路徑列狀態（延遲 0.5 秒顯示並跟隨游標）
+    self._hover_tip_window: tk.Toplevel | None = None
+    self._hover_tip_label: tk.Label | None = None
+    self._hover_tip_after_id = None
+    self._hover_tip_item_id: int | None = None
+    self._hover_tip_visible = False
+    self._hover_tip_cursor: tuple[int, int] = (0, 0)
+    self._hover_tip_wait_origin: tuple[int, int] = (0, 0)
+    self._hover_tip_size: tuple[int, int] = (0, 0)
+    self._last_queue_yscroll: tuple[str, str] | None = None
 
     # 即時單幀預覽信箱（專用背景縮放執行緒非同步處理，編碼執行緒零阻塞）
     self.preview_lock = threading.Lock()
@@ -1452,7 +2986,17 @@ class WebPConverterApp:
     self._preview_session_id = 0
     self._next_frame_id = 0
     self._latest_preview_frame: (
-        tuple[int, Image.Image, int, int] | None
+        tuple[
+            int,
+            Image.Image | None,
+            Image.Image | None,
+            bytes | None,
+            tuple[int, int],
+            int,
+            int,
+            tuple[int, int] | None,
+        ]
+        | None
     ) = None
     self._latest_conv_fps_val: float | None = None
     self._latest_conv_fps_label: str | None = None
@@ -1476,13 +3020,33 @@ class WebPConverterApp:
     self.last_resized_size: tuple[int, int] | None = None
     self.preview_after_id = None
 
-    # 僅限主執行緒操作之目前顯示影格與 PhotoImage 參考
-    self.current_frame_entry: tuple[int, Image.Image, int, int] | None = None
+    # 僅限主執行緒操作之目前顯示影格與 PhotoImage / 原生繪圖表面參考
+    self._gdi_surface: Win32PreviewSurface | None = None
+    self._gdi_enabled = False
+    self._last_preview_backend = "Tkinter"
+    self.current_frame_entry: (
+        tuple[
+            int,
+            Image.Image | None,
+            Image.Image | None,
+            bytes | None,
+            tuple[int, int],
+            int,
+            int,
+            tuple[int, int] | None,
+        ]
+        | None
+    ) = None
     self.current_photo: ImageTk.PhotoImage | None = None
     self._displayed_frame_id: int | None = None
     self._displayed_render_key: tuple[int, int, bool] | None = None
     self._last_display_img_size: tuple[int, int] | None = None
     self._last_canvas_size: tuple[int, int] = (0, 0)
+    self._resizing_preview = False
+    self._last_resize_draw_ts = 0.0
+    self._resize_fast_after_id = None
+    self._resize_hq_after_id = None
+    self._resize_info_after_id = None
     self._preview_status_key = "preview_idle"
     self.preview_status_text = self.t("preview_idle")
     self._last_preview_info_text = " \n "
@@ -1491,10 +3055,29 @@ class WebPConverterApp:
     self.root.bind_all("<Button-1>", self._on_global_click, add="+")
     self.root.bind_all("<Control-a>", self._on_global_select_all)
     self.root.bind_all("<Control-A>", self._on_global_select_all)
+    def _on_root_deactivate(e):
+      if e.widget is self.root:
+        self._hide_queue_hover_tip()
+        if self._drag_active or self._drag_pending:
+          self._cancel_queue_drag()
+
+    self.root.bind("<FocusOut>", _on_root_deactivate, add="+")
+    self.root.bind("<Unmap>", _on_root_deactivate, add="+")
     self.root.protocol("WM_DELETE_WINDOW", self.on_close)
 
-    # 啟用 Windows 拖放檔案與資料夾
-    self._drop_helper = WindowsDropHelper(self.root, self.on_files_dropped)
+    # 於 Windows 優先啟用原生 Direct2D GPU 預覽，失敗自動回退 Win32 GDI（零額外套件）
+    self._gdi_surface = Win32PreviewSurface(self.preview_canvas)
+    self._gdi_enabled = bool(self._gdi_surface.enabled)
+    self._sync_preview_backend_badge()
+
+    # 啟用 Windows 拖放檔案與資料夾（同步轉發視窗縮放開始／結束訊號給 GDI 預覽）
+    self._drop_helper = WindowsDropHelper(
+        self.root,
+        self.on_files_dropped,
+        on_sizemove_change=(
+            self._gdi_surface.set_sizemove if self._gdi_enabled else None
+        ),
+    )
 
     # 啟動背景預覽縮放工作執行緒（將預覽縮放移出編碼熱迴圈）
     threading.Thread(target=self._preview_prep_worker, daemon=True).start()
@@ -1504,6 +3087,25 @@ class WebPConverterApp:
 
   def t(self, key: str, **kwargs) -> str:
     return tr(self.language, key, **kwargs)
+
+  def _preview_frame_title(self) -> str:
+    base = self.t("frame_preview")
+    if self._gdi_enabled and self._gdi_surface is not None:
+      return f"{base} [{self._gdi_surface.backend}]"
+    return base
+
+  def _sync_preview_backend_badge(self):
+    backend = (
+        self._gdi_surface.backend
+        if (self._gdi_enabled and self._gdi_surface is not None)
+        else "Tkinter"
+    )
+    if backend != self._last_preview_backend:
+      self._last_preview_backend = backend
+      try:
+        self.right_frame.configure(text=self._preview_frame_title())
+      except tk.TclError:
+        pass
 
   def _rebuild_preset_maps(self):
     self._preset_code_to_label = {
@@ -1566,7 +3168,7 @@ class WebPConverterApp:
     self._apply_unified_fonts()
 
     try:
-      self.root.title(self.t("app_title"))
+      self.root.title(self.t("app_title", version=APP_VERSION))
 
       lbl_w = 13 if self.language in ("en", "ja") else 10
       self.lbl_target_path.configure(
@@ -1595,6 +3197,7 @@ class WebPConverterApp:
           )
       )
       self.lbl_concurrency.configure(text=self.t("lbl_concurrency"))
+      self.chk_avg_bitrate.configure(text=self.t("chk_avg_bitrate"))
 
       self.lbl_scale.configure(text=self.t("lbl_scale"), width=lbl_w)
       self.scale_slider.configure(font=(self.ui_font_family, 7))
@@ -1612,22 +3215,29 @@ class WebPConverterApp:
       self.chk_preview.configure(text=self.t("chk_preview"))
       self.lbl_language.configure(text=self.t("lbl_language"))
       self.chk_exact_preview.configure(text=self.t("chk_exact_preview"))
+      self.chk_upscale_preview.configure(text=self.t("chk_upscale_preview"))
 
       self.lbl_overall_prog.configure(
           text=self.t("lbl_overall_prog"), width=lbl_w
       )
       self.progress.set_font_family(self.ui_font_family)
+      if self._overall_progress_active:
+        self._apply_overall_progress_ui(
+            self._overall_progress_pct, self._batch_last_eta_sec, active=True
+        )
       for bar in self._inline_progress_bars.values():
         bar.set_font_family(self.ui_font_family)
       self.log_box.configure(font=self.ui_font)
 
-      self.right_frame.configure(text=self.t("frame_preview"))
+      self.right_frame.configure(text=self._preview_frame_title())
       self.btn_save_queue.configure(text=self.t("btn_save_queue"))
       self.btn_load_queue.configure(text=self.t("btn_load_queue"))
       self.btn_clear_done.configure(text=self.t("btn_clear_done"))
       self.btn_remove_selected.configure(text=self.t("btn_remove_selected"))
       self.queue_listbox.configure(font=self.ui_font)
       self.queue_context_menu.configure(font=self.ui_font)
+      if self._hover_tip_label is not None:
+        self._hover_tip_label.configure(font=self.ui_font)
       self.preview_canvas.itemconfigure(
           self._canvas_text_id, font=(self.ui_font_family, 10)
       )
@@ -1734,6 +3344,13 @@ class WebPConverterApp:
       except ValueError:
         conc_val = self.saved_concurrency
 
+      try:
+        br_val = int(self.avg_bitrate_var.get().strip())
+        if not (1 <= br_val <= MAX_AVG_BITRATE_KBPS):
+          br_val = int(self.saved_avg_bitrate_kbps)
+      except ValueError:
+        br_val = int(self.saved_avg_bitrate_kbps)
+
       data = {
           "language": self.language,
           "geometry": geom,
@@ -1742,6 +3359,8 @@ class WebPConverterApp:
           "auto_source_fps": bool(self.auto_fps_var.get()),
           "preset": preset_code,
           "concurrency": conc_val,
+          "use_avg_bitrate": bool(self.use_avg_bitrate_var.get()),
+          "avg_bitrate_kbps": br_val,
           "conflict_policy": conflict_code,
           "scale_pct": int(self.scale_pct),
           "delete_after_convert": bool(self.delete_var.get()),
@@ -1751,6 +3370,7 @@ class WebPConverterApp:
               else self.preview_var.get()
           ),
           "exact_preview_size": bool(self.exact_preview_var.get()),
+          "upscale_preview": bool(self.upscale_preview_var.get()),
       }
       with open(self.config_path, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
@@ -1762,12 +3382,18 @@ class WebPConverterApp:
     self._autosave_unfinished_queue()
     self._stop_selection_preview(clear_canvas=False)
     self._cancel_preview_timer()
+    self._cancel_eta_tick()
+    self._destroy_queue_hover_tip()
     self._cancel_queue_drag()
     self._clear_all_inline_progress_bars()
+    if hasattr(self, "_gdi_surface") and self._gdi_surface is not None:
+      self._gdi_surface.cleanup()
     if hasattr(self, "_drop_helper") and self._drop_helper is not None:
       self._drop_helper.cleanup()
     self.stop_event.set()
     self.resume_event.set()
+    if hasattr(self, "_priority_guard") and self._priority_guard is not None:
+      self._priority_guard.leave_conversion()
     with self.preview_lock:
       self._preview_prep_stop = True
       self._preview_raw_slot = None
@@ -1800,6 +3426,9 @@ class WebPConverterApp:
         relief="flat",
     )
     self.right_paned.grid(row=0, column=1, sticky="nsew")
+    self.right_paned.bind(
+        "<ButtonRelease-1>", self._on_sash_release, add="+"
+    )
 
     self.queue_frame = ttk.LabelFrame(
         self.right_paned,
@@ -1914,6 +3543,31 @@ class WebPConverterApp:
     )
     self.lbl_concurrency.pack(side="right", padx=(10, 4))
 
+    # --- 平均 bitrate 設定（勾選時套用 -b:v / -maxrate / -bufsize=2x，單位 k） ---
+    frame_bitrate = ttk.Frame(left_frame)
+    frame_bitrate.pack(fill="x", pady=(2, 4))
+
+    self.use_avg_bitrate_var = tk.BooleanVar(value=self.use_avg_bitrate)
+    self.chk_avg_bitrate = ttk.Checkbutton(
+        frame_bitrate,
+        text=self.t("chk_avg_bitrate"),
+        variable=self.use_avg_bitrate_var,
+        command=self.on_toggle_avg_bitrate,
+    )
+    self.chk_avg_bitrate.pack(side="left")
+
+    self.avg_bitrate_var = tk.StringVar(value=self.saved_avg_bitrate_kbps)
+    self.entry_avg_bitrate = ttk.Entry(
+        frame_bitrate,
+        textvariable=self.avg_bitrate_var,
+        width=9,
+        state="normal" if self.use_avg_bitrate else "disabled",
+    )
+    self.entry_avg_bitrate.pack(side="left", padx=(8, 4))
+
+    self.lbl_bitrate_unit = ttk.Label(frame_bitrate, text="k")
+    self.lbl_bitrate_unit.pack(side="left")
+
     # --- 輸出尺寸縮放滑桿 (10% ~ 200%，每 10% 顯示分段且依分段拖拉移動) ---
     frame_scale = ttk.Frame(left_frame)
     frame_scale.pack(fill="x", pady=(2, 6))
@@ -2005,7 +3659,7 @@ class WebPConverterApp:
 
     # --- 即時預覽子選項（縮排於母選項正下方，僅在勾選母選項時作用） ---
     frame_opt_preview_sub = ttk.Frame(left_frame)
-    frame_opt_preview_sub.pack(fill="x", pady=(0, 6))
+    frame_opt_preview_sub.pack(fill="x", pady=(0, 2))
 
     self.exact_preview_var = tk.BooleanVar(value=self.exact_preview_size)
     self.chk_exact_preview = ttk.Checkbutton(
@@ -2016,6 +3670,19 @@ class WebPConverterApp:
         state="normal" if self.enable_preview else "disabled",
     )
     self.chk_exact_preview.pack(side="left", padx=(24, 0))
+
+    frame_opt_preview_sub2 = ttk.Frame(left_frame)
+    frame_opt_preview_sub2.pack(fill="x", pady=(0, 6))
+
+    self.upscale_preview_var = tk.BooleanVar(value=self.upscale_preview)
+    self.chk_upscale_preview = ttk.Checkbutton(
+        frame_opt_preview_sub2,
+        text=self.t("chk_upscale_preview"),
+        variable=self.upscale_preview_var,
+        command=self.on_toggle_upscale_preview,
+        state="normal" if self.enable_preview else "disabled",
+    )
+    self.chk_upscale_preview.pack(side="left", padx=(24, 0))
 
     # --- 整體批次進度條（中間顯示 %；單檔進度與速度已整合至檔案清單內） ---
     frame_prog = ttk.Frame(left_frame)
@@ -2103,6 +3770,8 @@ class WebPConverterApp:
     self.queue_listbox.bind("<Double-Button-1>", self._on_queue_button_press)
     self.queue_listbox.bind("<B1-Motion>", self._on_queue_drag_motion)
     self.queue_listbox.bind("<ButtonRelease-1>", self._on_queue_button_release)
+    self.queue_listbox.bind("<B1-Leave>", lambda _e: "break")
+    self.queue_listbox.bind("<B1-Enter>", lambda _e: "break")
     self.queue_listbox.bind("<Button-3>", self._on_queue_right_click)
     self.queue_listbox.bind("<Control-a>", lambda _e: self.select_all_queue_items())
     self.queue_listbox.bind("<Control-A>", lambda _e: self.select_all_queue_items())
@@ -2113,6 +3782,17 @@ class WebPConverterApp:
     self.queue_listbox.bind("<Shift-Down>", self._on_queue_arrow_nav)
     self.queue_listbox.bind(
         "<Delete>", lambda _e: self.remove_selected_from_queue()
+    )
+    self.queue_listbox.bind("<Motion>", self._on_queue_hover_motion)
+    self.queue_listbox.bind("<Leave>", self._on_queue_hover_leave)
+    self.queue_listbox.bind(
+        "<MouseWheel>", lambda _e: self._hide_queue_hover_tip(), add="+"
+    )
+    self.queue_listbox.bind(
+        "<Button-4>", lambda _e: self._hide_queue_hover_tip(), add="+"
+    )
+    self.queue_listbox.bind(
+        "<Button-5>", lambda _e: self._hide_queue_hover_tip(), add="+"
     )
 
     self.queue_scroll_y = ttk.Scrollbar(
@@ -2187,6 +3867,195 @@ class WebPConverterApp:
     if 0 <= file_idx < total_files:
       return file_idx
     return None
+
+  # ================= 清單檔名懸停浮動路徑列（延遲 0.5 秒顯示、跟隨游標） =================
+  def _ensure_queue_hover_tip(self) -> tuple[tk.Toplevel, tk.Label]:
+    if self._hover_tip_window is None or self._hover_tip_label is None:
+      tip = tk.Toplevel(self.root)
+      tip.withdraw()
+      tip.overrideredirect(True)
+      try:
+        tip.wm_attributes("-topmost", True)
+      except tk.TclError:
+        pass
+      lbl = tk.Label(
+          tip,
+          text="",
+          bg="#ffffe1",
+          fg="#1a1a1a",
+          relief="solid",
+          bd=1,
+          padx=6,
+          pady=2,
+          font=self.ui_font,
+          justify="left",
+      )
+      lbl.pack()
+      self._hover_tip_window = tip
+      self._hover_tip_label = lbl
+    return self._hover_tip_window, self._hover_tip_label
+
+  def _position_queue_hover_tip(self, x_root: int, y_root: int):
+    tip = self._hover_tip_window
+    if tip is None:
+      return
+    try:
+      tip_w, tip_h = self._hover_tip_size
+      if tip_w <= 0 or tip_h <= 0:
+        tip_w = tip.winfo_reqwidth()
+        tip_h = tip.winfo_reqheight()
+      screen_w = self.root.winfo_screenwidth()
+      screen_h = self.root.winfo_screenheight()
+      tx, ty = compute_hover_tip_position(
+          x_root, y_root, tip_w, tip_h, screen_w, screen_h
+      )
+      tip.geometry(f"+{tx}+{ty}")
+    except tk.TclError:
+      pass
+
+  def _hide_queue_hover_tip(self):
+    if self._hover_tip_after_id is not None:
+      try:
+        self.root.after_cancel(self._hover_tip_after_id)
+      except tk.TclError:
+        pass
+      self._hover_tip_after_id = None
+    self._hover_tip_item_id = None
+    if self._hover_tip_visible:
+      self._hover_tip_visible = False
+      if self._hover_tip_window is not None:
+        try:
+          self._hover_tip_window.withdraw()
+        except tk.TclError:
+          pass
+
+  def _destroy_queue_hover_tip(self):
+    self._hide_queue_hover_tip()
+    if self._hover_tip_window is not None:
+      try:
+        self._hover_tip_window.destroy()
+      except tk.TclError:
+        pass
+      self._hover_tip_window = None
+      self._hover_tip_label = None
+
+  def _schedule_queue_hover_tip(self, item_id: int, x_root: int, y_root: int):
+    if self._hover_tip_after_id is not None:
+      try:
+        self.root.after_cancel(self._hover_tip_after_id)
+      except tk.TclError:
+        pass
+      self._hover_tip_after_id = None
+    self._hover_tip_item_id = item_id
+    self._hover_tip_wait_origin = (x_root, y_root)
+    self._hover_tip_after_id = self.root.after(500, self._show_queue_hover_tip)
+
+  def _is_widget_queue_hover_member(self, widget) -> bool:
+    if widget is None:
+      return False
+    return (
+        widget is self.queue_listbox
+        or getattr(widget, "master", None) is self.queue_listbox
+    )
+
+  def _show_queue_hover_tip(self):
+    self._hover_tip_after_id = None
+    if self._drag_active or self._drag_pending:
+      self._hide_queue_hover_tip()
+      return
+
+    item_id = self._hover_tip_item_id
+    if item_id is None:
+      return
+
+    idx = self._find_queue_index_by_id(item_id)
+    if idx is None or not (0 <= idx < len(self.queue_files)):
+      self._hide_queue_hover_tip()
+      return
+
+    try:
+      px, py = self.root.winfo_pointerxy()
+      under = self.root.winfo_containing(px, py)
+      if not self._is_widget_queue_hover_member(under):
+        self._hide_queue_hover_tip()
+        return
+      local_y = py - self.queue_listbox.winfo_rooty()
+      if self._hit_test_queue_file(local_y) != idx:
+        self._hide_queue_hover_tip()
+        return
+      self._hover_tip_cursor = (px, py)
+    except Exception:
+      px, py = self._hover_tip_cursor
+
+    try:
+      tip, lbl = self._ensure_queue_hover_tip()
+      target_path = self.queue_files[idx]
+      try:
+        folder_path = (
+            target_path.parent
+            if target_path.is_absolute()
+            else target_path.resolve().parent
+        )
+      except OSError:
+        folder_path = target_path.parent
+      lbl.configure(text=str(folder_path), font=self.ui_font)
+      tip.update_idletasks()
+      self._hover_tip_size = (tip.winfo_reqwidth(), tip.winfo_reqheight())
+      self._position_queue_hover_tip(px, py)
+      tip.deiconify()
+      tip.lift()
+      self._hover_tip_visible = True
+    except tk.TclError:
+      self._hide_queue_hover_tip()
+
+  def _on_queue_hover_motion(self, event):
+    """滑鼠在清單內移動：停在檔名上 0.5 秒後顯示路徑並跟隨游標，移開即取消"""
+    try:
+      if self._drag_active or self._drag_pending:
+        self._hide_queue_hover_tip()
+        return
+
+      file_idx = self._hit_test_queue_file(event.y)
+      if file_idx is None or not (0 <= file_idx < len(self.queue_item_ids)):
+        self._hide_queue_hover_tip()
+        return
+
+      item_id = self.queue_item_ids[file_idx]
+      x_root = int(event.x_root)
+      y_root = int(event.y_root)
+      self._hover_tip_cursor = (x_root, y_root)
+
+      if self._hover_tip_visible:
+        if self._hover_tip_item_id == item_id:
+          self._position_queue_hover_tip(x_root, y_root)
+        else:
+          self._hide_queue_hover_tip()
+          self._schedule_queue_hover_tip(item_id, x_root, y_root)
+        return
+
+      if self._hover_tip_item_id != item_id:
+        self._schedule_queue_hover_tip(item_id, x_root, y_root)
+      else:
+        ox, oy = self._hover_tip_wait_origin
+        if abs(x_root - ox) > 3 or abs(y_root - oy) > 3:
+          self._schedule_queue_hover_tip(item_id, x_root, y_root)
+    except tk.TclError:
+      pass
+
+  def _on_queue_hover_leave(self, event):
+    """滑鼠離開清單或子進度條時取消懸停路徑顯示"""
+    try:
+      dest = self.root.winfo_containing(int(event.x_root), int(event.y_root))
+      if self._is_widget_queue_hover_member(dest):
+        return
+      if self._hover_tip_window is not None and (
+          dest is self._hover_tip_window
+          or getattr(dest, "master", None) is self._hover_tip_window
+      ):
+        return
+    except Exception:
+      pass
+    self._hide_queue_hover_tip()
 
   def _apply_file_selection(
       self,
@@ -2388,6 +4257,18 @@ class WebPConverterApp:
         return any(t[0] == item_id for t in self._batch_tasks)
     return status in ("pending", "failed", "skipped")
 
+  def _is_queue_item_removable(self, idx: int) -> bool:
+    """主執行緒呼叫：檢查該清單項目目前是否允許移除（正在轉檔中項目不可移除）"""
+    if not (0 <= idx < len(self.queue_files)):
+      return False
+    if self.queue_statuses[idx] == "processing":
+      return False
+    item_id = self.queue_item_ids[idx]
+    with self._batch_lock:
+      if item_id in self._batch_current_item_ids:
+        return False
+    return True
+
   def _get_min_drop_slot(self, moving_ids_set: set[int]) -> int:
     """計算允許拖拉插入的最前位置（不可插入於已完成或正在轉檔中的項目之前）"""
     n = len(self.queue_files)
@@ -2427,6 +4308,7 @@ class WebPConverterApp:
       except tk.TclError:
         pass
       self._drag_autoscroll_id = None
+    self._drag_autoscroll_delay = 0
 
   def _cancel_queue_drag(self):
     self._cancel_drag_autoscroll()
@@ -2478,13 +4360,34 @@ class WebPConverterApp:
     if stop_preview and not self.is_running:
       self._stop_selection_preview(clear_canvas=True)
 
+  def _on_sash_release(self, _event=None):
+    """放開中間分隔線後立即以高畫質補繪預覽畫面"""
+    try:
+      if (
+          self.preview_active
+          and self.enable_preview
+          and self.current_frame_entry is not None
+      ):
+        if self._resize_hq_after_id is not None:
+          try:
+            self.root.after_cancel(self._resize_hq_after_id)
+          except tk.TclError:
+            pass
+          self._resize_hq_after_id = None
+        self._run_resize_hq_redraw()
+    except Exception:
+      pass
+
   def _on_global_click(self, event):
-    """滑鼠點選清單以外區域時取消檔案選取並結束待機預覽"""
+    """滑鼠點選清單以外區域時取消檔案選取並結束待機預覽（拉動中間分隔線除外）"""
     try:
       try:
         self.queue_context_menu.unpost()
       except tk.TclError:
         pass
+      if event.widget is self.right_paned:
+        self._cancel_queue_drag()
+        return
       if self._is_widget_in_queue_area(event.widget):
         return
       self._cancel_queue_drag()
@@ -2495,6 +4398,7 @@ class WebPConverterApp:
   def _on_queue_button_press(self, event):
     """統一以「檔案（2 列）」為單位處理單選、Ctrl 切換、Shift 區間選取與拖拉起點"""
     try:
+      self._hide_queue_hover_tip()
       try:
         self.queue_context_menu.unpost()
       except tk.TclError:
@@ -2571,6 +4475,7 @@ class WebPConverterApp:
   def _on_queue_right_click(self, event):
     """清單右鍵選單：點選未選項目時先單選該檔，點選已選項目則保留多選"""
     try:
+      self._hide_queue_hover_tip()
       self._cancel_queue_drag()
       self.queue_listbox.focus_set()
 
@@ -2605,6 +4510,9 @@ class WebPConverterApp:
         if self._is_queue_item_movable(i)
     ]
     has_movable = bool(movable_ids)
+    has_removable = any(
+        self._is_queue_item_removable(i) for i in selected_indices
+    )
     has_done = any(s == "done" for s in self.queue_statuses)
     has_resettable = (not self.is_running) and any(
         self.queue_statuses[i] in ("done", "failed", "skipped") for i in selected_indices
@@ -2651,12 +4559,12 @@ class WebPConverterApp:
     menu.add_command(
         label=self.t("menu_remove_sel"),
         command=self.remove_selected_from_queue,
-        state="normal" if (not self.is_running and has_sel) else "disabled",
+        state="normal" if has_removable else "disabled",
     )
     menu.add_command(
         label=self.t("menu_clear_done"),
         command=self.clear_done_from_queue,
-        state="normal" if (not self.is_running and has_done) else "disabled",
+        state="normal" if has_done else "disabled",
     )
     menu.add_separator()
     menu.add_command(
@@ -2772,14 +4680,20 @@ class WebPConverterApp:
     if n == 0:
       return 0, None
 
-    nearest_row = self.queue_listbox.nearest(y)
+    lb_h = self.queue_listbox.winfo_height()
+    clamped_y_hit = max(0, min(max(0, lb_h - 1), int(y)))
+    nearest_row = self.queue_listbox.nearest(clamped_y_hit)
     file_idx = max(0, min(n - 1, nearest_row // 2))
     row_name = file_idx * 2
     row_info = row_name + 1
     bbox_top = self.queue_listbox.bbox(row_name)
     bbox_bot = self.queue_listbox.bbox(row_info)
 
-    if bbox_top is not None and bbox_bot is not None:
+    if y < 0:
+      raw_slot = file_idx
+    elif lb_h > 0 and y >= lb_h:
+      raw_slot = file_idx + 1
+    elif bbox_top is not None and bbox_bot is not None:
       top_y = bbox_top[1]
       bot_y = bbox_bot[1] + bbox_bot[3]
       mid_y = (top_y + bot_y) / 2.0
@@ -2796,7 +4710,6 @@ class WebPConverterApp:
 
     # 計算指示線在 Listbox 內的可見 Y 座標
     line_y: int | None = None
-    lb_h = self.queue_listbox.winfo_height()
     if target_slot < n:
       b = self.queue_listbox.bbox(target_slot * 2)
       if b is not None:
@@ -2829,28 +4742,35 @@ class WebPConverterApp:
 
   def _drag_autoscroll_tick(self):
     self._drag_autoscroll_id = None
+    self._drag_autoscroll_delay = 0
     if not self._drag_active:
       return
     try:
       lb_h = self.queue_listbox.winfo_height()
       y = self._drag_last_y
-      if y < 18:
-        self.queue_listbox.yview_scroll(-1, "units")
+      step, delay_ms = compute_drag_autoscroll(y, lb_h)
+      if step == 0:
+        return
+
+      top_frac, bot_frac = self.queue_listbox.yview()
+      can_scroll = (step < 0 and top_frac > 0.0) or (step > 0 and bot_frac < 1.0)
+      if can_scroll:
+        self.queue_listbox.yview_scroll(step, "units")
         self._update_drag_indicator(y)
-        self._drag_autoscroll_id = self.root.after(
-            60, self._drag_autoscroll_tick
-        )
-      elif y > lb_h - 18:
-        self.queue_listbox.yview_scroll(1, "units")
+        next_delay = delay_ms
+      else:
         self._update_drag_indicator(y)
-        self._drag_autoscroll_id = self.root.after(
-            60, self._drag_autoscroll_tick
-        )
+        next_delay = 80
+
+      self._drag_autoscroll_delay = next_delay
+      self._drag_autoscroll_id = self.root.after(
+          next_delay, self._drag_autoscroll_tick
+      )
     except tk.TclError:
       pass
 
   def _on_queue_drag_motion(self, event):
-    """拖拉中即時過濾可移動項目並顯示插入位置指示線"""
+    """拖拉中即時過濾可移動項目、更新插入指示線並依超界距離加速捲動"""
     if not self._drag_pending:
       return "break"
 
@@ -2882,9 +4802,14 @@ class WebPConverterApp:
       if self._drag_active:
         self._update_drag_indicator(event.y)
         lb_h = self.queue_listbox.winfo_height()
-        if (event.y < 18 or event.y > lb_h - 18) and self._drag_autoscroll_id is None:
+        step, delay_ms = compute_drag_autoscroll(event.y, lb_h)
+        if step == 0:
+          self._cancel_drag_autoscroll()
+        elif self._drag_autoscroll_id is None or delay_ms < self._drag_autoscroll_delay:
+          self._cancel_drag_autoscroll()
+          self._drag_autoscroll_delay = delay_ms
           self._drag_autoscroll_id = self.root.after(
-              60, self._drag_autoscroll_tick
+              delay_ms, self._drag_autoscroll_tick
           )
       return "break"
     except tk.TclError:
@@ -2921,6 +4846,7 @@ class WebPConverterApp:
   def _rebuild_queue_listbox(self, select_item_ids: set[int] | None = None):
     """主執行緒限定：依目前資料重繪整個 Listbox 並保留捲動位置與指定選取"""
     try:
+      self._hide_queue_hover_tip()
       yview = self.queue_listbox.yview()
       self._syncing_listbox_sel = True
       try:
@@ -3102,6 +5028,9 @@ class WebPConverterApp:
 
   def _update_queue_header(self):
     total = len(self.queue_files)
+    if total == 0 and self._append_scan_count > 0:
+      self.queue_frame.configure(text=self.t("frame_queue_scanning"))
+      return
     done_count = sum(1 for s in self.queue_statuses if s == "done")
     suffix = (
         self.t("queue_append_scanning") if self._append_scan_count > 0 else ""
@@ -3119,8 +5048,11 @@ class WebPConverterApp:
 
   def _update_remove_btn_state(self):
     try:
-      has_selection = bool(self._get_selected_file_indices())
-      state = "normal" if (not self.is_running and has_selection) else "disabled"
+      has_removable = any(
+          self._is_queue_item_removable(i)
+          for i in self._get_selected_file_indices()
+      )
+      state = "normal" if has_removable else "disabled"
       self.btn_remove_selected.configure(state=state)
     except tk.TclError:
       pass
@@ -3128,7 +5060,7 @@ class WebPConverterApp:
   def _update_clear_done_btn_state(self):
     try:
       has_done = any(s == "done" for s in self.queue_statuses)
-      state = "normal" if (not self.is_running and has_done) else "disabled"
+      state = "normal" if has_done else "disabled"
       self.btn_clear_done.configure(state=state)
     except tk.TclError:
       pass
@@ -3425,18 +5357,61 @@ class WebPConverterApp:
       pass
 
   def remove_selected_from_queue(self):
-    """從待轉檔清單中移除使用者選取的項目（同步移除檔名與下方資訊列）"""
-    if self.is_running:
-      return
-
+    """從待轉檔清單中移除使用者選取的項目（轉檔中亦可使用，自動保護正在轉檔中項目並同步批次佇列）"""
     selected_indices = self._get_selected_file_indices()
     if not selected_indices:
       return
 
+    removable_indices: list[int] = []
+    skipped_processing_count = 0
+    removed_from_batch = 0
+    new_overall_pct: int | None = None
+
+    with self._batch_lock:
+      batch_active = self._batch_active and not self.stop_event.is_set()
+      current_ids = set(self._batch_current_item_ids)
+      removable_ids: set[int] = set()
+
+      for idx in selected_indices:
+        if not (0 <= idx < len(self.queue_files)):
+          continue
+        iid = self.queue_item_ids[idx]
+        if self.queue_statuses[idx] == "processing" or iid in current_ids:
+          skipped_processing_count += 1
+          continue
+        removable_indices.append(idx)
+        removable_ids.add(iid)
+
+      new_overall_eta: float | None = None
+      if removable_ids and batch_active:
+        old_len = len(self._batch_tasks)
+        self._batch_tasks = deque(
+            t for t in self._batch_tasks if t[0] not in removable_ids
+        )
+        removed_from_batch = old_len - len(self._batch_tasks)
+        if removed_from_batch > 0:
+          for rid in removable_ids:
+            self._batch_item_weights.pop(rid, None)
+            self._batch_active_done_work.pop(rid, None)
+          self._batch_total = max(
+              self._batch_processed, self._batch_total - removed_from_batch
+          )
+          new_overall_pct, new_overall_eta = self._compute_overall_progress_locked(
+              force_eta=True
+          )
+          self._batch_cond.notify_all()
+
+    if not removable_indices:
+      if skipped_processing_count > 0:
+        self.log(self.t("log_cannot_remove_processing"))
+      self._update_remove_btn_state()
+      return
+
+    self._hide_queue_hover_tip()
     self._cancel_queue_drag()
     self._syncing_listbox_sel = True
     try:
-      for idx in reversed(selected_indices):
+      for idx in reversed(removable_indices):
         if 0 <= idx < len(self.queue_files):
           self._remove_inline_progress_bar(self.queue_item_ids[idx])
           del self.queue_item_ids[idx]
@@ -3454,24 +5429,49 @@ class WebPConverterApp:
     finally:
       self._syncing_listbox_sel = False
 
+    if new_overall_pct is not None:
+      self._apply_overall_progress_ui(
+          new_overall_pct, new_overall_eta, active=True
+      )
+
     self._refresh_queue_backgrounds()
+    self._sync_inline_progress_overlays()
+    try:
+      self.root.after_idle(self._sync_inline_progress_overlays)
+    except tk.TclError:
+      pass
     self._update_queue_header()
     self._update_queue_toolbar_states()
     self._sync_selection_preview()
 
-  def clear_done_from_queue(self):
-    """一鍵清除清單中所有已打綠色勾勾（轉檔完成）的項目"""
-    if self.is_running:
-      return
+    if self.is_running or skipped_processing_count > 0:
+      skip_note = (
+          self.t("log_remove_skip_processing_note")
+          if skipped_processing_count > 0
+          else ""
+      )
+      self.log(
+          self.t(
+              "log_removed_during_run",
+              count=len(removable_indices),
+              skip_note=skip_note,
+          )
+      )
 
+  def clear_done_from_queue(self):
+    """一鍵清除清單中所有已打綠色勾勾（轉檔完成）的項目（轉檔中亦可使用）"""
+    with self._batch_lock:
+      current_ids = set(self._batch_current_item_ids)
     done_indices = [
         idx
         for idx, status in enumerate(self.queue_statuses)
-        if status == "done"
+        if status == "done" and self.queue_item_ids[idx] not in current_ids
     ]
     if not done_indices:
+      self._update_clear_done_btn_state()
       return
 
+    self._hide_queue_hover_tip()
     self._cancel_queue_drag()
     self._syncing_listbox_sel = True
     try:
@@ -3494,6 +5494,11 @@ class WebPConverterApp:
       self._syncing_listbox_sel = False
 
     self._refresh_queue_backgrounds()
+    self._sync_inline_progress_overlays()
+    try:
+      self.root.after_idle(self._sync_inline_progress_overlays)
+    except tk.TclError:
+      pass
     self._update_queue_header()
     self._update_queue_toolbar_states()
     self._sync_selection_preview()
@@ -3536,18 +5541,29 @@ class WebPConverterApp:
   def _append_dropped_items(
       self, paths: list[Path], attach_to_running_batch: bool
   ):
-    """拖放檔案／資料夾追加至清單尾端（轉檔中自動接續批次；已完成清單則保留原紀錄並接在後面）"""
+    """拖放檔案／資料夾追加至清單尾端（無論待機或轉檔中皆保留既有檔案，不清除原有清單）"""
     with self._batch_lock:
       batch_gen = self._batch_generation
+    scan_token = self._scan_token
 
     self._append_scan_count += 1
     self._update_queue_header()
+
+    def _finish_cancelled():
+      self._append_scan_count = max(0, self._append_scan_count - 1)
+      try:
+        self._update_queue_header()
+      except tk.TclError:
+        pass
 
     def _worker():
       collected: list[tuple[Path, str]] = []
       seen: set[Path] = set()
 
       for p in paths:
+        if not attach_to_running_batch and scan_token != self._scan_token:
+          self.root.after(0, _finish_cancelled)
+          return
         if p.is_file() and p.suffix.lower() == ".webp":
           resolved = p.resolve()
           if resolved not in seen:
@@ -3556,6 +5572,9 @@ class WebPConverterApp:
         elif p.is_dir():
           try:
             for sub in p.rglob("*.webp"):
+              if not attach_to_running_batch and scan_token != self._scan_token:
+                self.root.after(0, _finish_cancelled)
+                return
               resolved = sub.resolve()
               if resolved not in seen:
                 seen.add(resolved)
@@ -3569,18 +5588,33 @@ class WebPConverterApp:
 
       cur_lang = self.language
       meta_batch = self._read_metadata_batch(
-          [p for p, _ in collected], lang=cur_lang
+          [p for p, _ in collected],
+          lang=cur_lang,
+          cancel_token=(None if attach_to_running_batch else scan_token),
       )
+      if meta_batch is None:
+        self.root.after(0, _finish_cancelled)
+        return
+
       results = [
           (p, disp, info_str, det_fps, frame_durs, meta_raw)
           for (p, disp), (info_str, det_fps, frame_durs, meta_raw) in zip(
-              collected, meta_batch or []
+              collected, meta_batch
           )
       ]
 
       def _apply():
         self._append_scan_count = max(0, self._append_scan_count - 1)
         try:
+          if not attach_to_running_batch and scan_token != self._scan_token:
+            self._update_queue_header()
+            return
+
+          had_existing_files = bool(self.queue_files)
+          had_done_items = any(
+              s in ("done", "skipped") for s in self.queue_statuses
+          )
+
           existing_resolved: set[Path] = set()
           for q_path in self.queue_files:
             try:
@@ -3589,6 +5623,9 @@ class WebPConverterApp:
               existing_resolved.add(q_path)
 
           added_tasks: list[tuple[int, Path, float | None, list[int]]] = []
+          added_meta_info: list[
+              tuple[int, tuple[int | None, int | None, int] | None, list[int], str]
+          ] = []
           first_added_row: int | None = None
           dup_count = 0
           _, name_fg, info_fg = QUEUE_STATUS_STYLE["pending"]
@@ -3635,11 +5672,22 @@ class WebPConverterApp:
             self.queue_listbox.itemconfig(row_info, fg=info_fg, bg=bg)
 
             added_tasks.append((item_id, p, det_fps, frame_durs))
+            added_meta_info.append((item_id, meta_raw, frame_durs, info_str))
 
           if added_tasks and not self.is_running:
-            self._set_dir_virtual_text(
-                "dir_queue_total", count=len(self.queue_files)
-            )
+            if not had_existing_files:
+              if len(paths) == 1 and paths[0].is_dir():
+                self._set_dir_real_text(str(paths[0]))
+              elif len(self.queue_files) == 1:
+                self._set_dir_real_text(str(self.queue_files[0]))
+              else:
+                self._set_dir_virtual_text(
+                    "dir_dropped_files", count=len(self.queue_files)
+                )
+            else:
+              self._set_dir_virtual_text(
+                  "dir_queue_total", count=len(self.queue_files)
+              )
             if first_added_row is not None and not self._drag_active:
               self.queue_listbox.see(self.queue_listbox.size() - 1)
               self.queue_listbox.see(first_added_row)
@@ -3661,6 +5709,7 @@ class WebPConverterApp:
           appended_to_batch = False
           new_total = 0
           new_overall_pct = None
+          new_overall_eta = None
           with self._batch_lock:
             can_attach = (
                 self._batch_active
@@ -3674,15 +5723,26 @@ class WebPConverterApp:
               self._batch_tasks.extend(added_tasks)
               self._batch_total += len(added_tasks)
               new_total = self._batch_total
-              new_overall_pct = int(
-                  self._batch_processed * 100 / max(1, self._batch_total)
+              scale_for_batch = self._batch_scale_pct
+              fallback_work = self._batch_default_item_work
+              for iid, m_raw, f_durs, i_str in added_meta_info:
+                w_est = estimate_webp_pixel_work(
+                    m_raw, f_durs, info_text=i_str, scale_pct=scale_for_batch
+                )
+                self._batch_item_weights[iid] = (
+                    w_est if w_est is not None else fallback_work
+                )
+              new_overall_pct, new_overall_eta = (
+                  self._compute_overall_progress_locked(force_eta=True)
               )
               appended_to_batch = True
               self._batch_cond.notify_all()
 
           if appended_to_batch:
             if new_overall_pct is not None:
-              self.progress.set_percent(new_overall_pct)
+              self._apply_overall_progress_ui(
+                  new_overall_pct, new_overall_eta, active=True
+              )
             self.log(
                 self.t(
                     "log_added_to_batch",
@@ -3699,12 +5759,21 @@ class WebPConverterApp:
                     dup_note=dup_note,
                 )
             )
-          else:
+          elif had_done_items:
             self.log(
                 self.t(
                     "log_added_after_done",
                     count=len(added_tasks),
                     dup_note=dup_note,
+                )
+            )
+          elif had_existing_files:
+            self.log(
+                self.t(
+                    "log_added_to_queue",
+                    count=len(added_tasks),
+                    dup_note=dup_note,
+                    total=len(self.queue_files),
                 )
             )
         except tk.TclError:
@@ -3715,89 +5784,12 @@ class WebPConverterApp:
     threading.Thread(target=_worker, daemon=True).start()
 
   def on_files_dropped(self, dropped_paths: list[str]):
-    """處理拖放進視窗的檔案或資料夾（支援待機載入、轉檔中追加、與已完成清單後方接續加入）"""
+    """處理拖放進視窗的檔案或資料夾（無論待機或轉檔中皆追加至清單尾端，不清除原有檔案）"""
     paths = [Path(p) for p in dropped_paths if Path(p).exists()]
     if not paths:
       return
 
-    # 轉檔進行中：追加至清單尾端並依當下設定接續轉檔
-    if self.is_running:
-      self._append_dropped_items(paths, attach_to_running_batch=True)
-      return
-
-    # 清單已有已完成項目（包含全部完成或已追加待轉檔檔案）：不清空原清單，直接接續加在後面
-    if any(s in ("done", "skipped") for s in self.queue_statuses):
-      self._append_dropped_items(paths, attach_to_running_batch=False)
-      return
-
-    # 若只拖放單一資料夾，直接套用為目標路徑並掃描
-    if len(paths) == 1 and paths[0].is_dir():
-      self._set_dir_real_text(str(paths[0]))
-      self.scan_target_dir()
-      return
-
-    # 拖放單一/多個檔案或混合檔案與資料夾：於背景收集所有 .webp 與檔案資訊
-    self._scan_token += 1
-    current_token = self._scan_token
-    self.queue_frame.configure(text=self.t("frame_queue_scanning"))
-
-    def _worker():
-      collected: list[Path] = []
-      seen: set[Path] = set()
-
-      for p in paths:
-        if current_token != self._scan_token:
-          return
-        if p.is_file() and p.suffix.lower() == ".webp":
-          resolved = p.resolve()
-          if resolved not in seen:
-            seen.add(resolved)
-            collected.append(p)
-        elif p.is_dir():
-          try:
-            for sub in p.rglob("*.webp"):
-              if current_token != self._scan_token:
-                return
-              resolved = sub.resolve()
-              if resolved not in seen:
-                seen.add(resolved)
-                collected.append(sub)
-          except Exception:
-            pass
-
-      cur_lang = self.language
-      meta_batch = self._read_metadata_batch(
-          collected, lang=cur_lang, cancel_token=current_token
-      )
-      if meta_batch is None or current_token != self._scan_token:
-        return
-      display_items = [p.name for p in collected]
-      info_items = [m[0] for m in meta_batch]
-      fps_items = [m[1] for m in meta_batch]
-      dur_items = [m[2] for m in meta_batch]
-      meta_items = [m[3] for m in meta_batch]
-
-      def _apply():
-        if current_token != self._scan_token or self.is_running:
-          return
-        if len(collected) == 1:
-          self._set_dir_real_text(str(collected[0]))
-        elif len(collected) > 1:
-          self._set_dir_virtual_text("dir_dropped_files", count=len(collected))
-        else:
-          self._set_dir_real_text("")
-        self._set_queue_data(
-            collected,
-            display_items,
-            info_items,
-            fps_items,
-            dur_items,
-            meta_items,
-        )
-
-      self.root.after(0, _apply)
-
-    threading.Thread(target=_worker, daemon=True).start()
+    self._append_dropped_items(paths, attach_to_running_batch=self.is_running)
 
   def _on_dir_entry_commit(self):
     if self.is_running:
@@ -3913,6 +5905,7 @@ class WebPConverterApp:
 
     def _update():
       try:
+        self._hide_queue_hover_tip()
         self._cancel_queue_drag()
         self._clear_all_inline_progress_bars()
         self._stop_selection_preview(clear_canvas=True)
@@ -3985,6 +5978,7 @@ class WebPConverterApp:
 
   def _forward_overlay_wheel(self, event):
     """將滾輪捲動事件由清單內進度條轉發給 Listbox"""
+    self._hide_queue_hover_tip()
     try:
       delta = getattr(event, "delta", 0)
       if delta:
@@ -4037,6 +6031,13 @@ class WebPConverterApp:
             b, self._on_queue_right_click, e
         ),
     )
+    bar.bind(
+        "<Motion>",
+        lambda e, b=bar: self._forward_overlay_mouse_event(
+            b, self._on_queue_hover_motion, e
+        ),
+    )
+    bar.bind("<Leave>", self._on_queue_hover_leave)
     bar.bind("<MouseWheel>", self._forward_overlay_wheel)
     bar.bind("<Button-4>", self._forward_overlay_wheel)
     bar.bind("<Button-5>", self._forward_overlay_wheel)
@@ -4116,21 +6117,188 @@ class WebPConverterApp:
       self.queue_scroll_y.set(first, last)
     except tk.TclError:
       pass
+    cur_yscroll = (first, last)
+    if (
+        not self._syncing_listbox_sel
+        and self._last_queue_yscroll is not None
+        and cur_yscroll != self._last_queue_yscroll
+    ):
+      self._hide_queue_hover_tip()
+    self._last_queue_yscroll = cur_yscroll
     self._sync_inline_progress_overlays()
+
+  def _get_batch_active_elapsed_locked(self, now: float) -> float:
+    """呼叫端須持有 _batch_lock：計算扣除暫停時間後的實際轉檔經過秒數"""
+    if self._batch_start_ts is None:
+      return 0.0
+    paused = self._batch_paused_total_sec
+    if self._batch_pause_started_ts is not None:
+      paused += max(0.0, now - max(self._batch_start_ts, self._batch_pause_started_ts))
+    return max(0.0, (now - self._batch_start_ts) - paused)
+
+  def _set_item_actual_work(self, item_id: int, actual_work: float):
+    """背景工作執行緒呼叫：開啟檔案得知實際解析度與總幀數後，校準該檔像素工作量權重"""
+    actual_w = max(1.0, float(actual_work))
+    with self._batch_lock:
+      if not self._batch_active:
+        return
+      if self._batch_start_ts is None:
+        self._batch_start_ts = time.monotonic()
+      self._batch_item_weights[item_id] = actual_w
+      self._batch_active_done_work.setdefault(item_id, 0.0)
+
+  def _compute_overall_progress_locked(
+      self, now: float | None = None, force_eta: bool = False
+  ) -> tuple[float, float | None]:
+    """呼叫端須持有 _batch_lock：依總像素工作量計算平滑整體百分比與估算剩餘秒數"""
+    done_work = self._batch_encoded_work + sum(
+        self._batch_active_done_work.values()
+    )
+    rem_work = sum(
+        max(0.0, w - self._batch_active_done_work.get(iid, 0.0))
+        for iid, w in self._batch_item_weights.items()
+    )
+    total_work = done_work + rem_work
+
+    if total_work > 0.0:
+      raw_pct = (done_work * 100.0) / total_work
+      if rem_work > 0.0 or self._batch_tasks or self._active_worker_count > 0:
+        pct = min(99.9, max(0.0, raw_pct))
+      else:
+        pct = 100.0
+    else:
+      raw_pct = self._batch_processed * 100.0 / max(1, self._batch_total)
+      if self._batch_tasks or self._active_worker_count > 0:
+        pct = min(99.9, max(0.0, raw_pct))
+      else:
+        pct = min(100.0, max(0.0, raw_pct))
+
+    if now is None:
+      now = time.monotonic()
+
+    # 暫停期間凍結剩餘時間估算值，避免時間漂移
+    if self._batch_pause_started_ts is not None:
+      return pct, self._batch_last_eta_sec
+
+    active_elapsed = self._get_batch_active_elapsed_locked(now)
+    if active_elapsed > 0.0 and (
+        not self._batch_work_samples
+        or (active_elapsed - self._batch_work_samples[-1][0]) >= 0.4
+    ):
+      self._batch_work_samples.append((active_elapsed, done_work))
+      while (
+          len(self._batch_work_samples) > 2
+          and (active_elapsed - self._batch_work_samples[1][0]) >= 15.0
+      ):
+        self._batch_work_samples.popleft()
+
+    if force_eta or (now - self._batch_last_eta_ts) >= 0.5:
+      self._batch_last_eta_ts = now
+      if active_elapsed < 1.5 or done_work <= 0.0:
+        self._batch_last_eta_sec = None
+      else:
+        cum_rate = done_work / active_elapsed
+        raw_rate = cum_rate
+        if active_elapsed >= 6.0 and len(self._batch_work_samples) >= 2:
+          t0, w0 = self._batch_work_samples[0]
+          dt = active_elapsed - t0
+          dw = done_work - w0
+          if dt >= 3.0 and dw > 0.0:
+            raw_rate = 0.6 * (dw / dt) + 0.4 * cum_rate
+
+        if self._batch_ema_rate is None:
+          self._batch_ema_rate = raw_rate
+        else:
+          self._batch_ema_rate = 0.35 * raw_rate + 0.65 * self._batch_ema_rate
+
+        if self._batch_ema_rate > 0.0:
+          self._batch_last_eta_sec = max(0.0, rem_work / self._batch_ema_rate)
+        else:
+          self._batch_last_eta_sec = None
+
+    return pct, self._batch_last_eta_sec
+
+  def _apply_overall_progress_ui(
+      self, pct: float, eta_sec: float | None, active: bool = True
+  ):
+    """主執行緒限定：更新整體進度條平滑填滿比例與剩餘時間文字"""
+    self._overall_progress_pct = max(0.0, min(100.0, float(pct)))
+    self._overall_progress_active = bool(active)
+    try:
+      if active:
+        disp_pct = min(99, int(self._overall_progress_pct))
+        lbl = self.t("prog_eta_fmt", pct=disp_pct, eta=format_eta(eta_sec))
+        self.progress.set_progress(self._overall_progress_pct, lbl)
+      else:
+        self.progress.set_progress(self._overall_progress_pct, None)
+    except tk.TclError:
+      pass
+
+  def _finish_overall_progress_ui(self, completed: bool):
+    """主執行緒限定：批次結束或中斷時停止定時更新並收斂整體進度條顯示"""
+    self._cancel_eta_tick()
+    if completed:
+      self._apply_overall_progress_ui(100.0, None, active=False)
+    else:
+      self._apply_overall_progress_ui(
+          self._overall_progress_pct, None, active=False
+      )
+
+  def _cancel_eta_tick(self):
+    if self._eta_tick_after_id is not None:
+      try:
+        self.root.after_cancel(self._eta_tick_after_id)
+      except tk.TclError:
+        pass
+      self._eta_tick_after_id = None
+
+  def _start_eta_tick(self):
+    self._cancel_eta_tick()
+    try:
+      self._eta_tick_after_id = self.root.after(500, self._eta_tick)
+    except tk.TclError:
+      self._eta_tick_after_id = None
+
+  def _eta_tick(self):
+    """主執行緒定時回呼（0.5 秒）：即使單幀耗時較長也能穩定刷新剩餘時間估算"""
+    self._eta_tick_after_id = None
+    with self._batch_lock:
+      if not self._batch_active or self.stop_event.is_set():
+        return
+      overall_pct, overall_eta = self._compute_overall_progress_locked()
+    self._apply_overall_progress_ui(overall_pct, overall_eta, active=True)
+    try:
+      self._eta_tick_after_id = self.root.after(500, self._eta_tick)
+    except tk.TclError:
+      self._eta_tick_after_id = None
 
   def _report_item_progress(
       self,
       item_id: int,
       percent: int | None = None,
       fps_val: float | None = None,
+      completed_work: float | None = None,
   ):
-    """背景工作執行緒呼叫：合併節流回報單檔進度 % 與即時 FPS（最多 20 Hz 批次刷新 UI）"""
+    """背景工作執行緒呼叫：合併節流回報單檔進度 %、即時 FPS 與已完成像素工作量"""
     schedule = False
     with self._batch_lock:
+      work_changed = False
+      if completed_work is not None and item_id in self._batch_item_weights:
+        clamped_w = max(
+            0.0, min(self._batch_item_weights[item_id], float(completed_work))
+        )
+        if clamped_w != self._batch_active_done_work.get(item_id):
+          self._batch_active_done_work[item_id] = clamped_w
+          work_changed = True
+
       cur_pct, cur_fps = self._item_live_progress.get(item_id, (0, None))
       new_pct = cur_pct if percent is None else max(0, min(100, int(percent)))
       new_fps = cur_fps if fps_val is None else float(fps_val)
-      if (new_pct, new_fps) == (cur_pct, cur_fps) and item_id in self._item_live_progress:
+      if (
+          not work_changed
+          and (new_pct, new_fps) == (cur_pct, cur_fps)
+          and item_id in self._item_live_progress
+      ):
         return
       self._item_live_progress[item_id] = (new_pct, new_fps)
       self._dirty_progress_ids.add(item_id)
@@ -4146,7 +6314,7 @@ class WebPConverterApp:
           self._progress_flush_scheduled = False
 
   def _flush_queue_progress_ui(self):
-    """主執行緒限定：將批次暫存的各檔案進度與 FPS 同步刷新至清單內嵌進度條"""
+    """主執行緒限定：將批次暫存的各檔案進度、FPS 與平滑整體進度同步刷新至 UI"""
     with self._batch_lock:
       self._progress_flush_scheduled = False
       dirty = list(self._dirty_progress_ids)
@@ -4156,6 +6324,11 @@ class WebPConverterApp:
           for iid in dirty
           if iid in self._item_live_progress
       }
+      overall_snap = (
+          self._compute_overall_progress_locked()
+          if (self._batch_active and not self.stop_event.is_set())
+          else None
+      )
 
     need_sync = False
     for iid, snap in snapshots.items():
@@ -4173,6 +6346,11 @@ class WebPConverterApp:
 
     if need_sync:
       self._sync_inline_progress_overlays()
+
+    if overall_snap is not None:
+      self._apply_overall_progress_ui(
+          overall_snap[0], overall_snap[1], active=True
+      )
 
   def _apply_queue_item_status(
       self, idx: int, status: str, scroll_to: bool = False
@@ -4198,6 +6376,11 @@ class WebPConverterApp:
           row_name
       ) or self.queue_listbox.selection_includes(row_info)
       yview = self.queue_listbox.yview()
+      top_row: int | None = None
+      try:
+        top_row = int(self.queue_listbox.index("@0,0"))
+      except Exception:
+        top_row = None
 
       self._syncing_listbox_sel = True
       try:
@@ -4212,10 +6395,15 @@ class WebPConverterApp:
       finally:
         self._syncing_listbox_sel = False
 
-      # 使用者正在清單中拖拉排序時暫停自動捲動，避免畫面跳動干擾拖放位置
+      # 預設維持使用者目前捲動位置（精確還原頂端列，避免轉檔推進時強制跳回）
       if scroll_to and not self._drag_active:
         self.queue_listbox.see(row_info)
         self.queue_listbox.see(row_name)
+      elif top_row is not None:
+        try:
+          self.queue_listbox.yview(top_row)
+        except Exception:
+          self.queue_listbox.yview_moveto(yview[0])
       else:
         self.queue_listbox.yview_moveto(yview[0])
 
@@ -4229,6 +6417,7 @@ class WebPConverterApp:
 
       self._sync_inline_progress_overlays()
       self._update_queue_header()
+      self._update_remove_btn_state()
       self._update_clear_done_btn_state()
     except tk.TclError:
       pass
@@ -4255,7 +6444,7 @@ class WebPConverterApp:
     return truncate_filename_middle(self.preview_filename, max_chars=max_chars)
 
   def _preview_prep_worker(self):
-    """專用背景縮放執行緒：將預覽圖片縮放移出編碼熱迴圈，僅處理最新 1 幀不累積記憶體"""
+    """專用背景預備執行緒：Windows GDI 模式免縮放直接封裝 BGRX；其餘平台預先縮放"""
     while True:
       with self.preview_lock:
         while self._preview_raw_slot is None and not self._preview_prep_stop:
@@ -4272,17 +6461,40 @@ class WebPConverterApp:
         canvas_w, canvas_h = self.preview_canvas_size
 
       exact = self.exact_preview_size
+      upscale = self.upscale_preview
+      use_gdi = self._gdi_enabled
       try:
-        if exact:
-          if exact_target is not None and rgb_frame.size != exact_target:
-            rgb_frame = rgb_frame.resize(
-                exact_target, Image.Resampling.BILINEAR
-            )
+        orig_img = rgb_frame
+        if (
+            orig_img.width > PREVIEW_MAX_CACHE[0]
+            or orig_img.height > PREVIEW_MAX_CACHE[1]
+        ):
+          orig_img = orig_img.copy()
+          orig_img.thumbnail(PREVIEW_MAX_CACHE, Image.Resampling.BILINEAR)
+
+        src_size = orig_img.size
+        if use_gdi:
+          if orig_img.mode != "RGB":
+            orig_img = orig_img.convert("RGB")
+          dib_bytes = orig_img.tobytes("raw", "BGRX")
+          prepared_img = None
+          kept_orig = None
         else:
-          max_w = min(PREVIEW_MAX_CACHE[0], max(64, canvas_w))
-          max_h = min(PREVIEW_MAX_CACHE[1], max(64, canvas_h))
-          if rgb_frame.width > max_w or rgb_frame.height > max_h:
-            rgb_frame.thumbnail((max_w, max_h), Image.Resampling.BILINEAR)
+          tw, th = compute_preview_display_size(
+              src_size[0],
+              src_size[1],
+              canvas_w,
+              canvas_h,
+              exact,
+              exact_target,
+              upscale,
+          )
+          if src_size == (tw, th):
+            prepared_img = orig_img
+          else:
+            prepared_img = orig_img.resize((tw, th), Image.Resampling.BILINEAR)
+          dib_bytes = None
+          kept_orig = orig_img
       except Exception:
         continue
 
@@ -4292,9 +6504,13 @@ class WebPConverterApp:
         self._next_frame_id += 1
         self._latest_preview_frame = (
             self._next_frame_id,
-            rgb_frame,
+            prepared_img,
+            kept_orig,
+            dib_bytes,
+            src_size,
             frame_idx,
             max(total_frames, frame_idx),
+            exact_target,
         )
 
   def _push_preview_frame(
@@ -4385,7 +6601,48 @@ class WebPConverterApp:
     except tk.TclError:
       pass
 
+  def _cancel_resize_timers(self):
+    for attr in (
+        "_resize_fast_after_id",
+        "_resize_hq_after_id",
+        "_resize_info_after_id",
+    ):
+      aid = getattr(self, attr, None)
+      if aid is not None:
+        try:
+          self.root.after_cancel(aid)
+        except tk.TclError:
+          pass
+        setattr(self, attr, None)
+    self._resizing_preview = False
+
+  def _run_resize_fast_redraw(self):
+    self._resize_fast_after_id = None
+    self._last_resize_draw_ts = time.monotonic()
+    self._redraw_canvas(fast=True)
+
+  def _run_resize_hq_redraw(self):
+    self._resize_hq_after_id = None
+    if self._resize_fast_after_id is not None:
+      try:
+        self.root.after_cancel(self._resize_fast_after_id)
+      except tk.TclError:
+        pass
+      self._resize_fast_after_id = None
+    self._resizing_preview = False
+    if self._gdi_enabled and self._gdi_surface is not None:
+      self._gdi_surface.request_hq_repaint()
+      self._sync_preview_backend_badge()
+      self._refresh_preview_info_label()
+    else:
+      self._redraw_canvas(fast=False)
+
+  def _run_resize_info_refresh(self):
+    self._resize_info_after_id = None
+    self._refresh_preview_info_label()
+
   def _on_canvas_resize(self, _event=None):
+    """預覽畫布縮放回呼：Windows 下由 Win32 GDI 同步原生拉伸，停手後補繪 HALFTONE 與資訊列"""
     try:
       w = self.preview_canvas.winfo_width()
       h = self.preview_canvas.winfo_height()
@@ -4395,15 +6652,104 @@ class WebPConverterApp:
       self.preview_canvas.coords(self._canvas_img_id, w // 2, h // 2)
       self.preview_canvas.coords(self._canvas_text_id, w // 2, h // 2)
 
-      if (w, h) != self._last_canvas_size:
-        self._last_canvas_size = (w, h)
-        with self.preview_lock:
-          self.preview_canvas_size = (w, h)
-        self._redraw_canvas(force=True)
+      if (w, h) == self._last_canvas_size:
+        return
+
+      self._last_canvas_size = (w, h)
+      with self.preview_lock:
+        self.preview_canvas_size = (w, h)
+
+      if (
+          self.current_frame_entry is not None
+          and self.enable_preview
+          and self.preview_active
+      ):
+        (
+            frame_id,
+            _,
+            _,
+            dib_bytes,
+            src_size,
+            _,
+            _,
+            exact_target,
+        ) = self.current_frame_entry
+        tw, th = compute_preview_display_size(
+            src_size[0],
+            src_size[1],
+            w,
+            h,
+            self.exact_preview_size,
+            exact_target,
+            self.upscale_preview,
+        )
+
+        # Windows 原生 GDI 路徑：WM_SIZE 已同步拉伸重繪，這裡只更新顯示尺寸與排程停手高畫質補繪
+        if self._gdi_enabled and self._gdi_surface is not None and dib_bytes is not None:
+          self._last_display_img_size = (tw, th)
+          if self._resize_info_after_id is not None:
+            try:
+              self.root.after_cancel(self._resize_info_after_id)
+            except tk.TclError:
+              pass
+          self._resize_info_after_id = self.root.after(
+              80, self._run_resize_info_refresh
+          )
+          if self._resize_hq_after_id is not None:
+            try:
+              self.root.after_cancel(self._resize_hq_after_id)
+            except tk.TclError:
+              pass
+          self._resize_hq_after_id = self.root.after(
+              120, self._run_resize_hq_redraw
+          )
+          return
+
+        # 非 Windows 回退路徑：實際顯示像素尺寸未變時跳過重建 PhotoImage
+        if (
+            self._displayed_frame_id == frame_id
+            and self._displayed_render_key == (tw, th, False)
+        ):
+          if self._resize_info_after_id is not None:
+            try:
+              self.root.after_cancel(self._resize_info_after_id)
+            except tk.TclError:
+              pass
+          self._resize_info_after_id = self.root.after(
+              80, self._run_resize_info_refresh
+          )
+          return
+
+        self._resizing_preview = True
+        now = time.monotonic()
+        if (now - self._last_resize_draw_ts) >= 0.045:
+          if self._resize_fast_after_id is not None:
+            try:
+              self.root.after_cancel(self._resize_fast_after_id)
+            except tk.TclError:
+              pass
+            self._resize_fast_after_id = None
+          self._last_resize_draw_ts = now
+          self._redraw_canvas(fast=True)
+        elif self._resize_fast_after_id is None:
+          self._resize_fast_after_id = self.root.after(
+              45, self._run_resize_fast_redraw
+          )
+
+        if self._resize_hq_after_id is not None:
+          try:
+            self.root.after_cancel(self._resize_hq_after_id)
+          except tk.TclError:
+            pass
+        self._resize_hq_after_id = self.root.after(
+            120, self._run_resize_hq_redraw
+        )
+      else:
+        self._refresh_preview_info_label()
     except tk.TclError:
       pass
 
-  def _redraw_canvas(self, force: bool = False):
+  def _redraw_canvas(self, force: bool = False, fast: bool = False):
     try:
       w = self.preview_canvas.winfo_width()
       h = self.preview_canvas.winfo_height()
@@ -4417,37 +6763,102 @@ class WebPConverterApp:
           and self.enable_preview
           and self.preview_active
       ):
-        frame_id, frame_img, frame_idx, total_frames = self.current_frame_entry
+        (
+            frame_id,
+            prepared_img,
+            orig_img,
+            dib_bytes,
+            src_size,
+            frame_idx,
+            total_frames,
+            exact_target,
+        ) = self.current_frame_entry
         exact = self.exact_preview_size
-        render_key = (0, 0, True) if exact else (w, h, False)
+        upscale = self.upscale_preview
+        tw, th = compute_preview_display_size(
+            src_size[0],
+            src_size[1],
+            w,
+            h,
+            exact,
+            exact_target,
+            upscale,
+        )
 
-        # 同一影格且顯示尺寸條件未變時直接略過，零重繪
-        if (
-            not force
-            and self._displayed_frame_id == frame_id
-            and self._displayed_render_key == render_key
-        ):
-          return
+        # Windows 原生 Win32 GDI 繪製路徑（完全略過 ImageTk.PhotoImage 與主執行緒像素縮放）
+        if self._gdi_enabled and self._gdi_surface is not None and dib_bytes is not None:
+          render_key = (tw, th, bool(fast))
+          if (
+              not force
+              and self._displayed_frame_id == frame_id
+              and self._displayed_render_key == render_key
+          ):
+            return
 
-        # 背景已預先縮放；僅當視窗剛被拉小而圖片超出畫布時才於主執行緒微調
-        if exact or (frame_img.width <= w and frame_img.height <= h):
-          display_img = frame_img
+          self.current_photo = None
+          self._displayed_frame_id = frame_id
+          self._displayed_render_key = render_key
+          self._last_display_img_size = (tw, th)
+          self.preview_canvas.itemconfigure(
+              self._canvas_text_id, state="hidden"
+          )
+          self.preview_canvas.itemconfigure(
+              self._canvas_img_id, image="", state="hidden"
+          )
+          self._gdi_surface.set_frame(
+              dib_bytes,
+              src_size[0],
+              src_size[1],
+              exact=exact,
+              exact_target=exact_target,
+              upscale=upscale,
+              fast=fast,
+          )
+          self._sync_preview_backend_badge()
+          disp_w, disp_h = tw, th
         else:
-          display_img = frame_img.copy()
-          display_img.thumbnail((w, h), Image.Resampling.BILINEAR)
+          if self._gdi_surface is not None:
+            self._gdi_surface.clear()
+          if orig_img is None:
+            return
+          use_fast = bool(fast or self._resizing_preview)
+          if prepared_img is not None and prepared_img.size == (tw, th):
+            render_key = (tw, th, False)
+          else:
+            render_key = (tw, th, use_fast)
 
-        photo = ImageTk.PhotoImage(display_img)
-        self.current_photo = photo
-        self._displayed_frame_id = frame_id
-        self._displayed_render_key = render_key
-        self._last_display_img_size = (display_img.width, display_img.height)
+          if (
+              not force
+              and self._displayed_frame_id == frame_id
+              and self._displayed_render_key == render_key
+          ):
+            return
 
-        self.preview_canvas.itemconfigure(
-            self._canvas_text_id, state="hidden"
-        )
-        self.preview_canvas.itemconfigure(
-            self._canvas_img_id, image=photo, state="normal"
-        )
+          if prepared_img is not None and prepared_img.size == (tw, th):
+            display_img = prepared_img
+          elif orig_img.size == (tw, th):
+            display_img = orig_img
+          else:
+            resample = (
+                Image.Resampling.NEAREST
+                if use_fast
+                else Image.Resampling.BILINEAR
+            )
+            display_img = orig_img.resize((tw, th), resample)
+
+          photo = ImageTk.PhotoImage(display_img)
+          self.current_photo = photo
+          self._displayed_frame_id = frame_id
+          self._displayed_render_key = render_key
+          disp_w, disp_h = display_img.width, display_img.height
+          self._last_display_img_size = (disp_w, disp_h)
+
+          self.preview_canvas.itemconfigure(
+              self._canvas_text_id, state="hidden"
+          )
+          self.preview_canvas.itemconfigure(
+              self._canvas_img_id, image=photo, state="normal"
+          )
 
         short_name = self._format_display_filename(w)
         if self._preview_mode == "conversion":
@@ -4457,8 +6868,8 @@ class WebPConverterApp:
                   name=short_name,
                   frame=frame_idx,
                   total=total_frames,
-                  w=display_img.width,
-                  h=display_img.height,
+                  w=disp_w,
+                  h=disp_h,
               )
           )
         else:
@@ -4468,8 +6879,8 @@ class WebPConverterApp:
                   name=short_name,
                   frame=frame_idx,
                   total=total_frames,
-                  w=display_img.width,
-                  h=display_img.height,
+                  w=disp_w,
+                  h=disp_h,
                   fps=fps_label,
               )
           )
@@ -4478,6 +6889,8 @@ class WebPConverterApp:
         self._displayed_render_key = None
         self._last_display_img_size = None
         self.current_photo = None
+        if self._gdi_surface is not None:
+          self._gdi_surface.clear()
         self.preview_canvas.itemconfigure(
             self._canvas_img_id, image="", state="hidden"
         )
@@ -4519,7 +6932,7 @@ class WebPConverterApp:
           and self.enable_preview
           and self._last_display_img_size is not None
       ):
-        _, _, frame_idx, total_frames = self.current_frame_entry
+        _, _, _, _, _, frame_idx, total_frames, _ = self.current_frame_entry
         disp_w, disp_h = self._last_display_img_size
         if self._preview_mode == "conversion":
           self._set_preview_info(
@@ -4988,6 +7401,7 @@ class WebPConverterApp:
         continue
 
   def _cancel_preview_timer(self):
+    self._cancel_resize_timers()
     if self.preview_after_id is not None:
       try:
         self.root.after_cancel(self.preview_after_id)
@@ -5044,6 +7458,13 @@ class WebPConverterApp:
   def on_toggle_auto_fps(self):
     self.auto_source_fps = self.auto_fps_var.get()
 
+  def on_toggle_avg_bitrate(self):
+    self.use_avg_bitrate = bool(self.use_avg_bitrate_var.get())
+    if not self.is_running:
+      self.entry_avg_bitrate.configure(
+          state="normal" if self.use_avg_bitrate else "disabled"
+      )
+
   def on_toggle_delete(self):
     self.delete_after_convert = self.delete_var.get()
     if self.is_running:
@@ -5055,10 +7476,10 @@ class WebPConverterApp:
       return
     self.enable_preview = bool(self.preview_var.get())
     self._user_enable_preview = self.enable_preview
-    # 主預覽關閉時停用子選項
-    self.chk_exact_preview.configure(
-        state="normal" if self.enable_preview else "disabled"
-    )
+    # 主預覽關閉時停用所有預覽子選項
+    sub_state = "normal" if self.enable_preview else "disabled"
+    self.chk_exact_preview.configure(state=sub_state)
+    self.chk_upscale_preview.configure(state=sub_state)
     if self.is_running:
       status = self.t("state_on" if self.enable_preview else "state_off")
       self.log(self.t("log_toggle_preview", status=status))
@@ -5085,27 +7506,32 @@ class WebPConverterApp:
     if self._preview_forced_off:
       return
     self.exact_preview_size = bool(self.exact_preview_var.get())
+    self.upscale_preview = bool(self.upscale_preview_var.get())
+    # 與「允許預覽放大至預覽框邊緣」互斥
+    if self.exact_preview_size and self.upscale_preview:
+      self.upscale_preview = False
+      self.upscale_preview_var.set(False)
     if self.is_running and self.enable_preview:
       status = self.t("state_on" if self.exact_preview_size else "state_off")
       self.log(self.t("log_toggle_exact", status=status))
 
-    # 切回固定輸出解析度時清掉可能已縮小的舊影格，等待下一幀以原輸出解析度顯示
-    if self.exact_preview_size:
-      with self.preview_lock:
-        self._preview_raw_slot = None
-        self._latest_preview_frame = None
-      self.current_frame_entry = None
-      self._displayed_frame_id = None
-      self._set_preview_status("preview_loading")
-
-    if (
-        self._preview_mode == "selection"
-        and not self.is_running
-        and self.enable_preview
-    ):
-      self._sync_selection_preview(force_restart=True)
-    elif self.preview_active and self.enable_preview:
+    if self.preview_active and self.enable_preview:
       self._adjust_window_size_for_preview()
+      self._redraw_canvas(force=True)
+
+  def on_toggle_upscale_preview(self):
+    if self._preview_forced_off:
+      return
+    self.upscale_preview = bool(self.upscale_preview_var.get())
+    # 與「預覽固定為輸出解析度」互斥
+    if self.upscale_preview and self.exact_preview_size:
+      self.exact_preview_size = False
+      self.exact_preview_var.set(False)
+    if self.is_running and self.enable_preview:
+      status = self.t("state_on" if self.upscale_preview else "state_off")
+      self.log(self.t("log_toggle_upscale", status=status))
+
+    if self.preview_active and self.enable_preview:
       self._redraw_canvas(force=True)
 
   def log(self, message: str):
@@ -5130,6 +7556,14 @@ class WebPConverterApp:
       self.chk_auto_fps.configure(state=input_state)
       self.combo_preset.configure(state=combo_state)
       self.combo_concurrency.configure(state=combo_state)
+      self.chk_avg_bitrate.configure(state=input_state)
+      self.entry_avg_bitrate.configure(
+          state=(
+              "disabled"
+              if running
+              else ("normal" if self.use_avg_bitrate_var.get() else "disabled")
+          )
+      )
       self.combo_conflict.configure(state=combo_state)
       self.scale_slider.configure(state=input_state)
       if running:
@@ -5139,33 +7573,32 @@ class WebPConverterApp:
         btn_state = "disabled" if self.stop_event.is_set() else "normal"
         self.btn_start_pause.configure(state=btn_state, text=pause_text)
         self.btn_stop.configure(state=btn_state)
-        self.btn_remove_selected.configure(state="disabled")
-        self.btn_clear_done.configure(state="disabled")
-        self.btn_save_queue.configure(state="disabled")
-        self.btn_load_queue.configure(state="disabled")
+        self._update_queue_toolbar_states()
         if self._preview_forced_off:
           self.preview_var.set(False)
           self.chk_preview.configure(state="disabled")
           self.chk_exact_preview.configure(state="disabled")
+          self.chk_upscale_preview.configure(state="disabled")
         else:
+          sub_state = "normal" if self.enable_preview else "disabled"
           self.chk_preview.configure(state="normal")
-          self.chk_exact_preview.configure(
-              state="normal" if self.enable_preview else "disabled"
-          )
+          self.chk_exact_preview.configure(state=sub_state)
+          self.chk_upscale_preview.configure(state=sub_state)
       else:
         if self._preview_forced_off:
           self._preview_forced_off = False
           self.enable_preview = self._user_enable_preview
           self.preview_var.set(self._user_enable_preview)
+        sub_state = "normal" if self.enable_preview else "disabled"
         self.chk_preview.configure(state="normal")
-        self.chk_exact_preview.configure(
-            state="normal" if self.enable_preview else "disabled"
-        )
+        self.chk_exact_preview.configure(state=sub_state)
+        self.chk_upscale_preview.configure(state=sub_state)
         self.btn_start_pause.configure(
             state="normal", text=self.t("btn_start")
         )
         self.btn_stop.configure(state="disabled")
         self._update_queue_toolbar_states()
+        self._priority_guard.leave_conversion()
 
     if threading.current_thread() is threading.main_thread():
       _update()
@@ -5182,11 +7615,22 @@ class WebPConverterApp:
   def toggle_pause(self):
     if not self.is_running or self.stop_event.is_set():
       return
+    now = time.monotonic()
     if self.resume_event.is_set():
+      with self._batch_lock:
+        if self._batch_pause_started_ts is None:
+          self._batch_pause_started_ts = now
       self.resume_event.clear()
       self.btn_start_pause.configure(text=self.t("btn_resume"))
       self.log(self.t("log_paused"))
     else:
+      with self._batch_lock:
+        if self._batch_pause_started_ts is not None:
+          if self._batch_start_ts is not None:
+            self._batch_paused_total_sec += max(
+                0.0, now - max(self._batch_start_ts, self._batch_pause_started_ts)
+            )
+          self._batch_pause_started_ts = None
       self.resume_event.set()
       self.btn_start_pause.configure(text=self.t("btn_pause"))
       self.log(self.t("log_resumed"))
@@ -5197,6 +7641,7 @@ class WebPConverterApp:
     self.stop_event.set()
     self.resume_event.set()
     with self._batch_lock:
+      self._batch_pause_started_ts = None
       self._batch_cond.notify_all()
     self.btn_start_pause.configure(state="disabled")
     self.btn_stop.configure(state="disabled")
@@ -5213,32 +7658,27 @@ class WebPConverterApp:
       return
 
     # 僅處理尚未完成（未打勾）的項目；若全部都已完成則詢問是否重新轉檔
-    tasks = [
-        (
-            self.queue_item_ids[i],
-            p,
-            self.queue_detected_fps[i],
-            list(self.queue_frame_durations[i]),
-        )
-        for i, p in enumerate(self.queue_files)
-        if self.queue_statuses[i] != "done"
+    selected_indices_for_batch = [
+        i for i in range(len(self.queue_files)) if self.queue_statuses[i] != "done"
     ]
-    if not tasks:
+    if not selected_indices_for_batch:
       if not messagebox.askyesno(
           self.t("dlg_title_info"), self.t("msg_all_done_reconvert")
       ):
         return
       for i in range(len(self.queue_files)):
         self._apply_queue_item_status(i, "pending")
-      tasks = [
-          (
-              self.queue_item_ids[i],
-              p,
-              self.queue_detected_fps[i],
-              list(self.queue_frame_durations[i]),
-          )
-          for i, p in enumerate(self.queue_files)
-      ]
+      selected_indices_for_batch = list(range(len(self.queue_files)))
+
+    tasks = [
+        (
+            self.queue_item_ids[i],
+            self.queue_files[i],
+            self.queue_detected_fps[i],
+            list(self.queue_frame_durations[i]),
+        )
+        for i in selected_indices_for_batch
+    ]
 
     auto_source_fps = bool(self.auto_fps_var.get())
     try:
@@ -5248,6 +7688,21 @@ class WebPConverterApp:
     except ValueError:
       messagebox.showerror(self.t("dlg_title_error"), self.t("msg_invalid_fps"))
       return
+
+    use_avg_bitrate = bool(self.use_avg_bitrate_var.get())
+    avg_bitrate_kbps: int | None = None
+    if use_avg_bitrate:
+      try:
+        parsed_br = int(self.avg_bitrate_var.get().strip())
+        if not (1 <= parsed_br <= MAX_AVG_BITRATE_KBPS):
+          raise ValueError
+        avg_bitrate_kbps = parsed_br
+        self.saved_avg_bitrate_kbps = str(parsed_br)
+      except ValueError:
+        messagebox.showerror(
+            self.t("dlg_title_error"), self.t("msg_invalid_bitrate")
+        )
+        return
 
     preset_code = self._preset_label_to_code.get(
         self.preset_var.get(), DEFAULT_PRESET
@@ -5310,6 +7765,25 @@ class WebPConverterApp:
         self._latest_conv_fps_val = None
         self._latest_conv_fps_label = None
 
+    # 預先以快取解析度與總幀數計算每個待轉項目的像素工作量權重（缺漏者以同批均值補估）
+    raw_weights: list[tuple[int, float | None]] = []
+    known_weights: list[float] = []
+    for i in selected_indices_for_batch:
+      w_est = estimate_webp_pixel_work(
+          self.queue_meta_raw[i],
+          self.queue_frame_durations[i],
+          info_text=self.queue_info_texts[i],
+          scale_pct=scale_pct,
+      )
+      raw_weights.append((self.queue_item_ids[i], w_est))
+      if w_est is not None:
+        known_weights.append(w_est)
+    default_item_work = (
+        (sum(known_weights) / len(known_weights))
+        if known_weights
+        else 1_000_000.0
+    )
+
     with self._batch_lock:
       self._batch_generation += 1
       self._batch_tasks = deque(tasks)
@@ -5323,9 +7797,27 @@ class WebPConverterApp:
       self._batch_success_count = 0
       self._batch_skipped_count = 0
       self._reserved_output_paths.clear()
+      self._batch_scale_pct = scale_pct
+      self._batch_default_item_work = default_item_work
+      self._batch_item_weights = {
+          iid: (w if w is not None else default_item_work)
+          for iid, w in raw_weights
+      }
+      self._batch_active_done_work.clear()
+      self._batch_encoded_work = 0.0
+      self._batch_start_ts = None
+      self._batch_pause_started_ts = None
+      self._batch_paused_total_sec = 0.0
+      self._batch_work_samples.clear()
+      self._batch_ema_rate = None
+      self._batch_last_eta_ts = 0.0
+      self._batch_last_eta_sec = None
       self._batch_active = True
 
+    self._apply_overall_progress_ui(0.0, None, active=True)
+    self._start_eta_tick()
     self.set_controls_state(running=True)
+    self._priority_guard.enter_conversion()
 
     thread = threading.Thread(
         target=self._run_batch,
@@ -5336,6 +7828,7 @@ class WebPConverterApp:
             preset_code,
             concurrency,
             conflict_policy,
+            avg_bitrate_kbps,
         ),
         daemon=True,
     )
@@ -5381,6 +7874,8 @@ class WebPConverterApp:
       preset_key: str,
       cached_durations: list[int] | None = None,
       allow_preview: bool = True,
+      avg_bitrate_kbps: int | None = None,
+      worker_count: int = DEFAULT_CONCURRENCY,
   ) -> bool:
     aborted = False
     temp_mp4 = output_mp4.with_name(f"{output_mp4.name}.tmp")
@@ -5456,7 +7951,12 @@ class WebPConverterApp:
           session_id = self._try_claim_preview(
               item_id, webp_path.name, (width, height)
           )
-        self._report_item_progress(item_id, percent=0, fps_val=None)
+        frame_pixels = float(max(1, width * height))
+        actual_item_work = frame_pixels * float(total_frames)
+        self._set_item_actual_work(item_id, actual_item_work)
+        self._report_item_progress(
+            item_id, percent=0, fps_val=None, completed_work=0.0
+        )
 
         # 生產者－消費者雙執行緒管線：解碼與 libswscale 縮放／轉 YUV420P 與 libx265 編碼並行
         frame_queue: queue.Queue = queue.Queue(maxsize=DECODE_QUEUE_MAXSIZE)
@@ -5559,7 +8059,12 @@ class WebPConverterApp:
             stream.width = width
             stream.height = height
             stream.pix_fmt = "yuv420p"
-            stream.options = {"preset": preset_key}
+            bitrate_bps, stream_opts = build_libx265_rate_control(
+                preset_key, avg_bitrate_kbps, worker_count=worker_count
+            )
+            if bitrate_bps is not None:
+              stream.bit_rate = bitrate_bps
+            stream.options = stream_opts
 
             if use_vfr:
               # 同時設定 muxer 與 codec_context 時間基準為 1/1000s（毫秒級 VFR）
@@ -5651,7 +8156,12 @@ class WebPConverterApp:
 
               if pct_update is not None or fps_update is not None:
                 self._report_item_progress(
-                    item_id, percent=pct_update, fps_val=fps_update
+                    item_id,
+                    percent=pct_update,
+                    fps_val=fps_update,
+                    completed_work=min(
+                        actual_item_work, float(frame_idx) * frame_pixels
+                    ),
                 )
 
               if (
@@ -5676,7 +8186,9 @@ class WebPConverterApp:
                   )
                 else:
                   container.mux(packet)
-              self._report_item_progress(item_id, percent=100)
+              self._report_item_progress(
+                  item_id, percent=100, completed_work=actual_item_work
+              )
         finally:
           # 務必在 Image.open 上下文關閉前結束解碼執行緒，避免跨執行緒操作已關閉的 PIL Image
           producer_stop.set()
@@ -5753,6 +8265,7 @@ class WebPConverterApp:
       preset_key: str,
       concurrency: int = DEFAULT_CONCURRENCY,
       conflict_policy: str = DEFAULT_CONFLICT_POLICY,
+      avg_bitrate_kbps: int | None = None,
   ):
     try:
       with self._batch_lock:
@@ -5811,6 +8324,7 @@ class WebPConverterApp:
             cur_total = self._batch_total
 
           reserved_key: Path | None = None
+          item_completed = False
           try:
             if not webp_path.exists():
               self._set_queue_item_status_by_id(item_id, "failed")
@@ -5829,9 +8343,7 @@ class WebPConverterApp:
                 webp_path, conflict_policy
             )
             if output_mp4 is None:
-              self._set_queue_item_status_by_id(
-                  item_id, "skipped", scroll_to=True
-              )
+              self._set_queue_item_status_by_id(item_id, "skipped")
               self.log(
                   self.t(
                       "log_processing_file",
@@ -5850,9 +8362,7 @@ class WebPConverterApp:
                 self._batch_skipped_count += 1
               continue
 
-            self._set_queue_item_status_by_id(
-                item_id, "processing", scroll_to=True
-            )
+            self._set_queue_item_status_by_id(item_id, "processing")
             self.log(
                 self.t(
                     "log_processing_file",
@@ -5875,12 +8385,15 @@ class WebPConverterApp:
                   preset_key,
                   cached_durations=cached_durs,
                   allow_preview=allow_preview,
+                  avg_bitrate_kbps=avg_bitrate_kbps,
+                  worker_count=worker_count,
               )
               if not completed:
                 self._set_queue_item_status_by_id(item_id, "pending")
                 self.log(self.t("log_aborted_file", name=output_mp4.name))
                 continue
 
+              item_completed = True
               self._set_queue_item_status_by_id(item_id, "done")
               self.log(self.t("log_done_file", path=output_mp4))
               with self._batch_lock:
@@ -5898,24 +8411,30 @@ class WebPConverterApp:
               self._set_queue_item_status_by_id(item_id, "failed")
               self.log(self.t("log_convert_err", err=e))
           finally:
+            overall_snap: tuple[float, float | None] | None = None
             with self._batch_lock:
               if reserved_key is not None:
                 self._reserved_output_paths.discard(reserved_key)
+              item_weight = self._batch_item_weights.pop(item_id, 0.0)
+              active_done = self._batch_active_done_work.pop(item_id, 0.0)
+              if item_completed:
+                self._batch_encoded_work += item_weight
+              elif active_done > 0.0:
+                self._batch_encoded_work += active_done
               self._batch_current_item_ids.discard(item_id)
               self._item_live_progress.pop(item_id, None)
               self._dirty_progress_ids.discard(item_id)
               self._active_worker_count = max(0, self._active_worker_count - 1)
               if not self.stop_event.is_set():
                 self._batch_processed += 1
-                overall_pct = int(
-                    self._batch_processed * 100 / max(1, self._batch_total)
-                )
-              else:
-                overall_pct = None
+                overall_snap = self._compute_overall_progress_locked()
               self._batch_cond.notify_all()
-            if overall_pct is not None:
+            if overall_snap is not None:
               self.root.after(
-                  0, lambda p=overall_pct: self.progress.set_percent(p)
+                  0,
+                  lambda p=overall_snap[0], e=overall_snap[1]: (
+                      self._apply_overall_progress_ui(p, e, active=True)
+                  ),
               )
 
       workers = [
@@ -5933,7 +8452,12 @@ class WebPConverterApp:
         skipped_count = self._batch_skipped_count
         final_total = self._batch_total
 
-      if self.stop_event.is_set():
+      aborted_batch = self.stop_event.is_set()
+      self.root.after(
+          0, lambda done=not aborted_batch: self._finish_overall_progress_ui(done)
+      )
+
+      if aborted_batch:
         if skipped_count > 0:
           self.log(
               self.t(
@@ -5988,6 +8512,7 @@ class WebPConverterApp:
           )
 
     finally:
+      self._priority_guard.leave_conversion()
       with self._batch_lock:
         self._batch_active = False
         self._batch_current_item_ids.clear()
@@ -5995,7 +8520,11 @@ class WebPConverterApp:
         self._active_worker_count = 0
         self._item_live_progress.clear()
         self._dirty_progress_ids.clear()
+        self._batch_item_weights.clear()
+        self._batch_active_done_work.clear()
+        self._batch_pause_started_ts = None
         self._batch_cond.notify_all()
+      self.root.after(0, self._cancel_eta_tick)
       self.root.after(0, self._clear_all_inline_progress_bars)
       self.stop_preview()
       self.set_controls_state(running=False)
