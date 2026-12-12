@@ -1,107 +1,103 @@
-![WebP to MP4 程式預覽介面](assets/preview-main.png)
+# WebP2MP4
 
-# WebP to MP4 Batch Converter
-
-[繁體中文](#繁體中文) | [English](#english)
+[正體中文](#正體中文) | [English](#english)
 
 ---
 
-## 繁體中文
+## 正體中文
 
-一套離線的動態 WebP 批次轉 MP4（H.265）桌面工具，專為 Windows 使用體驗設計，支援保留原始動畫節奏、多檔同時轉檔、即時動畫預覽與四語介面。
-
-### 下載與使用（Windows 執行檔，免安裝 Python）
-
-1. 前往 **[Releases 最新版本頁面](https://github.com/PM-toolmaker/webp2mp4-gui/releases/latest)** 下載最新壓縮檔。
-2. 解壓縮至任意資料夾後，雙擊 `WebP2MP4.exe` 即可使用。
-
-> **注意事項**
-> * 首次執行時若 Windows Defender SmartScreen 跳出提示（因個人開源專案未購買商業數位簽章），點擊「**其他資訊**」→「**仍要執行**」即可；若對執行檔有疑慮，可直接從下方原始碼執行。
-> * 啟用「**完成後刪除原檔**」或目標檔衝突設為「**覆蓋**」前，請先備份重要檔案。
+輕量級、免外部 `ffmpeg.exe` 依賴的 **動圖 / 影片批次轉 H.265 MP4** 桌面工具（Python + Tkinter + PyAV + Pillow）。  
+專為高效率批次轉檔設計，支援硬體加速編碼、多檔真並行處理、批次合併 MP4 與 Windows 原生 Direct2D / GDI 即時動畫預覽。
 
 ### 主要功能
 
-* **彈性轉檔設定**
-  * **保留原始動畫節奏**：預設沿用原檔影格速度，讓轉出的影片維持原始播放節奏；亦可手動指定固定 FPS。
-  * **畫質與大小微調**：提供五種編碼速度（最快～高壓縮）、輸出尺寸縮放（10%～200%），並可選用「平均 bitrate」控制輸出碼率。
-  * **多檔同時轉檔**：支援 1～4 個檔案並行轉檔，轉檔期間會自動協調系統資源，減少對其他使用中程式的影響。
-* **直覺的拖放與清單管理**
-  * **隨時拖放加入**：直接從檔案總管拖放 `.webp` 檔案或資料夾（含子資料夾）至視窗，無論待機或轉檔中都會追加至清單尾端並自動略過重複項目。
-  * **檔案資訊一目了然**：載入後自動顯示解析度、檔案大小、估算片長與影格率；滑鼠停留在項目上片刻會浮動顯示檔案所在資料夾路徑。
-  * **自由調整順序與操作**：支援拖拉重新排序（拖近或超出邊界時自動加速捲動）、右鍵快捷選單（開啟所在資料夾、複製路徑、置頂／置底、重設狀態），轉檔進行中亦可隨時移除未開始的項目或清除已完成項目。
-  * **進度與剩餘時間**：清單內各處理中檔案獨立顯示進度與速度，整體進度條平滑推進並即時估算剩餘時間，隨時可暫停／繼續或中斷。
-  * **清單與設定記憶**：支援手動儲存／讀取待轉檔清單；關閉程式時自動記憶介面設定與尚未轉檔完成的清單，下次開啟自動還原。
-* **檔案安全與衝突處理**
-  * 中途取消或發生錯誤時不會留下不完整的影片檔，也不會破壞既有同名檔案。
-  * 目標檔已存在時提供三種處理方式：**覆蓋**、**檔名後綴數字遞增**（如 `name(1).mp4`）或**略過不轉檔**。
-  * 可選「完成後刪除原檔」（已略過或失敗的項目不會被刪除）。
-* **即時動畫預覽與四語介面**
-  * 待機時點選單一或多個檔案即可直接播放預覽；單檔轉檔時提供即時預覽，並可切換「固定輸出解析度」或「允許放大」（多檔同時轉檔時會自動關閉預覽）。
-  * 內建 **正體中文**、**简体中文**、**English**、**日本語** 四種介面語言，首次啟動自動偵測系統語系，並可即時切換免重開。
+- **多格式輸入，統一輸出 H.265 (HEVC) MP4**
+  - 支援 **WebP**、**GIF**、**APNG**（含動態 PNG 自動辨識）、**MP4**、**WebM**。
+  - 原生支援可變幀率 **VFR**（沿用來源影格延遲，並自動偵測／修補異常 `0ms` 影格）與固定幀率 **CFR**。
+  - **原檔保護機制**：MP4 重編預設附加 `_h265`，僅在同時勾選「完成後刪除原檔」與「覆蓋」時才安全替換回原檔名。
 
-### 從原始碼執行
+- **硬體加速與多檔真並行**
+  - 啟動後自動背景偵測系統實際可用之硬體編碼器：**NVIDIA NVENC**、**Intel QSV**、**AMD AMF**、**Apple VideoToolbox**，與軟體 **CPU (`libx265`)** 自由切換；單檔硬體編碼失敗時自動無縫回退 CPU 重試。
+  - 支援 **1 ~ 4 檔同時轉檔**，依 CPU 核心數自動切分執行緒池。
+  - 轉檔期間自動調降 Windows 背景行程優先權，維持系統與前景視窗操作流暢。
 
-需要 Python 3.10 或以上版本（含 `tkinter`）；亦可在 macOS / Linux 上執行核心轉檔功能（原生拖放為 Windows 專屬）。
+- **批次合併 MP4**
+  - 多選「實際目標輸出解析度」一致的檔案即可建立合併群組，並支援直接拖拉檔案加入／移出群組。
+  - 優先採用**無損高速串流拷貝**合併；混搭無聲動圖與有聲影片時保留無損視訊並自動補齊靜音 AAC 音軌；編碼規格不同時自動回退重編合併。
+
+- **即時動畫預覽與高效清單操作**
+  - Windows 下待機選取檔案最高 60 FPS 即時預覽，調整輸出 FPS、比例或目標解析度時不中斷預覽並可即時對應固定輸出尺寸。
+  - 支援 Windows 原生拖放檔案／資料夾（**轉檔中亦可隨時拖放追加**）、拖拉重新排序、滑鼠懸停顯示完整路徑、儲存／讀取清單，關閉時自動保存未完成清單。
+  - 內建 4 種介面語系即時切換：**正體中文 / 简体中文 / English / 日本語**。
+
+### 快速開始
+
+#### 直接執行（Windows Release）
+前往 [Releases](https://github.com/PM-toolmaker/webp2mp4-gui/releases) 下載最新版本壓縮檔，解壓後直接執行 `webp2mp4-gui.exe`（無需另外安裝 Python 或 FFmpeg）。
+
+#### 從原始碼執行
+需要 Python 3.10+（建議 Python 3.13）：
 
 ```bash
-git clone [https://github.com/PM-toolmaker/webp2mp4-gui.git](https://github.com/PM-toolmaker/webp2mp4-gui.git)
-cd webp2mp4-gui
-pip install -r requirements.txt
+pip install av pillow
 python webp2mp4_gui.py
 ```
 
-### 授權與其他事項
+### 設定與存檔檔案
+程式會在執行檔（或腳本）同目錄下自動讀寫以下檔案：
 
-* 本專案採用 **GPL-3.0** 授權條款。
-* 本工具由作者主導功能規劃、實測與迭代調整，並搭配 AI 協助撰寫程式碼。
+- `webp2mp4_config.json`：記憶視窗位置與大小、介面語系、編碼器、解析度與各項轉檔偏好。
+- `webp2mp4_autosave_queue.json`：關閉程式時自動保存未完成的待轉檔清單，下次啟動自動還原。
+
+### 授權條款
+本專案採用 [GNU General Public License v3.0 (GPL-3.0)](LICENSE) 授權釋出。
 
 ---
 
 ## English
 
-An offline desktop tool for batch-converting animated WebP files into H.265 MP4 videos. Designed primarily for Windows, it preserves original animation timing and offers parallel conversion, live preview, and a 4-language interface.
+A lightweight desktop tool for **batch converting animated images and videos to H.265 MP4** without requiring an external `ffmpeg.exe` (Python + Tkinter + PyAV + Pillow).  
+Designed for high-efficiency batch workflows, featuring hardware-accelerated encoding, true multi-file parallelism, batch MP4 merging, and native Windows Direct2D / GDI live animation preview.
 
-### Download & Usage (Windows Standalone — No Python Required)
+### Features
 
-1. Go to the **[Latest Release](https://github.com/PM-toolmaker/webp2mp4-gui/releases/latest)** page and download the latest package.
-2. Extract the archive and run `WebP2MP4.exe`.
+- **Multi-Format Input, Unified H.265 (HEVC) MP4 Output**
+  - Supports **WebP**, **GIF**, **APNG** (with automatic animated PNG detection), **MP4**, and **WebM**.
+  - Natively supports Variable Frame Rate (**VFR**, preserving source frame delays with automatic detection and repair of abnormal `0ms` frames) and Constant Frame Rate (**CFR**).
+  - **Source File Protection**: Re-encoded MP4 files automatically receive a `_h265` suffix by default, and only safely replace the original filename when both "Delete source after conversion" and "Overwrite" are enabled.
 
-> **Notes**
-> * On first launch, Windows Defender SmartScreen may show a warning because this open-source build is not commercially code-signed. Click **More info** → **Run anyway**, or run from source below.
-> * Please back up important files before enabling **Delete source after conversion** or **Overwrite** mode.
+- **Hardware Acceleration & True Multi-File Parallelism**
+  - Automatically probes available hardware encoders in the background on startup: **NVIDIA NVENC**, **Intel QSV**, **AMD AMF**, and **Apple VideoToolbox**, alongside software **CPU (`libx265`)**; seamlessly falls back to CPU retry if hardware encoding fails on a specific file.
+  - Supports **1 to 4 concurrent conversions**, automatically partitioning thread pools based on CPU core count.
+  - Automatically lowers Windows background process priority during conversion to keep the system and foreground windows responsive.
 
-### Key Features
+- **Batch MP4 Merging**
+  - Select multiple files with matching effective target output resolutions to create a merge group, with drag-and-drop support to add or remove files directly.
+  - Prioritizes **lossless high-speed stream copy** merging; when mixing silent animations with videos containing audio, preserves lossless video and automatically pads silent AAC audio tracks; falls back to re-encode merging if codec parameters differ.
 
-* **Flexible Conversion Settings**
-  * **Original Timing Preservation**: Keeps original animation playback timing by default, or lets you specify a fixed output FPS.
-  * **Speed, Scale & Bitrate**: Offers 5 encoding speed presets (ultrafast to slow), output scaling (10%–200%), and an optional average bitrate setting.
-  * **Parallel Conversion**: Converts 1–4 files at once while managing system resources to keep other applications responsive.
-* **Drag-and-Drop & Queue Management**
-  * **Append Anytime**: Drag and drop `.webp` files or folders (including subfolders) directly onto the window—both while idle and during conversion—to append new items and skip duplicates automatically.
-  * **At-a-Glance File Info**: Displays resolution, file size, estimated duration, and frame rate; hover over any item briefly to view its containing folder path.
-  * **Easy Reordering & Live Editing**: Drag to reorder pending items (with accelerated edge auto-scrolling), use the right-click menu (open folder, copy paths, move to top/bottom, reset status), and remove selected items or clear completed items even while converting.
-  * **Smooth Progress & ETA**: Shows per-file progress and speed inside the queue alongside a smooth overall progress bar with estimated remaining time, plus pause/resume and stop controls.
-  * **Save & Auto-Restore**: Manually save or load file lists, and automatically restore your settings and unfinished queue on next launch.
-* **Safe Output & Conflict Handling**
-  * Aborted or failed conversions never leave partial output files behind or overwrite existing videos.
-  * Configurable handling when the target MP4 already exists: **Overwrite**, **Append (number)** (`name(1).mp4`, `name(2).mp4`, ...), or **Skip**.
-  * Optional **Delete source after conversion** (skipped or failed items are never deleted).
-* **Live Preview & Multilingual UI**
-  * Preview single or multiple selected animations while idle, and view live frames during single-file conversion with options to match output resolution or allow upscaling (preview is automatically disabled during parallel conversion).
-  * Built-in **Traditional Chinese**, **Simplified Chinese**, **English**, and **Japanese** UI with automatic OS language detection and instant switching.
+- **Live Animation Preview & Efficient Queue Management**
+  - Live standby preview of selected files up to 60 FPS on Windows; adjusting output FPS, scale, or target resolution updates the fixed output preview size in real time without interrupting playback.
+  - Supports native Windows drag-and-drop for files and folders (**including appending files during active conversion**), drag-to-reorder, full-path hover tooltips, saving/loading queues, and auto-saving unfinished queues on exit.
+  - Instant switching among 4 built-in UI languages: **正體中文 / 简体中文 / English / 日本語**.
 
-### Run from Source
+### Quick Start
 
-Requires Python 3.10+ (with `tkinter`). Core conversion also runs on macOS and Linux (drag-and-drop is Windows-only).
+#### Pre-built Binary (Windows Release)
+Download the latest release archive from [Releases](https://github.com/PM-toolmaker/webp2mp4-gui/releases), extract it, and run `webp2mp4-gui.exe` directly (no Python or FFmpeg installation required).
+
+#### Run from Source
+Requires Python 3.10+ (Python 3.13 recommended):
 
 ```bash
-git clone [https://github.com/PM-toolmaker/webp2mp4-gui.git](https://github.com/PM-toolmaker/webp2mp4-gui.git)
-cd webp2mp4-gui
-pip install -r requirements.txt
+pip install av pillow
 python webp2mp4_gui.py
 ```
 
-### License & Note
+### Configuration & Saved Files
+The application automatically reads and writes the following files in the same directory as the executable (or script):
 
-* Licensed under **GPL-3.0**.
-* Designed, tested, and iteratively refined by the author with AI-assisted coding.
+- `webp2mp4_config.json`: Stores window size and position, UI language, encoder, resolution, and conversion preferences.
+- `webp2mp4_autosave_queue.json`: Automatically saves unfinished queue items on exit and restores them on the next launch.
+
+### License
+This project is licensed under the [GNU General Public License v3.0 (GPL-3.0)](LICENSE).

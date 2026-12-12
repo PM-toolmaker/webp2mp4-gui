@@ -1,7 +1,6 @@
 # Local runtime config & autosaved queue (contains personal local paths)
 webp2mp4_config.json
 webp2mp4_autosave_queue.json
-webp_queue.json
 
 # Python bytecode & caches
 __pycache__/
@@ -11,8 +10,8 @@ __pycache__/
 
 # Virtual environments
 .venv/
+.venv_build/
 venv/
-env/
 ENV/
 
 # PyInstaller / packaging artifacts

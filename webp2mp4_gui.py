@@ -1,38 +1,93 @@
+from __future__ import annotations
+
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 import ctypes
 from ctypes import wintypes
 from fractions import Fraction
+import io
 import json
 import locale
+import multiprocessing
 import os
 from pathlib import Path
 import queue
+import re
 import struct
 import subprocess
 import sys
 import threading
 import time
-import tkinter as tk
 import types
-from tkinter import filedialog, font as tkfont, messagebox, scrolledtext, ttk
 import av
-from PIL import Image, ImageSequence, ImageTk
+from PIL import Image, ImageSequence
 
-APP_VERSION = "v1.0.1"
+_IS_WORKER_PROCESS = multiprocessing.current_process().name != "MainProcess"
+if not _IS_WORKER_PROCESS:
+  import tkinter as tk
+  from tkinter import filedialog, font as tkfont, messagebox, scrolledtext, ttk
+  from PIL import ImageTk
+  _TK_CANVAS_BASE = tk.Canvas
+else:
+  tk = None  # type: ignore[assignment]
+  filedialog = None  # type: ignore[assignment]
+  tkfont = None  # type: ignore[assignment]
+  messagebox = None  # type: ignore[assignment]
+  scrolledtext = None  # type: ignore[assignment]
+  ttk = None  # type: ignore[assignment]
+  ImageTk = None  # type: ignore[assignment]
+  _TK_CANVAS_BASE = object
+
+APP_VERSION = "v1.1"
 
 PREVIEW_MAX_CACHE = (3840, 2160)
-PREVIEW_MAX_FPS = 30  # 待機動畫預覽最高更新率（30 Hz）
+PREVIEW_MAX_FPS = 60  # 待機動畫預覽播放與畫面更新上限（60 FPS）
 CONV_PREVIEW_MAX_FPS = 12  # 轉檔中預覽推送上限（12 Hz，降低對編碼效能的影響）
 DECODE_QUEUE_MAXSIZE = 4  # 單檔解碼/編碼雙執行緒管線緩衝上限
 SCAN_MAX_WORKERS = min(8, max(2, os.cpu_count() or 4))
+HW_INIT_STAGGER_SEC = 0.15  # 多檔硬體編碼初始化錯峰間隔（秒）
+WORKER_SPAWN_STAGGER_SEC = 0.035  # 子行程並發啟動錯峰間隔（秒）
 
 DEFAULT_GEOMETRY = "1220x600"
 DEFAULT_QUEUE_WIDTH = 250
 MIN_WINDOW_WIDTH = 1020
 MIN_WINDOW_HEIGHT = 530
 
-# CPU 軟體編碼速度與並行轉檔預設選項（libx265，使用編碼器預設畫質）
+# 編碼器設定（CPU + 自動偵測可用硬體加速）與編碼速度選項
+ENCODER_SPECS: dict[str, dict[str, object]] = {
+    "cpu": {
+        "codec": "libx265",
+        "label": "CPU",
+        "pix_fmts": ("yuv420p",),
+    },
+    "nvenc": {
+        "codec": "hevc_nvenc",
+        "label": "NVIDIA NVENC",
+        "pix_fmts": ("nv12", "yuv420p"),
+    },
+    "qsv": {
+        "codec": "hevc_qsv",
+        "label": "Intel QSV",
+        "pix_fmts": ("nv12", "yuv420p"),
+    },
+    "amf": {
+        "codec": "hevc_amf",
+        "label": "AMD AMF",
+        "pix_fmts": ("nv12", "yuv420p"),
+    },
+    "videotoolbox": {
+        "codec": "hevc_videotoolbox",
+        "label": "Apple VideoToolbox",
+        "pix_fmts": ("nv12", "yuv420p"),
+    },
+}
+ENCODER_KEYS = (
+    ("cpu", "videotoolbox")
+    if sys.platform == "darwin"
+    else ("cpu", "nvenc", "qsv", "amf")
+)
+DEFAULT_ENCODER = "cpu"
+
 PRESET_KEYS = ("ultrafast", "veryfast", "fast", "medium", "slow")
 DEFAULT_PRESET = "fast"
 CONCURRENCY_OPTIONS = ("1", "2", "3", "4")
@@ -41,6 +96,26 @@ CONFLICT_KEYS = ("overwrite", "rename", "skip")
 DEFAULT_CONFLICT_POLICY = "overwrite"
 DEFAULT_AVG_BITRATE_KBPS = 2000
 MAX_AVG_BITRATE_KBPS = 1000000
+AUDIO_MODE_KEYS = ("copy", "aac", "mute")
+DEFAULT_AUDIO_MODE = "copy"
+DEFAULT_AUDIO_BITRATE_KBPS = 128
+MIN_AUDIO_BITRATE_KBPS = 32
+MAX_AUDIO_BITRATE_KBPS = 512
+MP4_COPY_AUDIO_CODECS = frozenset({"aac", "mp3", "ac3", "eac3", "alac", "mp2"})
+
+TARGET_RESOLUTION_KEYS = ("4k", "2k", "1080p", "720p", "480p")
+TARGET_RESOLUTION_SPECS: dict[str, tuple[str, int, int]] = {
+    "4k": ("4K", 3840, 2160),
+    "2k": ("2K", 2560, 1440),
+    "1080p": ("1080P", 1920, 1080),
+    "720p": ("720P", 1280, 720),
+    "480p": ("480P", 854, 480),
+}
+DEFAULT_TARGET_RESOLUTION = "1080p"
+
+ANIM_IMAGE_EXTENSIONS = (".webp", ".gif", ".apng", ".png")
+VIDEO_EXTENSIONS = (".mp4", ".webm")
+SUPPORTED_MEDIA_EXTENSIONS = (".webp", ".gif", ".apng", ".png", ".mp4", ".webm")
 
 # 內嵌多語介面設定
 LANGUAGE_OPTIONS = [
@@ -60,7 +135,7 @@ LANG_FONT_CANDIDATES = {
 
 TRANSLATIONS: dict[str, dict[str, str]] = {
     "zh_TW": {
-        "app_title": "WebP 批次轉 MP4 {version} (H.265 / CPU)",
+        "app_title": "動圖 / 影片批次轉 MP4 {version} (H.265)",
         "preset_ultrafast": "最快 (ultrafast)",
         "preset_veryfast": "極快 (veryfast)",
         "preset_fast": "快速 (fast)",
@@ -81,10 +156,21 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "btn_pause": "暫停",
         "btn_resume": "繼續",
         "btn_stop": "中斷",
+        "lbl_encoder": "編碼器:",
         "lbl_preset": "編碼速度:",
         "lbl_concurrency": "同時轉檔:",
         "chk_avg_bitrate": "平均bitrate",
+        "lbl_audio": "音訊:",
+        "audio_copy": "保留原音訊",
+        "audio_aac": "轉碼 AAC",
+        "audio_mute": "移除音訊",
+        "lbl_audio_bitrate": "音訊碼率:",
         "lbl_scale": "輸出比例:",
+        "chk_target_res": "目標解析度:",
+        "chk_keep_aspect": "維持原檔比例",
+        "size_desc_scale": "比例 {scale}%",
+        "size_desc_target": "目標解析度 {label}",
+        "size_desc_target_keep": "目標解析度 {label} (維持原檔比例)",
         "chk_delete": "完成後刪除原檔",
         "lbl_conflict": "目標檔已存在:",
         "conflict_overwrite": "覆蓋",
@@ -98,10 +184,19 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "lbl_file_prog": "目前檔案:",
         "lbl_overall_prog": "整體進度:",
         "prog_eta_fmt": "{pct}% | 剩餘約 {eta}",
+        "prog_initializing": "初始化中...",
+        "prog_done_elapsed_fmt": "100% | 總耗時 {elapsed}",
         "btn_save_queue": "💾 儲存清單",
         "btn_load_queue": "📂 讀取清單",
         "btn_clear_done": "✔ 清除已完成",
         "btn_remove_selected": "🗑 移除選取",
+        "btn_merge_selected": "🔗 合併",
+        "btn_unmerge_selected": "✖ 取消合併",
+        "merge_badge": "合併",
+        "merge_badge_running": "合併中",
+        "merge_badge_done": "✔合併",
+        "merge_badge_failed": "✖合併",
+        "merge_badge_skipped": "⏭合併",
         "menu_open_folder": "📂 開啟所在資料夾",
         "menu_copy_paths": "📋 複製檔案路徑",
         "menu_move_top": "⬆ 移到待轉最前",
@@ -109,6 +204,9 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "menu_select_all": "☑ 全選清單 (Ctrl+A)",
         "menu_clear_sel": "⬜ 取消選取",
         "menu_reset_pending": "🔄 重設為待轉檔",
+        "menu_merge_selected": "🔗 合併選取檔案...",
+        "menu_edit_merge": "✏ 編輯合併設定...",
+        "menu_unmerge": "✖ 取消合併",
         "menu_remove_sel": "🗑 移除選取 (Delete)",
         "menu_clear_done": "✔ 清除已完成",
         "menu_save_queue": "💾 儲存清單...",
@@ -118,6 +216,22 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "dlg_title_done": "完成",
         "dlg_save_queue": "儲存檔案清單",
         "dlg_load_queue": "讀取檔案清單",
+        "dlg_merge_title": "合併檔案設定",
+        "dlg_merge_summary": "將依序合併以下 {count} 個檔案 (解析度: {w}x{h}):",
+        "dlg_merge_dir": "輸出資料夾:",
+        "dlg_merge_filename": "合併檔名:",
+        "dlg_merge_auto_name": "自動命名",
+        "dlg_merge_delete_parts": "合併完成後刪除個別單檔 MP4",
+        "dlg_merge_ok": "確定",
+        "dlg_merge_cancel": "取消",
+        "dlg_merge_unmerge": "取消合併",
+        "dlg_merge_err_empty": "請輸入有效的合併檔名.",
+        "dlg_merge_err_invalid": "檔名不可包含非法字元 (< > : \" / \\ | ? *).",
+        "dlg_merge_warn_exists": "注意: 目標檔已存在, 轉檔時將依設定 ({policy}) 處理.",
+        "dlg_merge_warn_member": "注意: 與單檔轉檔目標同名, 合併時將依設定 ({policy}) 處理.",
+        "dlg_merge_warn_other_group": "注意: 與其他合併群組同名, 合併時將依設定 ({policy}) 處理.",
+        "dlg_merge_ok_path": "目標輸出: {path}",
+        "merge_tip_fmt": "合併輸出: {name} ({count} 個檔案)",
         "filetype_json": "清單存檔 (*.json)",
         "filetype_all": "所有檔案 (*.*)",
         "msg_not_found_path": "找不到檔案或資料夾:\n{target}",
@@ -127,14 +241,18 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "msg_invalid_queue_fmt": "清單檔案格式無效.",
         "msg_no_existing_files": "清單中沒有找到任何現存的檔案{miss_note}.",
         "msg_load_queue_err": "讀取清單失敗:\n{err}",
-        "msg_queue_empty_start": "待轉檔清單是空的, 請先選擇目標路徑或拖放 .webp 檔案/資料夾.",
+        "msg_queue_empty_start": "待轉檔清單是空的, 請先選擇目標路徑或拖放支援的動圖/影片檔案/資料夾.",
         "msg_all_done_reconvert": "清單中的所有檔案都已轉檔完成, 是否要全部重新轉檔?",
         "msg_invalid_fps": "輸出 FPS 必須是正整數 (例如 24, 30, 60).",
         "msg_invalid_bitrate": "平均bitrate 必須是 1 ~ 1000000 的正整數 (單位: k, 例如 1500, 2000).",
-        "msg_batch_done": "批次轉檔結束!\n成功: {success} / {total}",
-        "msg_batch_done_skip": "批次轉檔結束!\n成功: {success} / 略過: {skipped} / 共: {total}",
-        "dir_dropped_files": "[已拖放 {count} 個 WebP 檔案]",
-        "dir_queue_total": "[清單共 {count} 個 WebP 檔案]",
+        "msg_invalid_audio_bitrate": "音訊碼率必須是 32 ~ 512 的正整數 (單位: kbps, 例如 128, 192).",
+        "msg_mp4_overwrite_h265_notice": "清單中含有 {count} 個 MP4 檔案, 目前僅選擇\"覆蓋\"且未勾選\"完成後刪除原檔\".\n以保護原始檔為原則: 初次轉檔將加上 _h265 後綴, 若已存在原檔名+_h265 檔案則直接覆蓋該輸出檔.{h265_note}\n\n是否繼續開始轉檔?",
+        "msg_mp4_overwrite_already_h265_note": "\n(其中 {h265_count} 個原檔名已含 _h265 後綴, 將改加上 _re 後綴輸出, 若已存在則覆蓋該 _re 輸出檔, 不覆蓋原檔.)",
+        "msg_batch_done": "批次轉檔結束!\n成功: {success} / {total}\n總耗時: {elapsed}",
+        "msg_batch_done_skip": "批次轉檔結束!\n成功: {success} / 略過: {skipped} / 共: {total}\n總耗時: {elapsed}",
+        "msg_batch_output_summary": "此批次產出檔案數: {output} (總完成轉檔 {success} - 已刪除 {deleted} + 合併檔 {merged})",
+        "dir_dropped_files": "[已拖放 {count} 個媒體檔案]",
+        "dir_queue_total": "[清單共 {count} 個媒體檔案]",
         "dir_autoload": "[自動載入前次未完成清單: {count} 個檔案]",
         "dir_loaded_queue": "[已讀取清單: {name} ({count} 個檔案)]",
         "meta_read_error": "無法讀取檔案資訊",
@@ -151,6 +269,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "preview_parallel_disabled": "多檔並行轉檔中 (已強制關閉預覽)",
         "preview_error": "無法預覽所選檔案",
         "preview_short": "預覽中",
+        "preview_fps_capped": "{fps} (預覽上限 {cap})",
         "preview_info_line": "{name}\n幀數: {frame}/{total} | 預覽: {w}x{h} | {fps}",
         "preview_info_line_conv": "{name}\n幀數: {frame}/{total} | 預覽: {w}x{h}",
         "preview_waiting": "等待編碼影格... | {fps}",
@@ -175,7 +294,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "log_miss_note_comma": ", 略過 {count} 個已不存在的檔案",
         "log_autoload_done": "[自動還原] 已讀入前次未完成清單 (共 {count} 個檔案{miss_note}).",
         "log_drop_dups_only": "  [提示] 拖放的 {count} 個檔案已在清單中, 略過重複項目.",
-        "log_drop_no_webp": "  [提示] 拖放的項目中沒有可新增的 .webp 檔案.",
+        "log_drop_no_webp": "  [提示] 拖放的項目中沒有可新增的支援檔案 (WebP/GIF/APNG/MP4/WebM).",
         "log_dup_note": " (略過 {count} 個重複檔)",
         "log_added_to_batch": "  [新增佇列] 已加入 {count} 個檔案接續轉檔{dup_note} (本次批次共 {total} 個)",
         "log_added_after_end": "  [提示] 原轉檔批次已結束或中斷, 新增的 {count} 個檔案已加入清單尾端{dup_note}, 請按\"開始\"繼續.",
@@ -193,11 +312,17 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "mode_cfr_zero": "CFR {fps} FPS (0ms 影格超過一半: {zero}/{total}, 改用指定 FPS)",
         "mode_cfr_static": "CFR {fps} FPS (靜態圖, 改用指定 FPS)",
         "mode_cfr": "CFR {fps} FPS",
-        "log_file_spec": "  -> 解析度: {src_w}x{src_h} -> {dst_w}x{dst_h} ({scale}%) | 輸出模式: {mode}",
-        "log_no_webp_batch": "找不到任何待轉檔的 .webp 檔案.",
+        "mode_video_src": "沿用來源 ({fps} FPS)",
+        "log_file_spec": "  -> 解析度: {src_w}x{src_h} -> {dst_w}x{dst_h} ({size_desc}) | 輸出模式: {mode}",
+        "log_audio_transcode_compat": "  [提示] 來源音訊 ({codec}) 與 MP4 不相容, 自動轉碼為 AAC {kbps} kbps.",
+        "log_delete_skip_same_file": "  -> 目標檔已覆蓋原檔, 略過刪除原檔: {name}",
+        "log_renamed_back_source": "  -> 完成檔已更名為原檔名: {path}",
+        "log_rename_back_warn": "  [警告] 無法將完成檔更名為原檔名 ({name}): {err}",
+        "log_no_webp_batch": "找不到任何待轉檔的支援檔案.",
         "fps_desc_vfr": "自動沿用原檔延遲 VFR (備援 {fps} FPS)",
         "fps_desc_cfr": "{fps} FPS (CFR)",
-        "log_batch_start": "共 {total} 個 WebP 檔案, 編碼速度 preset={preset} / 同時轉檔 {workers} / {fps_desc} / 比例 {scale}% 開始轉檔 (刪原檔: {del_status} / 預覽: {prev_status}; 轉檔中可隨時拖放新增檔案)...\n",
+        "log_hw_fallback": "  [提示] {encoder} 無法編碼此檔案 ({err}), 自動改用 CPU 編碼.",
+        "log_batch_start": "共 {total} 個檔案, 編碼器 {encoder} / preset={preset} / 同時轉檔 {workers} / {fps_desc} / {size_desc} 開始轉檔 (刪原檔: {del_status} / 預覽: {prev_status}; 轉檔中可隨時拖放新增檔案)...\n",
         "log_processing_file": "[{idx}/{total}] 處理中: {name}",
         "log_missing_source": "  [錯誤] 找不到來源檔案 (可能已被移動或刪除): {path}",
         "log_aborted_file": "  -> 已中斷並清除未完成檔案: {name}",
@@ -207,13 +332,30 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "log_convert_err": "  [錯誤] 轉檔失敗: {err}",
         "log_skipped_exists": "  -> 已略過 (目標檔已存在): {name}",
         "log_renamed_output": "  -> 目標檔已存在, 改存為: {name}",
+        "log_overwrite_mp4_target": "  -> 目標檔已存在, 將覆蓋 (保留原檔): {name}",
         "log_batch_aborted": "\n轉檔已中斷! 已完成 {success} / {total} 個檔案.",
         "log_batch_aborted_skip": "\n轉檔已中斷! 成功 {success} / 略過 {skipped} / 共 {total} 個檔案.",
-        "log_batch_finished": "\n全部處理完成! 成功 {success} / {total} 個檔案.",
-        "log_batch_finished_skip": "\n全部處理完成! 成功 {success} / 略過 {skipped} / 共 {total} 個檔案.",
+        "log_batch_finished": "\n全部處理完成! 成功 {success} / {total} 個檔案 (總耗時: {elapsed}).",
+        "log_batch_finished_skip": "\n全部處理完成! 成功 {success} / 略過 {skipped} / 共 {total} 個檔案 (總耗時: {elapsed}).",
+        "log_batch_output_summary": "此批次產出檔案數: {output} (總完成轉檔 {success} - 已刪除 {deleted} + 合併檔 {merged}).",
+        "log_merge_group_set": "  [合併設定] 已將 {count} 個檔案連結為合併群組 -> {name}",
+        "log_merge_group_updated": "  [合併設定] 已更新合併設定 -> {name}",
+        "log_merge_group_removed": "  [取消合併] 已解除 {count} 個合併群組.",
+        "log_merge_group_dissolved": "  [提示] 因檔案順序異動或移除, 已自動解除 {count} 個合併群組.",
+        "log_merge_start": "  [開始合併] 依序合併 {count} 個檔案 -> {name}...",
+        "log_merge_reencode": "  [提示] 來源編碼參數不一致, 自動改採重新編碼合併: {name}",
+        "log_merge_done": "  -> 合併完成: {path}",
+        "log_merge_deleted_parts": "  -> 已刪除 {count} 個合併來源單檔 MP4.",
+        "log_merge_skipped_exists": "  -> 合併已略過 (目標檔已存在): {name}",
+        "log_merge_renamed_output": "  -> 合併目標檔已存在, 改存為: {name}",
+        "log_merge_skipped_failed": "  [警告] 合併群組 ({name}) 因部分檔案未完成轉檔, 已略過合併.",
+        "log_merge_failed": "  [錯誤] 合併失敗 ({name}): {err}",
+        "log_merge_drag_added": "  [合併調整] 已將 {count} 個檔案加入合併群組 -> {name}",
+        "log_merge_drag_removed": "  [合併調整] 已將 {count} 個檔案移出合併群組.",
+        "log_merge_drag_incompatible": "  [提示] 無法加入合併群組: 所選檔案解析度與群組 ({w}x{h}) 不一致或無法辨識.",
     },
     "zh_CN": {
-        "app_title": "WebP 批量转 MP4 {version} (H.265 / CPU)",
+        "app_title": "动图 / 视频批量转 MP4 {version} (H.265)",
         "preset_ultrafast": "最快 (ultrafast)",
         "preset_veryfast": "极快 (veryfast)",
         "preset_fast": "快速 (fast)",
@@ -234,10 +376,21 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "btn_pause": "暂停",
         "btn_resume": "继续",
         "btn_stop": "中断",
+        "lbl_encoder": "编码器:",
         "lbl_preset": "编码速度:",
         "lbl_concurrency": "同时转码:",
         "chk_avg_bitrate": "平均bitrate",
+        "lbl_audio": "音频:",
+        "audio_copy": "保留原音频",
+        "audio_aac": "转码 AAC",
+        "audio_mute": "移除音频",
+        "lbl_audio_bitrate": "音频码率:",
         "lbl_scale": "输出比例:",
+        "chk_target_res": "目标分辨率:",
+        "chk_keep_aspect": "保持原比例",
+        "size_desc_scale": "比例 {scale}%",
+        "size_desc_target": "目标分辨率 {label}",
+        "size_desc_target_keep": "目标分辨率 {label} (保持原比例)",
         "chk_delete": "完成后删除原文件",
         "lbl_conflict": "目标文件已存在:",
         "conflict_overwrite": "覆盖",
@@ -251,10 +404,19 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "lbl_file_prog": "当前文件:",
         "lbl_overall_prog": "总体进度:",
         "prog_eta_fmt": "{pct}% | 剩余约 {eta}",
+        "prog_initializing": "初始化中...",
+        "prog_done_elapsed_fmt": "100% | 总耗时 {elapsed}",
         "btn_save_queue": "💾 保存列表",
         "btn_load_queue": "📂 读取列表",
         "btn_clear_done": "✔ 清除已完成",
         "btn_remove_selected": "🗑 移除选中",
+        "btn_merge_selected": "🔗 合并",
+        "btn_unmerge_selected": "✖ 取消合并",
+        "merge_badge": "合并",
+        "merge_badge_running": "合并中",
+        "merge_badge_done": "✔合并",
+        "merge_badge_failed": "✖合并",
+        "merge_badge_skipped": "⏭合并",
         "menu_open_folder": "📂 打开所在文件夹",
         "menu_copy_paths": "📋 复制文件路径",
         "menu_move_top": "⬆ 移至待转最前",
@@ -262,6 +424,9 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "menu_select_all": "☑ 全选列表 (Ctrl+A)",
         "menu_clear_sel": "⬜ 取消选中",
         "menu_reset_pending": "🔄 重置为待转码",
+        "menu_merge_selected": "🔗 合并选中文件...",
+        "menu_edit_merge": "✏ 编辑合并设置...",
+        "menu_unmerge": "✖ 取消合并",
         "menu_remove_sel": "🗑 移除选中 (Delete)",
         "menu_clear_done": "✔ 清除已完成",
         "menu_save_queue": "💾 保存列表...",
@@ -271,6 +436,22 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "dlg_title_done": "完成",
         "dlg_save_queue": "保存文件列表",
         "dlg_load_queue": "读取文件列表",
+        "dlg_merge_title": "合并文件设置",
+        "dlg_merge_summary": "将依序合并以下 {count} 个文件 (分辨率: {w}x{h}):",
+        "dlg_merge_dir": "输出文件夹:",
+        "dlg_merge_filename": "合并文件名:",
+        "dlg_merge_auto_name": "自动命名",
+        "dlg_merge_delete_parts": "合并完成后删除个别单文件 MP4",
+        "dlg_merge_ok": "确定",
+        "dlg_merge_cancel": "取消",
+        "dlg_merge_unmerge": "取消合并",
+        "dlg_merge_err_empty": "请输入有效的合并文件名.",
+        "dlg_merge_err_invalid": "文件名不可包含非法字符 (< > : \" / \\ | ? *).",
+        "dlg_merge_warn_exists": "注意: 目标文件已存在, 转码时将按设置 ({policy}) 处理.",
+        "dlg_merge_warn_member": "注意: 与单文件转码目标同名, 合并时将按设置 ({policy}) 处理.",
+        "dlg_merge_warn_other_group": "注意: 与其他合并分组同名, 合并时将按设置 ({policy}) 处理.",
+        "dlg_merge_ok_path": "目标输出: {path}",
+        "merge_tip_fmt": "合并输出: {name} ({count} 个文件)",
         "filetype_json": "列表存档 (*.json)",
         "filetype_all": "所有文件 (*.*)",
         "msg_not_found_path": "找不到文件或文件夹:\n{target}",
@@ -280,14 +461,18 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "msg_invalid_queue_fmt": "列表文件格式无效.",
         "msg_no_existing_files": "列表中没有找到任何现存的文件{miss_note}.",
         "msg_load_queue_err": "读取列表失败:\n{err}",
-        "msg_queue_empty_start": "待转码列表为空, 请先选择目标路径或拖放 .webp 文件/文件夹.",
+        "msg_queue_empty_start": "待转码列表为空, 请先选择目标路径或拖放支持的动图/视频文件/文件夹.",
         "msg_all_done_reconvert": "列表中的所有文件都已转码完成, 是否要全部重新转码?",
         "msg_invalid_fps": "输出 FPS 必须是正整数 (例如 24, 30, 60).",
         "msg_invalid_bitrate": "平均bitrate 必须是 1 ~ 1000000 的正整数 (单位: k, 例如 1500, 2000).",
-        "msg_batch_done": "批量转码结束!\n成功: {success} / {total}",
-        "msg_batch_done_skip": "批量转码结束!\n成功: {success} / 跳过: {skipped} / 共: {total}",
-        "dir_dropped_files": "[已拖放 {count} 个 WebP 文件]",
-        "dir_queue_total": "[列表共 {count} 个 WebP 文件]",
+        "msg_invalid_audio_bitrate": "音频码率必须是 32 ~ 512 的正整数 (单位: kbps, 例如 128, 192).",
+        "msg_mp4_overwrite_h265_notice": "列表中含有 {count} 个 MP4 文件, 当前仅选择\"覆盖\"且未勾选\"完成后删除原文件\".\n以保护原始文件为原则: 初次转码将加上 _h265 后缀, 若已存在原文件名+_h265 文件则直接覆盖该输出文件.{h265_note}\n\n是否继续开始转码?",
+        "msg_mp4_overwrite_already_h265_note": "\n(其中 {h265_count} 个原文件名已含 _h265 后缀, 将改加上 _re 后缀输出, 若已存在则覆盖该 _re 输出文件, 不覆盖原文件.)",
+        "msg_batch_done": "批量转码结束!\n成功: {success} / {total}\n总耗时: {elapsed}",
+        "msg_batch_done_skip": "批量转码结束!\n成功: {success} / 跳过: {skipped} / 共: {total}\n总耗时: {elapsed}",
+        "msg_batch_output_summary": "此批次产出文件数: {output} (总完成转码 {success} - 已删除 {deleted} + 合并文件 {merged})",
+        "dir_dropped_files": "[已拖放 {count} 个媒体文件]",
+        "dir_queue_total": "[列表共 {count} 个媒体文件]",
         "dir_autoload": "[自动载入上次未完成列表: {count} 个文件]",
         "dir_loaded_queue": "[已读取列表: {name} ({count} 个文件)]",
         "meta_read_error": "无法读取文件信息",
@@ -304,6 +489,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "preview_parallel_disabled": "多文件并行转码中 (已强制关闭预览)",
         "preview_error": "无法预览所选文件",
         "preview_short": "预览中",
+        "preview_fps_capped": "{fps} (预览上限 {cap})",
         "preview_info_line": "{name}\n帧数: {frame}/{total} | 预览: {w}x{h} | {fps}",
         "preview_info_line_conv": "{name}\n帧数: {frame}/{total} | 预览: {w}x{h}",
         "preview_waiting": "等待编码帧... | {fps}",
@@ -328,7 +514,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "log_miss_note_comma": ", 跳过 {count} 个已不存在的文件",
         "log_autoload_done": "[自动还原] 已读入上次未完成列表 (共 {count} 个文件{miss_note}).",
         "log_drop_dups_only": "  [提示] 拖放的 {count} 个文件已在列表中, 跳过重复项目.",
-        "log_drop_no_webp": "  [提示] 拖放的项目中没有可新增的 .webp 文件.",
+        "log_drop_no_webp": "  [提示] 拖放的项目中没有可新增的支持文件 (WebP/GIF/APNG/MP4/WebM).",
         "log_dup_note": " (跳过 {count} 个重复文件)",
         "log_added_to_batch": "  [新增队列] 已加入 {count} 个文件接续转码{dup_note} (本次批次共 {total} 个)",
         "log_added_after_end": "  [提示] 原转码批次已结束或中断, 新增的 {count} 个文件已加入列表尾端{dup_note}, 请按\"开始\"继续.",
@@ -346,11 +532,17 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "mode_cfr_zero": "CFR {fps} FPS (0ms 帧超过一半: {zero}/{total}, 改用指定 FPS)",
         "mode_cfr_static": "CFR {fps} FPS (静态图, 改用指定 FPS)",
         "mode_cfr": "CFR {fps} FPS",
-        "log_file_spec": "  -> 分辨率: {src_w}x{src_h} -> {dst_w}x{dst_h} ({scale}%) | 输出模式: {mode}",
-        "log_no_webp_batch": "找不到任何待转码的 .webp 文件.",
+        "mode_video_src": "沿用源帧率 ({fps} FPS)",
+        "log_file_spec": "  -> 分辨率: {src_w}x{src_h} -> {dst_w}x{dst_h} ({size_desc}) | 输出模式: {mode}",
+        "log_audio_transcode_compat": "  [提示] 源音频 ({codec}) 与 MP4 不兼容, 自动转码为 AAC {kbps} kbps.",
+        "log_delete_skip_same_file": "  -> 目标文件已覆盖原文件, 跳过删除原文件: {name}",
+        "log_renamed_back_source": "  -> 完成文件已更名为原文件名: {path}",
+        "log_rename_back_warn": "  [警告] 无法将完成文件更名为原文件名 ({name}): {err}",
+        "log_no_webp_batch": "找不到任何待转码的支持文件.",
         "fps_desc_vfr": "自动沿用原文件延迟 VFR (备用 {fps} FPS)",
         "fps_desc_cfr": "{fps} FPS (CFR)",
-        "log_batch_start": "共 {total} 个 WebP 文件, 编码速度 preset={preset} / 同时转码 {workers} / {fps_desc} / 比例 {scale}% 开始转码 (删原文件: {del_status} / 预览: {prev_status}; 转码中可随时拖放新增文件)...\n",
+        "log_hw_fallback": "  [提示] {encoder} 无法编码此文件 ({err}), 自动改用 CPU 编码.",
+        "log_batch_start": "共 {total} 个文件, 编码器 {encoder} / preset={preset} / 同时转码 {workers} / {fps_desc} / {size_desc} 开始转码 (删原文件: {del_status} / 预览: {prev_status}; 转码中可随时拖放新增文件)...\n",
         "log_processing_file": "[{idx}/{total}] 处理中: {name}",
         "log_missing_source": "  [错误] 找不到源文件 (可能已被移动或删除): {path}",
         "log_aborted_file": "  -> 已中断并清除未完成文件: {name}",
@@ -360,13 +552,30 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "log_convert_err": "  [错误] 转码失败: {err}",
         "log_skipped_exists": "  -> 已跳过 (目标文件已存在): {name}",
         "log_renamed_output": "  -> 目标文件已存在, 改存为: {name}",
+        "log_overwrite_mp4_target": "  -> 目标文件已存在, 将覆盖 (保留原文件): {name}",
         "log_batch_aborted": "\n转码已中断! 已完成 {success} / {total} 个文件.",
         "log_batch_aborted_skip": "\n转码已中断! 成功 {success} / 跳过 {skipped} / 共 {total} 个文件.",
-        "log_batch_finished": "\n全部处理完成! 成功 {success} / {total} 个文件.",
-        "log_batch_finished_skip": "\n全部处理完成! 成功 {success} / 跳过 {skipped} / 共 {total} 个文件.",
+        "log_batch_finished": "\n全部处理完成! 成功 {success} / {total} 个文件 (总耗时: {elapsed}).",
+        "log_batch_finished_skip": "\n全部处理完成! 成功 {success} / 跳过 {skipped} / 共 {total} 个文件 (总耗时: {elapsed}).",
+        "log_batch_output_summary": "此批次产出文件数: {output} (总完成转码 {success} - 已删除 {deleted} + 合并文件 {merged}).",
+        "log_merge_group_set": "  [合并设置] 已将 {count} 个文件链接为合并分组 -> {name}",
+        "log_merge_group_updated": "  [合并设置] 已更新合并设置 -> {name}",
+        "log_merge_group_removed": "  [取消合并] 已解除 {count} 个合并分组.",
+        "log_merge_group_dissolved": "  [提示] 因文件顺序变更或移除, 已自动解除 {count} 个合并分组.",
+        "log_merge_start": "  [开始合并] 依序合并 {count} 个文件 -> {name}...",
+        "log_merge_reencode": "  [提示] 源编码参数不一致, 自动改用重新编码合并: {name}",
+        "log_merge_done": "  -> 合并完成: {path}",
+        "log_merge_deleted_parts": "  -> 已删除 {count} 个合并来源单文件 MP4.",
+        "log_merge_skipped_exists": "  -> 合并已跳过 (目标文件已存在): {name}",
+        "log_merge_renamed_output": "  -> 合并目标文件已存在, 改存为: {name}",
+        "log_merge_skipped_failed": "  [警告] 合并分组 ({name}) 因部分文件未完成转码, 已跳过合并.",
+        "log_merge_failed": "  [错误] 合并失败 ({name}): {err}",
+        "log_merge_drag_added": "  [合并调整] 已将 {count} 个文件加入合并分组 -> {name}",
+        "log_merge_drag_removed": "  [合并调整] 已将 {count} 个文件移出合并分组.",
+        "log_merge_drag_incompatible": "  [提示] 无法加入合并分组: 所选文件分辨率与分组 ({w}x{h}) 不一致或无法识别.",
     },
     "en": {
-        "app_title": "WebP to MP4 Batch Converter {version} (H.265 / CPU)",
+        "app_title": "Anim / Video to MP4 Batch Converter {version} (H.265)",
         "preset_ultrafast": "Ultra Fast (ultrafast)",
         "preset_veryfast": "Very Fast (veryfast)",
         "preset_fast": "Fast (fast)",
@@ -387,10 +596,21 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "btn_pause": "Pause",
         "btn_resume": "Resume",
         "btn_stop": "Stop",
+        "lbl_encoder": "Encoder:",
         "lbl_preset": "Speed:",
         "lbl_concurrency": "Parallel:",
         "chk_avg_bitrate": "Avg bitrate",
+        "lbl_audio": "Audio:",
+        "audio_copy": "Keep Original",
+        "audio_aac": "Re-encode AAC",
+        "audio_mute": "Mute (No Audio)",
+        "lbl_audio_bitrate": "Bitrate:",
         "lbl_scale": "Output Scale:",
+        "chk_target_res": "Target Res:",
+        "chk_keep_aspect": "Keep Aspect",
+        "size_desc_scale": "scale {scale}%",
+        "size_desc_target": "target {label}",
+        "size_desc_target_keep": "target {label} (keep aspect)",
         "chk_delete": "Delete source after conversion",
         "lbl_conflict": "If exists:",
         "conflict_overwrite": "Overwrite",
@@ -404,10 +624,19 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "lbl_file_prog": "Current File:",
         "lbl_overall_prog": "Overall:",
         "prog_eta_fmt": "{pct}% | ETA {eta}",
+        "prog_initializing": "Initializing...",
+        "prog_done_elapsed_fmt": "100% | Elapsed {elapsed}",
         "btn_save_queue": "💾 Save List",
         "btn_load_queue": "📂 Load List",
         "btn_clear_done": "✔ Clear Done",
         "btn_remove_selected": "🗑 Remove",
+        "btn_merge_selected": "🔗 Merge",
+        "btn_unmerge_selected": "✖ Unmerge",
+        "merge_badge": "Merge",
+        "merge_badge_running": "Merging",
+        "merge_badge_done": "✔Done",
+        "merge_badge_failed": "✖Err",
+        "merge_badge_skipped": "⏭Skip",
         "menu_open_folder": "📂 Open Containing Folder",
         "menu_copy_paths": "📋 Copy File Path(s)",
         "menu_move_top": "⬆ Move to Top of Pending",
@@ -415,6 +644,9 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "menu_select_all": "☑ Select All (Ctrl+A)",
         "menu_clear_sel": "⬜ Clear Selection",
         "menu_reset_pending": "🔄 Reset to Pending",
+        "menu_merge_selected": "🔗 Merge Selected...",
+        "menu_edit_merge": "✏ Edit Merge Settings...",
+        "menu_unmerge": "✖ Unmerge",
         "menu_remove_sel": "🗑 Remove Selected (Delete)",
         "menu_clear_done": "✔ Clear Done",
         "menu_save_queue": "💾 Save List...",
@@ -424,6 +656,22 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "dlg_title_done": "Done",
         "dlg_save_queue": "Save File List",
         "dlg_load_queue": "Load File List",
+        "dlg_merge_title": "Merge Files Settings",
+        "dlg_merge_summary": "Merge these {count} files in order (Resolution: {w}x{h}):",
+        "dlg_merge_dir": "Output Folder:",
+        "dlg_merge_filename": "Merged Name:",
+        "dlg_merge_auto_name": "Auto Name",
+        "dlg_merge_delete_parts": "Delete individual MP4 files after merging",
+        "dlg_merge_ok": "OK",
+        "dlg_merge_cancel": "Cancel",
+        "dlg_merge_unmerge": "Unmerge",
+        "dlg_merge_err_empty": "Please enter a valid filename.",
+        "dlg_merge_err_invalid": "Filename cannot contain invalid characters (< > : \" / \\ | ? *).",
+        "dlg_merge_warn_exists": "Note: Target file exists; will follow conflict policy ({policy}).",
+        "dlg_merge_warn_member": "Note: Matches a part MP4 name; will follow conflict policy ({policy}).",
+        "dlg_merge_warn_other_group": "Note: Matches another merge group; will follow conflict policy ({policy}).",
+        "dlg_merge_ok_path": "Output: {path}",
+        "merge_tip_fmt": "Merged output: {name} ({count} files)",
         "filetype_json": "Queue File (*.json)",
         "filetype_all": "All Files (*.*)",
         "msg_not_found_path": "File or folder not found:\n{target}",
@@ -433,14 +681,18 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "msg_invalid_queue_fmt": "Invalid queue file format.",
         "msg_no_existing_files": "No existing files found in the list{miss_note}.",
         "msg_load_queue_err": "Failed to load list:\n{err}",
-        "msg_queue_empty_start": "The file queue is empty. Please choose a path or drag and drop .webp files/folders.",
+        "msg_queue_empty_start": "The file queue is empty. Please choose a path or drag and drop supported media files/folders.",
         "msg_all_done_reconvert": "All files in the list are already converted. Convert all again?",
         "msg_invalid_fps": "Output FPS must be a positive integer (e.g. 24, 30, 60).",
         "msg_invalid_bitrate": "Avg bitrate must be an integer between 1 and 1000000 (unit: k, e.g. 1500, 2000).",
-        "msg_batch_done": "Batch conversion finished!\nSucceeded: {success} / {total}",
-        "msg_batch_done_skip": "Batch conversion finished!\nSucceeded: {success} / Skipped: {skipped} / Total: {total}",
-        "dir_dropped_files": "[Dropped {count} WebP files]",
-        "dir_queue_total": "[{count} WebP files in queue]",
+        "msg_invalid_audio_bitrate": "Audio bitrate must be an integer between 32 and 512 (unit: kbps, e.g. 128, 192).",
+        "msg_mp4_overwrite_h265_notice": "The queue contains {count} MP4 file(s) with \"Overwrite\" selected and \"Delete source after conversion\" unchecked.\nTo protect source files: first conversion appends _h265, and any existing _h265 output file will be overwritten.{h265_note}\n\nContinue conversion?",
+        "msg_mp4_overwrite_already_h265_note": "\n({h265_count} file(s) already end with _h265 and will output with _re instead, overwriting any existing _re output while keeping the source file safe.)",
+        "msg_batch_done": "Batch conversion finished!\nSucceeded: {success} / {total}\nElapsed: {elapsed}",
+        "msg_batch_done_skip": "Batch conversion finished!\nSucceeded: {success} / Skipped: {skipped} / Total: {total}\nElapsed: {elapsed}",
+        "msg_batch_output_summary": "Batch output files: {output} (Converted {success} - Deleted {deleted} + Merged {merged})",
+        "dir_dropped_files": "[Dropped {count} media files]",
+        "dir_queue_total": "[{count} media files in queue]",
         "dir_autoload": "[Auto-restored unfinished list: {count} files]",
         "dir_loaded_queue": "[Loaded list: {name} ({count} files)]",
         "meta_read_error": "Failed to read file info",
@@ -457,6 +709,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "preview_parallel_disabled": "Parallel conversion (preview disabled)",
         "preview_error": "Unable to preview selected file",
         "preview_short": "Preview",
+        "preview_fps_capped": "{fps} (cap {cap})",
         "preview_info_line": "{name}\nFrame: {frame}/{total} | Preview: {w}x{h} | {fps}",
         "preview_info_line_conv": "{name}\nFrame: {frame}/{total} | Preview: {w}x{h}",
         "preview_waiting": "Waiting for frame... | {fps}",
@@ -481,7 +734,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "log_miss_note_comma": ", skipped {count} missing file(s)",
         "log_autoload_done": "[Auto-restore] Loaded previous unfinished list ({count} file(s){miss_note}).",
         "log_drop_dups_only": "  [Info] All {count} dropped file(s) are already in the list.",
-        "log_drop_no_webp": "  [Info] No new .webp files found in dropped items.",
+        "log_drop_no_webp": "  [Info] No new supported files (WebP/GIF/APNG/MP4/WebM) found in dropped items.",
         "log_dup_note": " (skipped {count} duplicate(s))",
         "log_added_to_batch": "  [Queue Added] Appended {count} file(s) to active batch{dup_note} (batch total: {total})",
         "log_added_after_end": "  [Info] Previous batch ended or stopped. Added {count} file(s) to end of list{dup_note}; click \"Start\" to continue.",
@@ -499,11 +752,17 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "mode_cfr_zero": "CFR {fps} FPS (>50% 0ms frames: {zero}/{total}, using fallback FPS)",
         "mode_cfr_static": "CFR {fps} FPS (static image, using fallback FPS)",
         "mode_cfr": "CFR {fps} FPS",
-        "log_file_spec": "  -> Resolution: {src_w}x{src_h} -> {dst_w}x{dst_h} ({scale}%) | Mode: {mode}",
-        "log_no_webp_batch": "No pending .webp files found.",
+        "mode_video_src": "Source ({fps} FPS)",
+        "log_file_spec": "  -> Resolution: {src_w}x{src_h} -> {dst_w}x{dst_h} ({size_desc}) | Mode: {mode}",
+        "log_audio_transcode_compat": "  [Info] Source audio ({codec}) is not MP4-compatible; transcoding to AAC {kbps} kbps.",
+        "log_delete_skip_same_file": "  -> Output replaced source file; skipping source deletion: {name}",
+        "log_renamed_back_source": "  -> Renamed output file to original name: {path}",
+        "log_rename_back_warn": "  [Warning] Could not rename output to original name ({name}): {err}",
+        "log_no_webp_batch": "No pending media files found.",
         "fps_desc_vfr": "Source VFR (fallback {fps} FPS)",
         "fps_desc_cfr": "{fps} FPS (CFR)",
-        "log_batch_start": "Starting conversion of {total} WebP file(s), preset={preset} / parallel {workers} / {fps_desc} / scale {scale}% (delete source: {del_status} / preview: {prev_status}; drop files anytime to append)...\n",
+        "log_hw_fallback": "  [Info] {encoder} failed for this file ({err}), falling back to CPU.",
+        "log_batch_start": "Starting conversion of {total} file(s), encoder={encoder} / preset={preset} / parallel {workers} / {fps_desc} / {size_desc} (delete source: {del_status} / preview: {prev_status}; drop files anytime to append)...\n",
         "log_processing_file": "[{idx}/{total}] Processing: {name}",
         "log_missing_source": "  [Error] Source file not found (moved or deleted): {path}",
         "log_aborted_file": "  -> Aborted and removed incomplete file: {name}",
@@ -513,13 +772,30 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "log_convert_err": "  [Error] Conversion failed: {err}",
         "log_skipped_exists": "  -> Skipped (target already exists): {name}",
         "log_renamed_output": "  -> Target exists, saving as: {name}",
+        "log_overwrite_mp4_target": "  -> Target exists, overwriting (source protected): {name}",
         "log_batch_aborted": "\nConversion aborted! Completed {success} / {total} file(s).",
         "log_batch_aborted_skip": "\nConversion aborted! Succeeded: {success} / Skipped: {skipped} / Total: {total}.",
-        "log_batch_finished": "\nAll done! Succeeded: {success} / {total} file(s).",
-        "log_batch_finished_skip": "\nAll done! Succeeded: {success} / Skipped: {skipped} / Total: {total}.",
+        "log_batch_finished": "\nAll done! Succeeded: {success} / {total} file(s) (Elapsed: {elapsed}).",
+        "log_batch_finished_skip": "\nAll done! Succeeded: {success} / Skipped: {skipped} / Total: {total} (Elapsed: {elapsed}).",
+        "log_batch_output_summary": "Batch output files: {output} (Converted {success} - Deleted {deleted} + Merged {merged}).",
+        "log_merge_group_set": "  [Merge] Linked {count} file(s) as merge group -> {name}",
+        "log_merge_group_updated": "  [Merge] Updated merge settings -> {name}",
+        "log_merge_group_removed": "  [Unmerge] Removed {count} merge group(s).",
+        "log_merge_group_dissolved": "  [Info] Auto-unmerged {count} group(s) due to item change or removal.",
+        "log_merge_start": "  [Merging] Merging {count} file(s) in order -> {name}...",
+        "log_merge_reencode": "  [Info] Codec parameters differ, falling back to re-encode merge: {name}",
+        "log_merge_done": "  -> Merged: {path}",
+        "log_merge_deleted_parts": "  -> Deleted {count} intermediate part MP4 file(s).",
+        "log_merge_skipped_exists": "  -> Merge skipped (target already exists): {name}",
+        "log_merge_renamed_output": "  -> Merge target exists, saving as: {name}",
+        "log_merge_skipped_failed": "  [Warning] Merge group ({name}) skipped because some files did not finish.",
+        "log_merge_failed": "  [Error] Merge failed ({name}): {err}",
+        "log_merge_drag_added": "  [Merge] Added {count} file(s) to merge group -> {name}",
+        "log_merge_drag_removed": "  [Merge] Removed {count} file(s) from merge group.",
+        "log_merge_drag_incompatible": "  [Info] Cannot add to merge group: resolution does not match group ({w}x{h}).",
     },
     "ja": {
-        "app_title": "WebP 一括 MP4 変換 {version} (H.265 / CPU)",
+        "app_title": "動画像 / 動画 一括 MP4 変換 {version} (H.265)",
         "preset_ultrafast": "最速 (ultrafast)",
         "preset_veryfast": "超高速 (veryfast)",
         "preset_fast": "高速 (fast)",
@@ -540,10 +816,21 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "btn_pause": "一時停止",
         "btn_resume": "再開",
         "btn_stop": "中止",
+        "lbl_encoder": "エンコーダ:",
         "lbl_preset": "変換速度:",
         "lbl_concurrency": "同時変換:",
         "chk_avg_bitrate": "平均bitrate",
+        "lbl_audio": "音声:",
+        "audio_copy": "元の音声を保持",
+        "audio_aac": "AAC 再エンコード",
+        "audio_mute": "音声なし",
+        "lbl_audio_bitrate": "音声レート:",
         "lbl_scale": "出力比率:",
+        "chk_target_res": "目標解像度:",
+        "chk_keep_aspect": "元比率を維持",
+        "size_desc_scale": "比率 {scale}%",
+        "size_desc_target": "目標解像度 {label}",
+        "size_desc_target_keep": "目標解像度 {label} (元比率維持)",
         "chk_delete": "完了後に元ファイルを削除",
         "lbl_conflict": "既存ファイル:",
         "conflict_overwrite": "上書き",
@@ -557,10 +844,19 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "lbl_file_prog": "現在ファイル:",
         "lbl_overall_prog": "全体の進捗:",
         "prog_eta_fmt": "{pct}% | 残り約 {eta}",
+        "prog_initializing": "初期化中...",
+        "prog_done_elapsed_fmt": "100% | 所要時間 {elapsed}",
         "btn_save_queue": "💾 リスト保存",
         "btn_load_queue": "📂 リスト読込",
         "btn_clear_done": "✔ 完了を消去",
         "btn_remove_selected": "🗑 選択を削除",
+        "btn_merge_selected": "🔗 結合",
+        "btn_unmerge_selected": "✖ 結合を解除",
+        "merge_badge": "結合",
+        "merge_badge_running": "結合中",
+        "merge_badge_done": "✔結合",
+        "merge_badge_failed": "✖失敗",
+        "merge_badge_skipped": "⏭スキップ",
         "menu_open_folder": "📂 保存先フォルダを開く",
         "menu_copy_paths": "📋 ファイルパスをコピー",
         "menu_move_top": "⬆ 待機リストの先頭へ",
@@ -568,6 +864,9 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "menu_select_all": "☑ すべて選択 (Ctrl+A)",
         "menu_clear_sel": "⬜ 選択を解除",
         "menu_reset_pending": "🔄 待機状態にリセット",
+        "menu_merge_selected": "🔗 選択ファイルを結合...",
+        "menu_edit_merge": "✏ 結合設定を編集...",
+        "menu_unmerge": "✖ 結合を解除",
         "menu_remove_sel": "🗑 選択を削除 (Delete)",
         "menu_clear_done": "✔ 完了を消去",
         "menu_save_queue": "💾 リストを保存...",
@@ -577,6 +876,22 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "dlg_title_done": "完了",
         "dlg_save_queue": "ファイルリストを保存",
         "dlg_load_queue": "ファイルリストを読み込む",
+        "dlg_merge_title": "ファイル結合設定",
+        "dlg_merge_summary": "以下の {count} 件を順番に結合します (解像度: {w}x{h}):",
+        "dlg_merge_dir": "出力フォルダ:",
+        "dlg_merge_filename": "結合ファイル名:",
+        "dlg_merge_auto_name": "自動命名",
+        "dlg_merge_delete_parts": "結合完了後に個別の単体 MP4 を削除",
+        "dlg_merge_ok": "OK",
+        "dlg_merge_cancel": "キャンセル",
+        "dlg_merge_unmerge": "結合を解除",
+        "dlg_merge_err_empty": "有効なファイル名を入力してください.",
+        "dlg_merge_err_invalid": "ファイル名に使用できない文字が含まれています (< > : \" / \\ | ? *).",
+        "dlg_merge_warn_exists": "注意: 出力先に同名ファイルが存在します ({policy} 設定を適用).",
+        "dlg_merge_warn_member": "注意: 単体出力 MP4 と同名です ({policy} 設定を適用).",
+        "dlg_merge_warn_other_group": "注意: 他の結合グループと同名です ({policy} 設定を適用).",
+        "dlg_merge_ok_path": "出力先: {path}",
+        "merge_tip_fmt": "結合出力: {name} ({count} 件)",
         "filetype_json": "リストファイル (*.json)",
         "filetype_all": "すべてのファイル (*.*)",
         "msg_not_found_path": "ファイルまたはフォルダが見つかりません:\n{target}",
@@ -586,14 +901,18 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "msg_invalid_queue_fmt": "リストファイルの形式が無効です.",
         "msg_no_existing_files": "リスト内に存在するファイルがありません{miss_note}.",
         "msg_load_queue_err": "リストの読み込みに失敗しました:\n{err}",
-        "msg_queue_empty_start": "変換リストが空です. パスを選択するか .webp ファイル/フォルダをドロップしてください.",
+        "msg_queue_empty_start": "変換リストが空です. パスを選択するか対応ファイル/フォルダをドロップしてください.",
         "msg_all_done_reconvert": "リスト内のすべてのファイルは変換済みです. すべて再変換しますか?",
         "msg_invalid_fps": "出力 FPS には正の整数を入力してください (例: 24, 30, 60).",
         "msg_invalid_bitrate": "平均bitrate は 1 ~ 1000000 の正の整数を入力してください (単位: k, 例: 1500, 2000).",
-        "msg_batch_done": "一括変換が完了しました!\n成功: {success} / {total}",
-        "msg_batch_done_skip": "一括変換が完了しました!\n成功: {success} / スキップ: {skipped} / 計 {total} 件",
-        "dir_dropped_files": "[{count} 件の WebP ファイルをドロップ]",
-        "dir_queue_total": "[リスト計 {count} 件の WebP ファイル]",
+        "msg_invalid_audio_bitrate": "音声レートは 32 ~ 512 の正の整数を入力してください (単位: kbps, 例: 128, 192).",
+        "msg_mp4_overwrite_h265_notice": "リストに {count} 件の MP4 ファイルが含まれていますが, \"上書き\"のみ選択され\"完了後に元ファイルを削除\"がオフです.\n元ファイル保護のため, 初回変換時は _h265 を付加し, 既存の _h265 出力ファイルがある場合はその出力ファイルを上書きします.{h265_note}\n\nこのまま変換を開始しますか?",
+        "msg_mp4_overwrite_already_h265_note": "\n(うち {h265_count} 件は既に _h265 で終わるため _re を付加して出力し, 既存の _re ファイルがあれば上書きして元ファイルを保護します.)",
+        "msg_batch_done": "一括変換が完了しました!\n成功: {success} / {total}\n所要時間: {elapsed}",
+        "msg_batch_done_skip": "一括変換が完了しました!\n成功: {success} / スキップ: {skipped} / 計 {total} 件\n所要時間: {elapsed}",
+        "msg_batch_output_summary": "出力ファイル数: {output} (変換完了 {success} - 削除済 {deleted} + 結合済 {merged})",
+        "dir_dropped_files": "[{count} 件のメディアをドロップ]",
+        "dir_queue_total": "[リスト計 {count} 件のメディア]",
         "dir_autoload": "[前回の未完了リストを自動復元: {count} 件]",
         "dir_loaded_queue": "[リスト読込済: {name} ({count} 件)]",
         "meta_read_error": "ファイル情報を読めません",
@@ -610,6 +929,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "preview_parallel_disabled": "同時変換中 (プレビュー無効)",
         "preview_error": "選択ファイルをプレビューできません",
         "preview_short": "プレビュー",
+        "preview_fps_capped": "{fps} (上限 {cap})",
         "preview_info_line": "{name}\nフレーム: {frame}/{total} | プレビュー: {w}x{h} | {fps}",
         "preview_info_line_conv": "{name}\nフレーム: {frame}/{total} | プレビュー: {w}x{h}",
         "preview_waiting": "フレーム待機中... | {fps}",
@@ -634,7 +954,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "log_miss_note_comma": ", 存在しない {count} 件をスキップ",
         "log_autoload_done": "[自動復元] 前回の未完了リストを読み込みました (計 {count} 件{miss_note}).",
         "log_drop_dups_only": "  [情報] ドロップされた {count} 件は既にリストにあります.",
-        "log_drop_no_webp": "  [情報] 追加できる .webp ファイルがありません.",
+        "log_drop_no_webp": "  [情報] 追加できる対応ファイル (WebP/GIF/APNG/MP4/WebM) がありません.",
         "log_dup_note": " (重複 {count} 件をスキップ)",
         "log_added_to_batch": "  [キュー追加] {count} 件を変換キューに追加しました{dup_note} (今回計 {total} 件)",
         "log_added_after_end": "  [情報] 元の変換は終了または中止されました. {count} 件を末尾に追加しました{dup_note}, \"開始\"を押して続行してください.",
@@ -652,11 +972,17 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "mode_cfr_zero": "CFR {fps} FPS (0ms フレームが過半数: {zero}/{total}, 指定 FPS を使用)",
         "mode_cfr_static": "CFR {fps} FPS (静止画のため指定 FPS を使用)",
         "mode_cfr": "CFR {fps} FPS",
-        "log_file_spec": "  -> 解像度: {src_w}x{src_h} -> {dst_w}x{dst_h} ({scale}%) | 出力モード: {mode}",
-        "log_no_webp_batch": "変換対象の .webp ファイルが見つかりません.",
+        "mode_video_src": "元フレームレート維持 ({fps} FPS)",
+        "log_file_spec": "  -> 解像度: {src_w}x{src_h} -> {dst_w}x{dst_h} ({size_desc}) | 出力モード: {mode}",
+        "log_audio_transcode_compat": "  [情報] 元の音声 ({codec}) は MP4 非互換のため AAC {kbps} kbps で再エンコードします.",
+        "log_delete_skip_same_file": "  -> 元ファイルを上書きしたため削除をスキップしました: {name}",
+        "log_renamed_back_source": "  -> 変換後ファイルを元のファイル名に変更しました: {path}",
+        "log_rename_back_warn": "  [警告] 変換後ファイルを元のファイル名に変更できませんでした ({name}): {err}",
+        "log_no_webp_batch": "変換対象の対応ファイルが見つかりません.",
         "fps_desc_vfr": "元フレーム遅延 VFR (予備 {fps} FPS)",
         "fps_desc_cfr": "{fps} FPS (CFR)",
-        "log_batch_start": "計 {total} 件の WebP ファイルを変換開始, preset={preset} / 同時変換 {workers} / {fps_desc} / 比率 {scale}% (元削除: {del_status} / プレビュー: {prev_status}; 変換中もファイル追加可能)...\n",
+        "log_hw_fallback": "  [情報] {encoder} でこのファイルをエンコードできませんでした ({err}), CPU に切り替えます.",
+        "log_batch_start": "計 {total} 件のファイルを変換開始, エンコーダ={encoder} / preset={preset} / 同時変換 {workers} / {fps_desc} / {size_desc} (元削除: {del_status} / プレビュー: {prev_status}; 変換中もファイル追加可能)...\n",
         "log_processing_file": "[{idx}/{total}] 処理中: {name}",
         "log_missing_source": "  [エラー] 元ファイルが見つかりません (移動または削除済みの可能性): {path}",
         "log_aborted_file": "  -> 中止して未完了ファイルを削除しました: {name}",
@@ -666,10 +992,27 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "log_convert_err": "  [エラー] 変換失敗: {err}",
         "log_skipped_exists": "  -> スキップ (出力先が既に存在): {name}",
         "log_renamed_output": "  -> 出力先が存在するため別名保存: {name}",
+        "log_overwrite_mp4_target": "  -> 出力先が存在するため上書きします (元ファイル保護): {name}",
         "log_batch_aborted": "\n変換を中止しました! 完了: {success} / {total} 件.",
         "log_batch_aborted_skip": "\n変換を中止しました! 成功: {success} / スキップ: {skipped} / 計 {total} 件.",
-        "log_batch_finished": "\nすべて完了しました! 成功: {success} / {total} 件.",
-        "log_batch_finished_skip": "\nすべて完了しました! 成功: {success} / スキップ: {skipped} / 計 {total} 件.",
+        "log_batch_finished": "\nすべて完了しました! 成功: {success} / {total} 件 (所要時間: {elapsed}).",
+        "log_batch_finished_skip": "\nすべて完了しました! 成功: {success} / スキップ: {skipped} / 計 {total} 件 (所要時間: {elapsed}).",
+        "log_batch_output_summary": "出力ファイル数: {output} (変換完了 {success} - 削除済 {deleted} + 結合済 {merged}).",
+        "log_merge_group_set": "  [結合設定] {count} 件を結合グループに設定しました -> {name}",
+        "log_merge_group_updated": "  [結合設定] 結合設定を更新しました -> {name}",
+        "log_merge_group_removed": "  [結合解除] {count} 件の結合グループを解除しました.",
+        "log_merge_group_dissolved": "  [情報] 並び替えまたは削除により {count} 件の結合グループを自動解除しました.",
+        "log_merge_start": "  [結合開始] {count} 件を順番に結合中 -> {name}...",
+        "log_merge_reencode": "  [情報] コーデック設定が異なるため再エンコードで結合します: {name}",
+        "log_merge_done": "  -> 結合完了: {path}",
+        "log_merge_deleted_parts": "  -> 結合元の単体 MP4 を {count} 件削除しました.",
+        "log_merge_skipped_exists": "  -> 結合をスキップ (出力先が既に存在): {name}",
+        "log_merge_renamed_output": "  -> 結合先が存在するため別名保存: {name}",
+        "log_merge_skipped_failed": "  [警告] 一部ファイルの変換が未完了のため結合をスキップしました ({name}).",
+        "log_merge_failed": "  [エラー] 結合失敗 ({name}): {err}",
+        "log_merge_drag_added": "  [結合変更] {count} 件を結合グループに追加しました -> {name}",
+        "log_merge_drag_removed": "  [結合変更] {count} 件を結合グループから外しました.",
+        "log_merge_drag_incompatible": "  [情報] 結合グループに追加できません: 解像度がグループ ({w}x{h}) と一致しません.",
     },
 }
 
@@ -725,6 +1068,15 @@ QUEUE_STATUS_STYLE = {
     "failed": ("✖ ", "#c62828", "#b85d5d"),
 }
 QUEUE_ROW_BG = ("#ffffff", "#f5f7fa")  # 雙列檔案卡片交替底色
+# 合併群組右側連線與標籤配色：(線條色, 標籤底色, 標籤文字色)
+MERGE_GROUP_COLORS = (
+    ("#1a73e8", "#e8f1fd", "#0f4fa8"),
+    ("#0d8a72", "#e3f5f1", "#085c4b"),
+    ("#8e44ad", "#f3e8fa", "#5d2973"),
+    ("#d96b1f", "#fdf0e6", "#9a460c"),
+    ("#c2185b", "#fce8ef", "#880e4f"),
+)
+MERGE_SPINE_SELECTED_COLOR = "#ffffff"  # 垂直合併線行經已選取(藍色)檔案列時的高對比色
 
 # Windows 原生拖放與 GDI 預覽常數
 WM_SIZE = 0x0005
@@ -896,6 +1248,29 @@ class WindowsPriorityGuard:
         pass
 
 
+def _set_current_process_below_normal_win32():
+  """子轉檔行程於 Windows 下確保維持 BELOW_NORMAL 優先權，避免背景卡頓"""
+  if sys.platform != "win32":
+    return
+  try:
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.GetCurrentProcess.argtypes = []
+    k32.GetCurrentProcess.restype = wintypes.HANDLE
+    k32.GetPriorityClass.argtypes = [wintypes.HANDLE]
+    k32.GetPriorityClass.restype = wintypes.DWORD
+    k32.SetPriorityClass.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    k32.SetPriorityClass.restype = wintypes.BOOL
+    h_proc = k32.GetCurrentProcess()
+    cur_class = int(k32.GetPriorityClass(h_proc))
+    if cur_class and cur_class not in (
+        IDLE_PRIORITY_CLASS,
+        BELOW_NORMAL_PRIORITY_CLASS,
+    ):
+      k32.SetPriorityClass(h_proc, BELOW_NORMAL_PRIORITY_CLASS)
+  except Exception:
+    pass
+
+
 def resolve_ui_font_family(root: tk.Misc, lang: str = DEFAULT_LANGUAGE) -> str:
   """依語系選擇系統統一的介面字型，確保所有元件與資訊視窗字型一致"""
   candidates = LANG_FONT_CANDIDATES.get(
@@ -921,6 +1296,118 @@ def truncate_filename_middle(name: str, max_chars: int = 44) -> str:
   keep_tail = 14
   keep_head = max(8, max_chars - keep_tail - 3)
   return f"{name[:keep_head]}...{name[-keep_tail:]}"
+
+
+_WIN32_STR_CMP_LOGICAL_W = None
+if sys.platform == "win32" and not _IS_WORKER_PROCESS:
+  try:
+    _shlwapi = ctypes.WinDLL("shlwapi", use_last_error=False)
+    _shlwapi.StrCmpLogicalW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+    _shlwapi.StrCmpLogicalW.restype = ctypes.c_int
+    _WIN32_STR_CMP_LOGICAL_W = _shlwapi.StrCmpLogicalW
+  except Exception:
+    _WIN32_STR_CMP_LOGICAL_W = None
+
+
+def _compare_logical_fallback(a: str, b: str) -> int:
+  """跨平台自然／邏輯排序比較（與 Windows StrCmpLogicalW 行為一致）"""
+  ia = ib = 0
+  la, lb = len(a), len(b)
+  zero_tie = 0
+  case_tie = 0
+  while ia < la and ib < lb:
+    ca, cb = a[ia], b[ib]
+    if ca.isascii() and ca.isdigit() and cb.isascii() and cb.isdigit():
+      ja = ia
+      while ja < la and a[ja].isascii() and a[ja].isdigit():
+        ja += 1
+      jb = ib
+      while jb < lb and b[jb].isascii() and b[jb].isdigit():
+        jb += 1
+      na = int(a[ia:ja])
+      nb = int(b[ib:jb])
+      if na != nb:
+        return -1 if na < nb else 1
+      if zero_tie == 0 and (ja - ia) != (jb - ib):
+        zero_tie = -1 if (ja - ia) > (jb - ib) else 1
+      ia, ib = ja, jb
+    else:
+      fa, fb = ca.casefold(), cb.casefold()
+      if fa != fb:
+        return -1 if fa < fb else 1
+      if case_tie == 0 and ca != cb:
+        case_tie = -1 if ca < cb else 1
+      ia += 1
+      ib += 1
+  if ia != la or ib != lb:
+    return -1 if ia == la else 1
+  if zero_tie != 0:
+    return zero_tie
+  return case_tie
+
+
+def compare_logical_strings(a: str, b: str) -> int:
+  """邏輯排序字串比較（Windows 優先呼叫原生 shlwapi.StrCmpLogicalW，其餘平台自動回退）"""
+  if a == b:
+    return 0
+  if _WIN32_STR_CMP_LOGICAL_W is not None:
+    try:
+      res = int(_WIN32_STR_CMP_LOGICAL_W(a, b))
+      if res != 0:
+        return -1 if res < 0 else 1
+    except Exception:
+      pass
+  return _compare_logical_fallback(a, b)
+
+
+def compare_logical_path_parts(
+    parts_a: tuple[str, ...], parts_b: tuple[str, ...]
+) -> int:
+  """逐層以邏輯排序比較路徑區段（子資料夾與檔名皆依自然數值順序排列）"""
+  for seg_a, seg_b in zip(parts_a, parts_b):
+    cmp_val = compare_logical_strings(seg_a, seg_b)
+    if cmp_val != 0:
+      return cmp_val
+  if len(parts_a) != len(parts_b):
+    return -1 if len(parts_a) < len(parts_b) else 1
+  return 0
+
+
+class _LogicalPathKey:
+  """供 list.sort(key=...) 使用的邏輯排序鍵值（支援 tuple 組合排序）"""
+
+  __slots__ = ("parts", "raw")
+
+  def __init__(self, path_or_text: Path | str):
+    if isinstance(path_or_text, Path):
+      self.parts = path_or_text.parts
+      self.raw = str(path_or_text)
+    else:
+      self.parts = Path(path_or_text).parts
+      self.raw = path_or_text
+
+  def _cmp(self, other: "_LogicalPathKey") -> int:
+    c = compare_logical_path_parts(self.parts, other.parts)
+    if c != 0:
+      return c
+    return compare_logical_strings(self.raw, other.raw)
+
+  def __lt__(self, other: "_LogicalPathKey") -> bool:
+    return self._cmp(other) < 0
+
+  def __le__(self, other: "_LogicalPathKey") -> bool:
+    return self._cmp(other) <= 0
+
+  def __gt__(self, other: "_LogicalPathKey") -> bool:
+    return self._cmp(other) > 0
+
+  def __ge__(self, other: "_LogicalPathKey") -> bool:
+    return self._cmp(other) >= 0
+
+  def __eq__(self, other: object) -> bool:
+    if not isinstance(other, _LogicalPathKey):
+      return NotImplemented
+    return self._cmp(other) == 0
 
 
 def compute_preview_display_size(
@@ -1038,13 +1525,198 @@ def format_eta(seconds: float | None) -> str:
   return f"{minutes:02d}:{secs:02d}"
 
 
+def format_elapsed(seconds: float | None) -> str:
+  """將實際總耗時格式化為 0.Xs（未滿 1 秒）、MM:SS 或 HH:MM:SS"""
+  if seconds is None or seconds < 0:
+    return "0.0s"
+  val = float(seconds)
+  if val < 0.95:
+    return f"{val:.1f}s"
+  return format_eta(val)
+
+
+def is_video_media_path(path: Path) -> bool:
+  """判斷檔案副檔名是否為影片容器（MP4 / WebM）"""
+  return path.suffix.lower() in VIDEO_EXTENSIONS
+
+
+def is_apng_file(path: Path) -> bool:
+  """免解碼像素快速檢查 PNG 標頭是否含多幀 acTL 區塊（動態 APNG）"""
+  try:
+    with open(path, "rb") as f:
+      if f.read(8) != b"\x89PNG\r\n\x1a\n":
+        return False
+      while True:
+        hdr = f.read(8)
+        if len(hdr) < 8:
+          return False
+        length, ctype = struct.unpack(">I4s", hdr)
+        if ctype == b"acTL":
+          if length >= 4:
+            num_frames = struct.unpack(">I", f.read(4))[0]
+            return num_frames > 1
+          return False
+        if ctype in (b"IDAT", b"IEND"):
+          return False
+        f.seek(length + 4, os.SEEK_CUR)
+  except Exception:
+    return False
+
+
+def is_supported_media_file(path: Path) -> bool:
+  """判斷是否為支援的現存媒體檔：WebP / GIF / APNG (含動態 PNG) / MP4 / WebM"""
+  if not path.is_file():
+    return False
+  ext = path.suffix.lower()
+  if ext not in SUPPORTED_MEDIA_EXTENSIONS:
+    return False
+  if ext == ".png":
+    return is_apng_file(path)
+  return True
+
+
+def iter_supported_media_in_dir(root_dir: Path):
+  """遞迴列舉資料夾內所有支援媒體檔（.png 僅納入動態 APNG，排除一般靜態截圖）"""
+  for sub in root_dir.rglob("*"):
+    ext = sub.suffix.lower()
+    if ext not in SUPPORTED_MEDIA_EXTENSIONS:
+      continue
+    if not sub.is_file():
+      continue
+    if ext == ".png" and not is_apng_file(sub):
+      continue
+    yield sub
+
+
+_MP4_RE_SUFFIX_RE = re.compile(
+    r"^(?P<base>.+?_h265)_re(?P<num>\d*)$", re.IGNORECASE
+)
+
+
+def is_h265_suffixed_mp4_stem(stem: str) -> bool:
+  """判斷 MP4 原檔主幹是否本身已含 _h265 或 _h265_re* 後綴"""
+  if stem.casefold().endswith("_h265"):
+    return True
+  return bool(_MP4_RE_SUFFIX_RE.match(stem))
+
+
+def get_default_output_mp4_path(src_path: Path) -> Path:
+  """計算來源檔預設輸出 .mp4 路徑（以保護原始檔為原則）：
+  - 一般 MP4：加上 _h265（如 clip.mp4 -> clip_h265.mp4）
+  - 原檔名已含 _h265 後綴：加上 _re（如 clip_h265.mp4 -> clip_h265_re.mp4）
+  - 原檔名已含 _h265_re* 後綴：遞增 _re 編號（如 clip_h265_re.mp4 -> clip_h265_re2.mp4），避免產生 _h265_re_h265
+  """
+  if src_path.suffix.lower() == ".mp4":
+    stem = src_path.stem
+    m = _MP4_RE_SUFFIX_RE.match(stem)
+    if m is not None:
+      next_num = (int(m.group("num")) + 1) if m.group("num") else 2
+      return src_path.with_name(f"{m.group('base')}_re{next_num}.mp4")
+    if stem.casefold().endswith("_h265"):
+      return src_path.with_name(f"{stem}_re.mp4")
+    return src_path.with_name(f"{stem}_h265.mp4")
+  return src_path.with_suffix(".mp4")
+
+
+def _norm_path_key(p: Path) -> str:
+  """將檔案路徑轉為大小寫正規化字串鍵值，供同路徑比對與來源檔保護使用"""
+  try:
+    return os.path.normcase(str(p.resolve()))
+  except OSError:
+    return os.path.normcase(str(p))
+
+
+def _is_same_file_path(p1: Path, p2: Path) -> bool:
+  """安全比對兩個路徑是否指向同一實體檔案"""
+  return _norm_path_key(p1) == _norm_path_key(p2)
+
+
+def _pil_frame_to_rgb(
+    frame: Image.Image, copy_rgb: bool = True
+) -> Image.Image:
+  """將 Pillow 影格轉為乾淨的 RGB（處理 GIF/APNG/WebP 透明通道，合成於純黑底避免雜訊）"""
+  if frame.mode == "RGB":
+    return frame.copy() if copy_rgb else frame
+  if frame.mode in ("RGBA", "LA", "PA") or (
+      frame.mode == "P" and "transparency" in frame.info
+  ):
+    rgba = frame if frame.mode == "RGBA" else frame.convert("RGBA")
+    bg = Image.new("RGB", rgba.size, (0, 0, 0))
+    bg.paste(rgba, mask=rgba)
+    return bg
+  return frame.convert("RGB")
+
+
+def compute_output_dimensions(
+    src_w: int,
+    src_h: int,
+    scale_pct: int = 100,
+    target_res: str | None = None,
+    keep_aspect: bool = True,
+) -> tuple[int, int]:
+  """依「輸出比例」或「目標解析度（可選維持原檔比例）」計算偶數輸出寬高：
+  - 啟用目標解析度且勾選「維持原檔比例」：以該選項之垂直解析度為目標高度，水平寬度依原檔寬高比取最近偶數。
+  - 啟用目標解析度且未勾選「維持原檔比例」：直接採用該選項之傳統解析度寬高。
+  - 未啟用目標解析度：依原本輸出比例 (scale_pct) 計算偶數寬高。
+  """
+  if src_w <= 0 or src_h <= 0:
+    return 2, 2
+
+  if target_res and target_res in TARGET_RESOLUTION_SPECS:
+    _, tw, th = TARGET_RESOLUTION_SPECS[target_res]
+    dst_h = max(2, (th // 2) * 2)
+    if keep_aspect:
+      raw_w = float(src_w) * (dst_h / float(src_h))
+      dst_w = max(2, int(round(raw_w / 2.0)) * 2)
+      return dst_w, dst_h
+    dst_w = max(2, (tw // 2) * 2)
+    return dst_w, dst_h
+
+  base_w = max(2, (src_w // 2) * 2)
+  base_h = max(2, (src_h // 2) * 2)
+  if scale_pct == 100:
+    return base_w, base_h
+  sf = scale_pct / 100.0
+  return (
+      max(2, (int(round(base_w * sf)) // 2) * 2),
+      max(2, (int(round(base_h * sf)) // 2) * 2),
+  )
+
+
+def format_output_size_spec(
+    scale_pct: int,
+    target_res: str | None,
+    keep_aspect: bool,
+    lang: str = DEFAULT_LANGUAGE,
+    for_batch: bool = False,
+) -> str:
+  """格式化單檔與批次執行紀錄中的輸出尺寸設定描述"""
+  if target_res and target_res in TARGET_RESOLUTION_SPECS:
+    label = TARGET_RESOLUTION_SPECS[target_res][0]
+    if for_batch:
+      return tr(
+          lang,
+          "size_desc_target_keep" if keep_aspect else "size_desc_target",
+          label=label,
+      )
+    return (
+        f"{label}, {tr(lang, 'chk_keep_aspect')}" if keep_aspect else label
+    )
+  if for_batch:
+    return tr(lang, "size_desc_scale", scale=scale_pct)
+  return f"{scale_pct}%"
+
+
 def estimate_webp_pixel_work(
     meta_raw: tuple[int | None, int | None, int] | None,
     frame_durations: list[int] | None,
     info_text: str = "",
     scale_pct: int = 100,
+    media_extra: dict | None = None,
+    target_res: str | None = None,
+    keep_aspect: bool = True,
 ) -> float | None:
-  """依預讀解析度、縮放比例與總幀數估算單檔轉檔像素工作量（寬 x 高 x 總幀數）"""
+  """依預讀解析度、縮放比例／目標解析度與總幀數估算單檔轉檔像素工作量（寬 x 高 x 總幀數）"""
   src_w: int | None = None
   src_h: int | None = None
   if meta_raw is not None and meta_raw[0] and meta_raw[1]:
@@ -1062,17 +1734,27 @@ def estimate_webp_pixel_work(
   if not src_w or not src_h:
     return None
 
-  base_w = (src_w // 2) * 2
-  base_h = (src_h // 2) * 2
-  if scale_pct == 100:
-    dst_w = max(2, base_w)
-    dst_h = max(2, base_h)
-  else:
-    sf = scale_pct / 100.0
-    dst_w = max(2, (int(round(base_w * sf)) // 2) * 2)
-    dst_h = max(2, (int(round(base_h * sf)) // 2) * 2)
+  dst_w, dst_h = compute_output_dimensions(
+      src_w,
+      src_h,
+      scale_pct=scale_pct,
+      target_res=target_res,
+      keep_aspect=keep_aspect,
+  )
 
-  n_frames = len(frame_durations) if (frame_durations and len(frame_durations) > 1) else 1
+  est_v_frames = None
+  if isinstance(media_extra, dict):
+    ef = media_extra.get("est_frames")
+    if isinstance(ef, (int, float)) and ef > 0:
+      est_v_frames = int(ef)
+  if est_v_frames is not None:
+    n_frames = max(1, est_v_frames)
+  else:
+    n_frames = (
+        len(frame_durations)
+        if (frame_durations and len(frame_durations) > 1)
+        else 1
+    )
   return float(dst_w * dst_h * n_frames)
 
 
@@ -1119,6 +1801,2294 @@ def build_libx265_rate_control(
     opts["bufsize"] = str(bitrate_bps * 2)
     return bitrate_bps, opts
   return None, opts
+
+
+def build_encoder_config(
+    encoder_key: str,
+    preset_key: str,
+    avg_bitrate_kbps: int | None,
+    worker_count: int = 1,
+    total_cores: int | None = None,
+    hw_caps: dict[str, dict[str, object]] | None = None,
+) -> tuple[str, str, int | None, dict[str, str]]:
+  """組裝編碼器名稱、像素格式、目標碼率與編碼參數（支援 CPU 與各廠牌硬體加速）"""
+  key = encoder_key if encoder_key in ENCODER_SPECS else DEFAULT_ENCODER
+  spec = ENCODER_SPECS[key]
+  codec_name = str(spec["codec"])
+  cap = (hw_caps or {}).get(key, {})
+  pix_fmt = str(cap.get("pix_fmt") or spec["pix_fmts"][0])
+  minimal_opts = bool(cap.get("minimal_opts", False))
+
+  if key == "cpu":
+    bitrate_bps, opts = build_libx265_rate_control(
+        preset_key,
+        avg_bitrate_kbps,
+        worker_count=worker_count,
+        total_cores=total_cores,
+    )
+    return codec_name, pix_fmt, bitrate_bps, opts
+
+  has_bitrate = avg_bitrate_kbps is not None and avg_bitrate_kbps > 0
+  bitrate_bps = (int(avg_bitrate_kbps) * 1000) if has_bitrate else None
+  opts: dict[str, str] = {}
+
+  if key == "nvenc":
+    if not minimal_opts:
+      nvenc_presets = {
+          "ultrafast": "p1",
+          "veryfast": "p2",
+          "fast": "p3",
+          "medium": "p4",
+          "slow": "p6",
+      }
+      opts["preset"] = nvenc_presets.get(preset_key, "p3")
+    if has_bitrate and bitrate_bps is not None:
+      if not minimal_opts:
+        opts["rc"] = "vbr"
+      opts["maxrate"] = str(bitrate_bps)
+      opts["bufsize"] = str(bitrate_bps * 2)
+    elif not minimal_opts:
+      opts["rc"] = "vbr"
+      opts["cq"] = "26"
+  elif key == "qsv":
+    if not minimal_opts:
+      qsv_presets = {
+          "ultrafast": "veryfast",
+          "veryfast": "veryfast",
+          "fast": "fast",
+          "medium": "medium",
+          "slow": "slow",
+      }
+      opts["preset"] = qsv_presets.get(preset_key, "fast")
+    if has_bitrate and bitrate_bps is not None:
+      opts["maxrate"] = str(bitrate_bps)
+      opts["bufsize"] = str(bitrate_bps * 2)
+    elif not minimal_opts:
+      opts["global_quality"] = "25"
+  elif key == "amf":
+    if not minimal_opts:
+      amf_qualities = {
+          "ultrafast": "speed",
+          "veryfast": "speed",
+          "fast": "balanced",
+          "medium": "balanced",
+          "slow": "quality",
+      }
+      opts["quality"] = amf_qualities.get(preset_key, "balanced")
+    if has_bitrate and bitrate_bps is not None:
+      if not minimal_opts:
+        opts["rc"] = "vbr_peak"
+      opts["maxrate"] = str(bitrate_bps)
+      opts["bufsize"] = str(bitrate_bps * 2)
+    elif not minimal_opts:
+      opts["rc"] = "cqp"
+      opts["qp_i"] = "26"
+      opts["qp_p"] = "26"
+  elif key == "videotoolbox":
+    if has_bitrate and bitrate_bps is not None:
+      opts["maxrate"] = str(bitrate_bps)
+      opts["bufsize"] = str(bitrate_bps * 2)
+
+  return codec_name, pix_fmt, bitrate_bps, opts
+
+
+def _probe_single_hw_encoder(encoder_key: str) -> dict[str, object] | None:
+  """實際開啟硬體編碼器並試編 2 幀測試畫面，確認系統硬體與驅動真正可用"""
+  spec = ENCODER_SPECS.get(encoder_key)
+  if not spec:
+    return None
+  codec_name = str(spec["codec"])
+
+  try:
+    available_codecs = getattr(av, "codecs_available", None)
+    if available_codecs is not None and codec_name not in available_codecs:
+      return None
+  except Exception:
+    pass
+
+  try:
+    test_img = Image.new("RGB", (256, 256), (0, 0, 0))
+    base_frame = av.VideoFrame.from_image(test_img)
+  except Exception:
+    return None
+
+  rate = Fraction(30, 1)
+  tb = Fraction(1, 30)
+  pix_fmts = tuple(spec["pix_fmts"])
+  primary_fmt = pix_fmts[0]
+  attempts: list[tuple[str, bool]] = [(primary_fmt, False), (primary_fmt, True)]
+  for alt_fmt in pix_fmts[1:]:
+    attempts.append((alt_fmt, True))
+
+  no_hw_hints = (
+      "cannot load",
+      "no capable",
+      "not available",
+      "no device",
+      "not found",
+      "not initialized",
+      "function not implemented",
+  )
+
+  for pix_fmt, minimal_opts in attempts:
+    try:
+      test_frame = base_frame.reformat(format=pix_fmt)
+      _, _, bitrate_bps, opts = build_encoder_config(
+          encoder_key,
+          DEFAULT_PRESET,
+          avg_bitrate_kbps=None,
+          worker_count=1,
+          hw_caps={
+              encoder_key: {
+                  "pix_fmt": pix_fmt,
+                  "minimal_opts": minimal_opts,
+              }
+          },
+      )
+      buf = io.BytesIO()
+      with av.open(buf, mode="w", format="mp4") as container:
+        stream = container.add_stream(codec_name, rate=rate)
+        stream.width = 256
+        stream.height = 256
+        stream.pix_fmt = pix_fmt
+        if bitrate_bps is not None:
+          stream.bit_rate = bitrate_bps
+        stream.options = opts
+
+        pkts = []
+        for pts in (0, 1):
+          test_frame.pts = pts
+          test_frame.time_base = tb
+          pkts.extend(stream.encode(test_frame))
+        pkts.extend(stream.encode(None))
+        if not pkts:
+          continue
+        for pkt in pkts:
+          container.mux(pkt)
+      if buf.tell() > 0:
+        return {"pix_fmt": pix_fmt, "minimal_opts": minimal_opts}
+    except Exception as exc:
+      err_l = str(exc).lower()
+      if any(h in err_l for h in no_hw_hints):
+        return None
+      continue
+  return None
+
+
+def probe_hardware_encoders(
+    keys: tuple[str, ...] = ENCODER_KEYS,
+) -> dict[str, dict[str, object]]:
+  """靜默偵測系統實際可用的硬體加速編碼器，回傳可用編碼器與最佳相容參數"""
+  detected: dict[str, dict[str, object]] = {}
+  hw_keys = [k for k in keys if k != "cpu"]
+  if not hw_keys:
+    return detected
+
+  av_logging = getattr(av, "logging", None)
+  prev_level = None
+  if av_logging is not None:
+    try:
+      prev_level = av_logging.get_level()
+      av_logging.set_level(getattr(av_logging, "PANIC", 0))
+    except Exception:
+      prev_level = None
+
+  try:
+    for idx, key in enumerate(hw_keys):
+      if idx > 0:
+        time.sleep(0.02)
+      info = _probe_single_hw_encoder(key)
+      if info is not None:
+        detected[key] = info
+  finally:
+    if av_logging is not None and prev_level is not None:
+      try:
+        av_logging.set_level(prev_level)
+      except Exception:
+        pass
+
+  return detected
+
+
+def _mux_vfr_packet_core(
+    container,
+    packet,
+    ms_tb: Fraction,
+    pts_to_duration: dict[int, int],
+    last_mux_dts: int | None,
+) -> int | None:
+  """於 VFR 模式下補齊精確影格停留時間 (duration) 並保護 DTS 單調遞增後寫入封裝"""
+  if packet.time_base is None:
+    packet.time_base = ms_tb
+
+  if packet.pts is not None and packet.time_base == ms_tb:
+    dur = pts_to_duration.pop(packet.pts, None)
+    if dur is not None:
+      packet.duration = dur
+
+  if packet.dts is not None:
+    if last_mux_dts is not None and packet.dts <= last_mux_dts:
+      packet.dts = last_mux_dts + 1
+      if packet.pts is not None and packet.pts < packet.dts:
+        packet.pts = packet.dts
+    last_mux_dts = packet.dts
+
+  container.mux(packet)
+  return last_mux_dts
+
+
+def _create_aac_output_stream(
+    container,
+    sample_rate: int,
+    layout: str,
+    audio_bitrate_kbps: int,
+):
+  """於 MP4 容器建立相容的 AAC 音訊串流（相容 PyAV 10~14+）"""
+  valid_rates = (
+      8000,
+      11025,
+      12000,
+      16000,
+      22050,
+      24000,
+      32000,
+      44100,
+      48000,
+      64000,
+      88200,
+      96000,
+  )
+  sr = int(sample_rate) if int(sample_rate) in valid_rates else 48000
+  lay = "mono" if layout == "mono" else "stereo"
+  try:
+    astream = container.add_stream("aac", rate=sr, layout=lay)
+  except TypeError:
+    astream = container.add_stream("aac", rate=sr)
+    try:
+      astream.layout = lay
+    except Exception:
+      pass
+  astream.bit_rate = max(MIN_AUDIO_BITRATE_KBPS, int(audio_bitrate_kbps)) * 1000
+  return astream, sr, lay
+
+
+def _create_silent_audio_frame(
+    num_samples: int, sample_rate: int, layout: str = "stereo"
+):
+  """建立指定取樣數的數位靜音 fltp 音訊影格（免 numpy）"""
+  frame = av.AudioFrame(format="fltp", layout=layout, samples=int(num_samples))
+  frame.sample_rate = int(sample_rate)
+  zero_buf = b"\x00" * (int(num_samples) * 4)
+  for plane in frame.planes:
+    plane.update(zero_buf)
+  return frame
+
+
+def _normalize_resampled_frames(res) -> list:
+  if res is None:
+    return []
+  if isinstance(res, list):
+    return res
+  return [res]
+
+
+def _extract_video_stream_rate(vs, container=None) -> Fraction | None:
+  """從影片容器標頭讀取原生幀率（不掃描全檔影格；若標頭 rate 缺漏或為時基值，改以標頭總幀數/時長推算）"""
+  for attr in ("average_rate", "base_rate", "guessed_rate"):
+    val = getattr(vs, attr, None)
+    if val is not None:
+      try:
+        fv = float(val)
+        if 0.1 <= fv <= 240.0:
+          return Fraction(val) if isinstance(val, Fraction) else fps_to_rate(fv)
+      except Exception:
+        pass
+  cc = getattr(vs, "codec_context", None)
+  if cc is not None:
+    val = getattr(cc, "framerate", None)
+    if val is not None:
+      try:
+        fv = float(val)
+        if 0.1 <= fv <= 240.0:
+          return Fraction(val) if isinstance(val, Fraction) else fps_to_rate(fv)
+      except Exception:
+        pass
+  # 部分 VFR MP4 / WebM 的 base_rate 為時基 (如 1000 或 90000)，改由標頭 frames / duration 推算
+  try:
+    hdr_frames = int(getattr(vs, "frames", 0) or 0)
+    if hdr_frames > 1:
+      dur_sec: float | None = None
+      if getattr(vs, "duration", None) and getattr(vs, "time_base", None):
+        dv = float(vs.duration * vs.time_base)
+        if dv > 0:
+          dur_sec = dv
+      if dur_sec is None and container is not None and getattr(container, "duration", None):
+        dv = float(container.duration) / 1_000_000.0
+        if dv > 0:
+          dur_sec = dv
+      if dur_sec is not None and dur_sec > 0:
+        fv = hdr_frames / dur_sec
+        if 0.1 <= fv <= 240.0:
+          return fps_to_rate(fv)
+  except Exception:
+    pass
+  return None
+
+
+def _convert_single_video_core(
+    video_path: Path,
+    output_mp4: Path,
+    fallback_fps: int,
+    auto_source_fps: bool,
+    scale_pct: int,
+    preset_key: str,
+    allow_preview: bool,
+    avg_bitrate_kbps: int | None,
+    worker_count: int,
+    encoder_key: str,
+    hw_caps: dict[str, dict[str, object]] | None,
+    lang: str,
+    resume_event,
+    stop_event,
+    on_log,
+    on_actual_work,
+    on_progress,
+    is_preview_enabled=None,
+    on_claim_preview=None,
+    on_push_preview=None,
+    on_release_preview=None,
+    hw_init_lock=None,
+    hw_last_init=None,
+    audio_mode: str = DEFAULT_AUDIO_MODE,
+    audio_bitrate_kbps: int = DEFAULT_AUDIO_BITRATE_KBPS,
+    target_res: str | None = None,
+    keep_aspect: bool = True,
+) -> bool:
+  """單檔影片 (MP4 / WebM) 重編 H.265 核心：不重掃 FPS，依標頭延用來源幀率並同步處理音訊軌"""
+  aborted = False
+  temp_mp4 = output_mp4.with_name(f"{output_mp4.name}.tmp")
+  session_id: int | None = None
+  codec_name, target_pix_fmt, bitrate_bps, stream_opts = build_encoder_config(
+      encoder_key,
+      preset_key,
+      avg_bitrate_kbps,
+      worker_count=worker_count,
+      hw_caps=hw_caps,
+  )
+  entered_encoder = False
+
+  try:
+    # 僅讀取容器標頭資訊（不掃描全檔影格）
+    with av.open(str(video_path), mode="r") as probe_in:
+      if not probe_in.streams.video:
+        raise RuntimeError(f"No video stream in {video_path.name}")
+      p_vs = probe_in.streams.video[0]
+      src_w = int(getattr(p_vs, "width", 0) or getattr(p_vs.codec_context, "width", 0))
+      src_h = int(getattr(p_vs, "height", 0) or getattr(p_vs.codec_context, "height", 0))
+      if src_w <= 0 or src_h <= 0:
+        raise RuntimeError(f"Invalid video dimensions in {video_path.name}")
+
+      src_rate = _extract_video_stream_rate(p_vs, container=probe_in)
+      dur_sec: float | None = None
+      if getattr(p_vs, "duration", None) and getattr(p_vs, "time_base", None):
+        try:
+          d_val = float(p_vs.duration * p_vs.time_base)
+          if d_val > 0:
+            dur_sec = d_val
+        except Exception:
+          pass
+      if dur_sec is None and getattr(probe_in, "duration", None):
+        try:
+          d_val = float(probe_in.duration) / 1_000_000.0
+          if d_val > 0:
+            dur_sec = d_val
+        except Exception:
+          pass
+
+      hdr_frames = int(getattr(p_vs, "frames", 0) or 0)
+      if hdr_frames > 0:
+        est_frames = hdr_frames
+      elif dur_sec is not None and src_rate is not None:
+        est_frames = max(1, int(round(dur_sec * float(src_rate))))
+      elif dur_sec is not None:
+        est_frames = max(1, int(round(dur_sec * max(1, fallback_fps))))
+      else:
+        est_frames = 1
+
+      has_audio = bool(probe_in.streams.audio)
+      in_audio_codec = ""
+      in_audio_sr = 48000
+      in_audio_channels = 2
+      if has_audio:
+        p_as = probe_in.streams.audio[0]
+        acc = p_as.codec_context
+        in_audio_codec = str(getattr(acc, "name", "") or "").lower()
+        in_audio_sr = int(getattr(acc, "sample_rate", 48000) or 48000)
+        in_audio_channels = int(getattr(acc, "channels", 2) or 2)
+
+    width, height = compute_output_dimensions(
+        src_w,
+        src_h,
+        scale_pct=scale_pct,
+        target_res=target_res,
+        keep_aspect=keep_aspect,
+    )
+
+    eff_audio_mode = "mute"
+    if has_audio and audio_mode != "mute":
+      if audio_mode == "copy" and in_audio_codec in MP4_COPY_AUDIO_CODECS:
+        eff_audio_mode = "copy"
+      else:
+        eff_audio_mode = "aac"
+        if audio_mode == "copy":
+          on_log(
+              tr(
+                  lang,
+                  "log_audio_transcode_compat",
+                  codec=in_audio_codec or "unknown",
+                  kbps=audio_bitrate_kbps,
+              )
+          )
+
+    if auto_source_fps:
+      if src_rate is not None:
+        nominal_rate = src_rate
+        mode_desc = tr(lang, "mode_video_src", fps=format_fps(float(src_rate)))
+      else:
+        nominal_rate = Fraction(max(1, fallback_fps), 1)
+        mode_desc = tr(lang, "mode_video_src", fps=format_fps(fallback_fps))
+      preserve_source_pts = True
+    else:
+      nominal_rate = Fraction(max(1, fallback_fps), 1)
+      mode_desc = tr(lang, "mode_cfr", fps=fallback_fps)
+      preserve_source_pts = False
+
+    size_desc = format_output_size_spec(
+        scale_pct, target_res, keep_aspect, lang=lang, for_batch=False
+    )
+    on_log(
+        tr(
+            lang,
+            "log_file_spec",
+            src_w=src_w,
+            src_h=src_h,
+            dst_w=width,
+            dst_h=height,
+            size_desc=size_desc,
+            mode=mode_desc,
+        )
+    )
+    if allow_preview and on_claim_preview is not None:
+      session_id = on_claim_preview(video_path.name, (width, height))
+
+    frame_pixels = float(max(1, width * height))
+    actual_item_work = frame_pixels * float(max(1, est_frames))
+    on_actual_work(actual_item_work)
+
+    # 單趟生產者－消費者管線：解碼影片並同步處理音訊封包/音訊幀，主執行緒獨佔輸出容器
+    frame_queue: queue.Queue = queue.Queue(maxsize=max(DECODE_QUEUE_MAXSIZE * 4, 16))
+    producer_stop = threading.Event()
+    min_preview_interval = 1.0 / CONV_PREVIEW_MAX_FPS
+    need_resize = (src_w != width) or (src_h != height)
+    common_vtb = Fraction(1, 90000)
+    default_v_dur_90k = max(
+        1, int(round(Fraction(1, 1) / nominal_rate / common_vtb))
+    )
+
+    def _put_item(item) -> bool:
+      while True:
+        if stop_event.is_set() or producer_stop.is_set():
+          return False
+        try:
+          frame_queue.put(item, timeout=0.1)
+          return True
+        except queue.Full:
+          continue
+
+    def _video_producer():
+      last_prev_ts = 0.0
+      v_frame_idx = 0
+      try:
+        with av.open(str(video_path), mode="r") as in_c:
+          in_vs = in_c.streams.video[0]
+          try:
+            in_vs.thread_type = "AUTO"
+          except Exception:
+            pass
+          in_as = (
+              in_c.streams.audio[0]
+              if (eff_audio_mode != "mute" and in_c.streams.audio)
+              else None
+          )
+          demux_streams = [in_vs] + ([in_as] if in_as is not None else [])
+          v_tb = in_vs.time_base or common_vtb
+          a_tb = (in_as.time_base or Fraction(1, 48000)) if in_as is not None else None
+          origin_sec: float | None = None
+
+          for pkt in in_c.demux(demux_streams):
+            while not resume_event.is_set():
+              if stop_event.is_set() or producer_stop.is_set():
+                return
+              time.sleep(0.05)
+            if stop_event.is_set() or producer_stop.is_set():
+              return
+
+            if pkt.stream == in_vs:
+              for frm in pkt.decode():
+                if stop_event.is_set() or producer_stop.is_set():
+                  return
+                v_frame_idx += 1
+                ftb = frm.time_base or v_tb
+                raw_sec = (
+                    float(frm.pts * ftb)
+                    if (frm.pts is not None and ftb is not None)
+                    else None
+                )
+                if origin_sec is None:
+                  if raw_sec is not None and abs(raw_sec) > 0.5:
+                    origin_sec = raw_sec
+                  else:
+                    origin_sec = 0.0
+                rel_sec = (
+                    max(0.0, raw_sec - origin_sec)
+                    if raw_sec is not None
+                    else None
+                )
+
+                frm_fmt = getattr(frm, "format", None)
+                frm_fmt_name = getattr(frm_fmt, "name", frm_fmt)
+                if (
+                    not need_resize
+                    and frm.width == width
+                    and frm.height == height
+                    and frm_fmt_name == target_pix_fmt
+                ):
+                  yuv_frame = frm
+                elif need_resize or frm.width != width or frm.height != height:
+                  yuv_frame = frm.reformat(
+                      width=width, height=height, format=target_pix_fmt
+                  )
+                else:
+                  yuv_frame = frm.reformat(format=target_pix_fmt)
+
+                preview_img = None
+                if (
+                    allow_preview
+                    and is_preview_enabled is not None
+                    and is_preview_enabled()
+                ):
+                  now_dec = time.monotonic()
+                  if (
+                      v_frame_idx == 1
+                      or (now_dec - last_prev_ts) >= min_preview_interval
+                  ):
+                    last_prev_ts = now_dec
+                    try:
+                      if frm.width > PREVIEW_MAX_CACHE[0] or frm.height > PREVIEW_MAX_CACHE[1]:
+                        scale_p = min(
+                            PREVIEW_MAX_CACHE[0] / frm.width,
+                            PREVIEW_MAX_CACHE[1] / frm.height,
+                        )
+                        pw = max(2, int(round(frm.width * scale_p)))
+                        ph = max(2, int(round(frm.height * scale_p)))
+                        preview_img = frm.reformat(
+                            width=pw, height=ph, format="rgb24"
+                        ).to_image()
+                      else:
+                        preview_img = frm.to_image()
+                    except Exception:
+                      preview_img = None
+
+                if not _put_item(
+                    ("vframe", v_frame_idx, yuv_frame, rel_sec, preview_img)
+                ):
+                  return
+            elif in_as is not None and pkt.stream == in_as:
+              if eff_audio_mode == "copy":
+                if pkt.dts is None and pkt.pts is None:
+                  continue
+                ptb = pkt.time_base or a_tb
+                raw_dts = pkt.dts if pkt.dts is not None else pkt.pts
+                raw_pts = pkt.pts if pkt.pts is not None else raw_dts
+                if origin_sec is None and raw_dts is not None and ptb is not None:
+                  raw_a_sec = float(raw_dts * ptb)
+                  origin_sec = raw_a_sec if abs(raw_a_sec) > 0.5 else 0.0
+                shift_ticks = (
+                    int(round((origin_sec or 0.0) / float(ptb)))
+                    if ptb
+                    else 0
+                )
+                adj_dts = raw_dts - shift_ticks if raw_dts is not None else None
+                adj_pts = raw_pts - shift_ticks if raw_pts is not None else None
+                if adj_dts is not None and adj_dts < 0:
+                  if adj_pts is not None:
+                    adj_pts -= adj_dts
+                  adj_dts = 0
+                elif adj_dts is None and adj_pts is not None and adj_pts < 0:
+                  adj_pts = 0
+                if not _put_item(
+                    ("apkt", bytes(pkt), adj_pts, adj_dts, pkt.duration, ptb)
+                ):
+                  return
+              elif eff_audio_mode == "aac":
+                for afrm in pkt.decode():
+                  if stop_event.is_set() or producer_stop.is_set():
+                    return
+                  if not _put_item(("aframe", afrm, None, None, None)):
+                    return
+
+        _put_item(("eof", None, None, None, None))
+      except Exception as exc:
+        while not producer_stop.is_set():
+          try:
+            frame_queue.put(("error", exc, None, None, None), timeout=0.1)
+            break
+          except queue.Full:
+            try:
+              frame_queue.get_nowait()
+            except queue.Empty:
+              pass
+
+    decode_thread = threading.Thread(target=_video_producer, daemon=True)
+    decode_thread.start()
+
+    last_pct_int = -1
+    last_pct_float = -1.0
+    hw_init_held = False
+
+    def _release_hw_init_lock(update_ts: bool = False):
+      nonlocal hw_init_held
+      if hw_init_held and hw_init_lock is not None:
+        try:
+          if update_ts and hw_last_init is not None:
+            hw_last_init.value = time.monotonic()
+        except Exception:
+          pass
+        try:
+          hw_init_lock.release()
+        except Exception:
+          pass
+        hw_init_held = False
+
+    try:
+      prefetched: list[tuple] = []
+      saw_first_vframe = False
+      while not saw_first_vframe:
+        if not resume_event.is_set():
+          while not resume_event.is_set():
+            if stop_event.is_set():
+              aborted = True
+              break
+            time.sleep(0.05)
+        if stop_event.is_set() or aborted:
+          aborted = True
+          break
+        try:
+          it = frame_queue.get(timeout=0.1)
+        except queue.Empty:
+          continue
+        if it[0] == "error":
+          raise it[1]
+        if it[0] == "eof":
+          break
+        prefetched.append(it)
+        if it[0] == "vframe":
+          saw_first_vframe = True
+
+      if not aborted and saw_first_vframe:
+        if (
+            encoder_key != "cpu"
+            and worker_count > 1
+            and hw_init_lock is not None
+        ):
+          hw_init_lock.acquire()
+          hw_init_held = True
+          if hw_last_init is not None:
+            while not stop_event.is_set():
+              rem_wait = HW_INIT_STAGGER_SEC - (
+                  time.monotonic() - float(hw_last_init.value)
+              )
+              if rem_wait <= 0.0:
+                break
+              time.sleep(min(0.02, rem_wait))
+          if stop_event.is_set():
+            aborted = True
+            _release_hw_init_lock(update_ts=False)
+
+      if not aborted and saw_first_vframe:
+        entered_encoder = True
+        template_in = (
+            av.open(str(video_path), mode="r")
+            if eff_audio_mode == "copy"
+            else None
+        )
+        try:
+          with av.open(str(temp_mp4), mode="w", format="mp4") as container:
+            v_stream = container.add_stream(codec_name, rate=nominal_rate)
+            v_stream.width = width
+            v_stream.height = height
+            v_stream.pix_fmt = target_pix_fmt
+            if bitrate_bps is not None:
+              v_stream.bit_rate = bitrate_bps
+            v_stream.options = stream_opts
+            if preserve_source_pts:
+              v_stream.time_base = common_vtb
+              v_stream.codec_context.time_base = common_vtb
+
+            out_astream = None
+            audio_resampler = None
+            if eff_audio_mode == "copy" and template_in is not None and template_in.streams.audio:
+              out_astream = _add_remux_stream(
+                  container, template_in.streams.audio[0]
+              )
+            elif eff_audio_mode == "aac":
+              a_layout = "mono" if in_audio_channels == 1 else "stereo"
+              out_astream, out_sr, out_lay = _create_aac_output_stream(
+                  container, in_audio_sr, a_layout, audio_bitrate_kbps
+              )
+              audio_resampler = av.AudioResampler(
+                  format="fltp", layout=out_lay, rate=out_sr
+              )
+
+            encode_start_ts: float | None = None
+            paused_total_sec = 0.0
+            fps_samples: deque[tuple[float, int]] = deque()
+            last_fps_push_ts = 0.0
+            fps_push_interval = 0.25
+
+            last_v_pts_90k: int | None = None
+            last_v_mux_dts: int | None = None
+            last_a_mux_dts: int | None = None
+            cfr_out_idx = 0
+            cfr_step_sec = 1.0 / max(1, fallback_fps)
+            pending_q = deque(prefetched)
+
+            def _mux_video_packets(pkts):
+              nonlocal last_v_mux_dts
+              for pkt in pkts:
+                if preserve_source_pts:
+                  if pkt.time_base is None:
+                    pkt.time_base = common_vtb
+                  if pkt.dts is not None:
+                    if last_v_mux_dts is not None and pkt.dts <= last_v_mux_dts:
+                      pkt.dts = last_v_mux_dts + 1
+                      if pkt.pts is not None and pkt.pts < pkt.dts:
+                        pkt.pts = pkt.dts
+                    last_v_mux_dts = pkt.dts
+                container.mux(pkt)
+
+            while True:
+              if pending_q:
+                item = pending_q.popleft()
+              else:
+                if not resume_event.is_set():
+                  pause_started = time.monotonic()
+                  while not resume_event.is_set():
+                    if stop_event.is_set():
+                      aborted = True
+                      break
+                    time.sleep(0.05)
+                  if encode_start_ts is not None:
+                    paused_total_sec += time.monotonic() - pause_started
+                if stop_event.is_set():
+                  aborted = True
+                  break
+                try:
+                  item = frame_queue.get(timeout=0.1)
+                except queue.Empty:
+                  continue
+
+              kind = item[0]
+              if kind == "eof":
+                break
+              if kind == "error":
+                raise item[1]
+
+              if kind == "apkt":
+                if out_astream is not None:
+                  _, raw_bytes, a_pts, a_dts, a_dur, a_tb_pkt = item
+                  npkt = av.Packet(raw_bytes)
+                  npkt.stream = out_astream
+                  if a_tb_pkt is not None:
+                    npkt.time_base = a_tb_pkt
+                  if a_dts is not None:
+                    if last_a_mux_dts is not None and a_dts <= last_a_mux_dts:
+                      bump = (last_a_mux_dts + 1) - a_dts
+                      a_dts += bump
+                      if a_pts is not None:
+                        a_pts += bump
+                    last_a_mux_dts = a_dts
+                  npkt.dts = a_dts
+                  npkt.pts = a_pts if a_pts is not None else a_dts
+                  if a_dur is not None and a_dur > 0:
+                    npkt.duration = a_dur
+                  container.mux(npkt)
+                continue
+
+              if kind == "aframe":
+                if out_astream is not None and audio_resampler is not None:
+                  afrm = item[1]
+                  for rfrm in _normalize_resampled_frames(
+                      audio_resampler.resample(afrm)
+                  ):
+                    rfrm.pts = None
+                    for apkt in out_astream.encode(rfrm):
+                      if apkt.dts is not None:
+                        if last_a_mux_dts is not None and apkt.dts <= last_a_mux_dts:
+                          apkt.dts = last_a_mux_dts + 1
+                          if apkt.pts is not None and apkt.pts < apkt.dts:
+                            apkt.pts = apkt.dts
+                        last_a_mux_dts = apkt.dts
+                      container.mux(apkt)
+                continue
+
+              # kind == "vframe"
+              _, frame_idx, yuv_frame, rel_sec, preview_img = item
+              if preserve_source_pts:
+                if rel_sec is not None:
+                  pts_90k = int(round(rel_sec * 90000.0))
+                else:
+                  pts_90k = (
+                      0
+                      if last_v_pts_90k is None
+                      else (last_v_pts_90k + default_v_dur_90k)
+                  )
+                if last_v_pts_90k is not None and pts_90k <= last_v_pts_90k:
+                  pts_90k = last_v_pts_90k + 1
+                last_v_pts_90k = pts_90k
+                yuv_frame.pts = pts_90k
+                yuv_frame.time_base = common_vtb
+                _mux_video_packets(v_stream.encode(yuv_frame))
+              else:
+                # 目標 CFR 模式：依來源時間軸抽幀或補幀，保持影片總長與音畫同步
+                if rel_sec is None:
+                  yuv_frame.pts = cfr_out_idx
+                  yuv_frame.time_base = Fraction(1, max(1, fallback_fps))
+                  cfr_out_idx += 1
+                  _mux_video_packets(v_stream.encode(yuv_frame))
+                else:
+                  next_slot_sec = cfr_out_idx * cfr_step_sec
+                  if rel_sec + (cfr_step_sec * 0.5) < next_slot_sec:
+                    pass  # 略過多餘影格（例如 60fps -> 30fps）
+                  else:
+                    emitted_here = 0
+                    while (
+                        rel_sec + (cfr_step_sec * 0.5)
+                        >= cfr_out_idx * cfr_step_sec
+                        and emitted_here < 120
+                    ):
+                      yuv_frame.pts = cfr_out_idx
+                      yuv_frame.time_base = Fraction(1, max(1, fallback_fps))
+                      cfr_out_idx += 1
+                      emitted_here += 1
+                      _mux_video_packets(v_stream.encode(yuv_frame))
+
+              now = time.monotonic()
+              if frame_idx == 1:
+                _release_hw_init_lock(update_ts=True)
+                encode_start_ts = now
+                fps_samples.append((0.0, 1))
+                fps_update = None
+              else:
+                if encode_start_ts is None:
+                  encode_start_ts = now
+                  fps_samples.append((0.0, frame_idx))
+                active_elapsed = max(
+                    0.0, (now - encode_start_ts) - paused_total_sec
+                )
+                fps_samples.append((active_elapsed, frame_idx))
+                while (
+                    len(fps_samples) > 2
+                    and (active_elapsed - fps_samples[1][0]) >= 1.0
+                ):
+                  fps_samples.popleft()
+                fps_update = None
+                if (
+                    frame_idx == 2
+                    or frame_idx >= est_frames
+                    or (now - last_fps_push_ts) >= fps_push_interval
+                ):
+                  win_dt = active_elapsed - fps_samples[0][0]
+                  win_df = frame_idx - fps_samples[0][1]
+                  if win_dt >= 0.001 and win_df > 0:
+                    last_fps_push_ts = now
+                    fps_update = win_df / win_dt
+
+              denom = max(est_frames, frame_idx + 1)
+              pct_val = min(99.0, max(1.0, frame_idx * 100.0 / max(1, denom)))
+              pct_int = min(99, max(1, int(pct_val)))
+              pct_update: float | None = None
+              if pct_int != last_pct_int or (pct_val - last_pct_float) >= 0.5:
+                last_pct_int = pct_int
+                last_pct_float = pct_val
+                pct_update = pct_val
+
+              if pct_update is not None or fps_update is not None:
+                on_progress(
+                    pct_update,
+                    fps_update,
+                    min(actual_item_work, float(frame_idx) * frame_pixels),
+                )
+
+              if (
+                  allow_preview
+                  and session_id is not None
+                  and is_preview_enabled is not None
+                  and is_preview_enabled()
+                  and on_push_preview is not None
+                  and preview_img is not None
+              ):
+                on_push_preview(
+                    preview_img,
+                    frame_idx,
+                    max(est_frames, frame_idx),
+                    session_id,
+                    (width, height),
+                )
+
+            if not aborted:
+              _mux_video_packets(v_stream.encode())
+              if out_astream is not None and audio_resampler is not None:
+                for rfrm in _normalize_resampled_frames(
+                    audio_resampler.resample(None)
+                ):
+                  rfrm.pts = None
+                  for apkt in out_astream.encode(rfrm):
+                    if apkt.dts is not None:
+                      if last_a_mux_dts is not None and apkt.dts <= last_a_mux_dts:
+                        apkt.dts = last_a_mux_dts + 1
+                        if apkt.pts is not None and apkt.pts < apkt.dts:
+                          apkt.pts = apkt.dts
+                      last_a_mux_dts = apkt.dts
+                    container.mux(apkt)
+                for apkt in out_astream.encode():
+                  if apkt.dts is not None:
+                    if last_a_mux_dts is not None and apkt.dts <= last_a_mux_dts:
+                      apkt.dts = last_a_mux_dts + 1
+                      if apkt.pts is not None and apkt.pts < apkt.dts:
+                        apkt.pts = apkt.dts
+                    last_a_mux_dts = apkt.dts
+                  container.mux(apkt)
+              on_progress(100.0, None, actual_item_work)
+        finally:
+          if template_in is not None:
+            try:
+              template_in.close()
+            except Exception:
+              pass
+    finally:
+      _release_hw_init_lock(update_ts=False)
+      producer_stop.set()
+      while True:
+        try:
+          frame_queue.get_nowait()
+        except queue.Empty:
+          break
+      decode_thread.join(timeout=5.0)
+  except Exception as exc:
+    temp_mp4.unlink(missing_ok=True)
+    if entered_encoder and encoder_key != "cpu" and not stop_event.is_set():
+      enc_label = str(
+          ENCODER_SPECS.get(encoder_key, {}).get("label", encoder_key)
+      )
+      on_log(tr(lang, "log_hw_fallback", encoder=enc_label, err=exc))
+      if on_release_preview is not None:
+        on_release_preview()
+      return _convert_single_video_core(
+          video_path=video_path,
+          output_mp4=output_mp4,
+          fallback_fps=fallback_fps,
+          auto_source_fps=auto_source_fps,
+          scale_pct=scale_pct,
+          preset_key=preset_key,
+          allow_preview=allow_preview,
+          avg_bitrate_kbps=avg_bitrate_kbps,
+          worker_count=worker_count,
+          encoder_key="cpu",
+          hw_caps=None,
+          lang=lang,
+          resume_event=resume_event,
+          stop_event=stop_event,
+          on_log=on_log,
+          on_actual_work=on_actual_work,
+          on_progress=on_progress,
+          is_preview_enabled=is_preview_enabled,
+          on_claim_preview=on_claim_preview,
+          on_push_preview=on_push_preview,
+          on_release_preview=on_release_preview,
+          audio_mode=audio_mode,
+          audio_bitrate_kbps=audio_bitrate_kbps,
+          target_res=target_res,
+          keep_aspect=keep_aspect,
+      )
+    raise
+  finally:
+    if on_release_preview is not None:
+      on_release_preview()
+
+  if aborted:
+    temp_mp4.unlink(missing_ok=True)
+    return False
+
+  os.replace(temp_mp4, output_mp4)
+  return True
+
+
+def _convert_single_webp_core(
+    webp_path: Path,
+    output_mp4: Path,
+    fallback_fps: int,
+    auto_source_fps: bool,
+    scale_pct: int,
+    preset_key: str,
+    cached_durations: list[int] | None,
+    allow_preview: bool,
+    avg_bitrate_kbps: int | None,
+    worker_count: int,
+    encoder_key: str,
+    hw_caps: dict[str, dict[str, object]] | None,
+    lang: str,
+    resume_event,
+    stop_event,
+    on_log,
+    on_actual_work,
+    on_progress,
+    is_preview_enabled=None,
+    on_claim_preview=None,
+    on_push_preview=None,
+    on_release_preview=None,
+    hw_init_lock=None,
+    hw_last_init=None,
+    audio_mode: str = DEFAULT_AUDIO_MODE,
+    audio_bitrate_kbps: int = DEFAULT_AUDIO_BITRATE_KBPS,
+    target_res: str | None = None,
+    keep_aspect: bool = True,
+) -> bool:
+  """單檔轉檔核心（支援 WebP/GIF/APNG 與 MP4/WebM，同時供單檔執行緒與多檔子行程共用）"""
+  if is_video_media_path(webp_path):
+    return _convert_single_video_core(
+        video_path=webp_path,
+        output_mp4=output_mp4,
+        fallback_fps=fallback_fps,
+        auto_source_fps=auto_source_fps,
+        scale_pct=scale_pct,
+        preset_key=preset_key,
+        allow_preview=allow_preview,
+        avg_bitrate_kbps=avg_bitrate_kbps,
+        worker_count=worker_count,
+        encoder_key=encoder_key,
+        hw_caps=hw_caps,
+        lang=lang,
+        resume_event=resume_event,
+        stop_event=stop_event,
+        on_log=on_log,
+        on_actual_work=on_actual_work,
+        on_progress=on_progress,
+        is_preview_enabled=is_preview_enabled,
+        on_claim_preview=on_claim_preview,
+        on_push_preview=on_push_preview,
+        on_release_preview=on_release_preview,
+        hw_init_lock=hw_init_lock,
+        hw_last_init=hw_last_init,
+        audio_mode=audio_mode,
+        audio_bitrate_kbps=audio_bitrate_kbps,
+        target_res=target_res,
+        keep_aspect=keep_aspect,
+    )
+  aborted = False
+  temp_mp4 = output_mp4.with_name(f"{output_mp4.name}.tmp")
+  session_id: int | None = None
+  codec_name, target_pix_fmt, bitrate_bps, stream_opts = build_encoder_config(
+      encoder_key,
+      preset_key,
+      avg_bitrate_kbps,
+      worker_count=worker_count,
+      hw_caps=hw_caps,
+  )
+  entered_encoder = False
+
+  try:
+    with Image.open(webp_path) as img:
+      total_frames = max(1, getattr(img, "n_frames", 1))
+      width, height = compute_output_dimensions(
+          img.width,
+          img.height,
+          scale_pct=scale_pct,
+          target_res=target_res,
+          keep_aspect=keep_aspect,
+      )
+
+      use_vfr = False
+      vfr_durations: list[int] = []
+      vfr_default_ms = max(1, int(round(1000.0 / max(1, fallback_fps))))
+      cfr_rate = Fraction(fallback_fps, 1)
+
+      if auto_source_fps:
+        if cached_durations and len(cached_durations) == total_frames:
+          raw_durs = cached_durations
+        else:
+          raw_durs = extract_webp_frame_durations(webp_path, opened_img=img)
+        analysis = analyze_vfr_durations(raw_durs, total_frames=total_frames)
+        if analysis["use_vfr"]:
+          use_vfr = True
+          vfr_durations = analysis["durations"]
+          vfr_default_ms = analysis["avg_ms"]
+          nominal_rate = fps_to_rate(analysis["avg_fps"])
+          avg_fps_str = format_fps(analysis["avg_fps"])
+          if analysis["zero_count"] > 0:
+            mode_desc = tr(
+                lang,
+                "mode_vfr_fixed",
+                fps=avg_fps_str,
+                avg_ms=analysis["avg_ms"],
+                zero=analysis["zero_count"],
+            )
+          else:
+            mode_desc = tr(lang, "mode_vfr", fps=avg_fps_str)
+        elif analysis["reason"] == "too_many_zero":
+          nominal_rate = cfr_rate
+          mode_desc = tr(
+              lang,
+              "mode_cfr_zero",
+              fps=fallback_fps,
+              zero=analysis["zero_count"],
+              total=total_frames,
+          )
+        else:
+          nominal_rate = cfr_rate
+          mode_desc = tr(lang, "mode_cfr_static", fps=fallback_fps)
+      else:
+        nominal_rate = cfr_rate
+        mode_desc = tr(lang, "mode_cfr", fps=fallback_fps)
+
+      size_desc = format_output_size_spec(
+          scale_pct, target_res, keep_aspect, lang=lang, for_batch=False
+      )
+      on_log(
+          tr(
+              lang,
+              "log_file_spec",
+              src_w=img.width,
+              src_h=img.height,
+              dst_w=width,
+              dst_h=height,
+              size_desc=size_desc,
+              mode=mode_desc,
+          )
+      )
+      if allow_preview and on_claim_preview is not None:
+        session_id = on_claim_preview(webp_path.name, (width, height))
+      frame_pixels = float(max(1, width * height))
+      actual_item_work = frame_pixels * float(total_frames)
+      on_actual_work(actual_item_work)
+
+      # 生產者－消費者雙執行緒管線：解碼與 libswscale 縮放／轉格式與編碼並行
+      frame_queue: queue.Queue = queue.Queue(maxsize=DECODE_QUEUE_MAXSIZE)
+      producer_stop = threading.Event()
+      min_preview_interval = 1.0 / CONV_PREVIEW_MAX_FPS
+      need_swscale_resize = bool(target_res) or (scale_pct != 100)
+      img.seek(0)
+
+      def _decode_producer():
+        last_prev_ts = 0.0
+        try:
+          for frame_idx, frame in enumerate(
+              ImageSequence.Iterator(img), start=1
+          ):
+            while not resume_event.is_set():
+              if stop_event.is_set() or producer_stop.is_set():
+                return
+              time.sleep(0.05)
+            if stop_event.is_set() or producer_stop.is_set():
+              return
+
+            want_preview = False
+            if (
+                allow_preview
+                and is_preview_enabled is not None
+                and is_preview_enabled()
+            ):
+              now_dec = time.monotonic()
+              if (
+                  frame_idx == 1
+                  or frame_idx == total_frames
+                  or (now_dec - last_prev_ts) >= min_preview_interval
+              ):
+                last_prev_ts = now_dec
+                want_preview = True
+
+            # 100% 且為奇數解析度時直接裁切 1px（非預覽影格免額外 copy，直接交由 libswscale 同步讀取）
+            if not need_swscale_resize and frame.size != (width, height):
+              rgb_frame = _pil_frame_to_rgb(
+                  frame.crop((0, 0, width, height)), copy_rgb=False
+              )
+            else:
+              rgb_frame = _pil_frame_to_rgb(frame, copy_rgb=want_preview)
+
+            # 透過具 AVX2 SIMD 加速的 libswscale 一次完成縮放與目標像素格式轉換
+            av_frame = av.VideoFrame.from_image(rgb_frame)
+            if need_swscale_resize and (
+                av_frame.width != width or av_frame.height != height
+            ):
+              yuv_frame = av_frame.reformat(
+                  width=width, height=height, format=target_pix_fmt
+              )
+            else:
+              yuv_frame = av_frame.reformat(format=target_pix_fmt)
+
+            preview_img = rgb_frame if want_preview else None
+
+            item = ("frame", frame_idx, yuv_frame, preview_img)
+            while True:
+              if stop_event.is_set() or producer_stop.is_set():
+                return
+              try:
+                frame_queue.put(item, timeout=0.1)
+                break
+              except queue.Full:
+                continue
+
+          while True:
+            if stop_event.is_set() or producer_stop.is_set():
+              return
+            try:
+              frame_queue.put(("eof", None, None, None), timeout=0.1)
+              break
+            except queue.Full:
+              continue
+        except Exception as exc:
+          while not producer_stop.is_set():
+            try:
+              frame_queue.put(("error", exc, None, None), timeout=0.1)
+              break
+            except queue.Full:
+              try:
+                frame_queue.get_nowait()
+              except queue.Empty:
+                pass
+
+      decode_thread = threading.Thread(target=_decode_producer, daemon=True)
+      decode_thread.start()
+
+      last_pct_int = -1
+      last_pct_float = -1.0
+      ms_tb = Fraction(1, 1000)
+      pts_ms = 0
+      pts_to_duration: dict[int, int] = {}
+      last_mux_dts: int | None = None
+      hw_init_held = False
+
+      def _release_hw_init_lock(update_ts: bool = False):
+        nonlocal hw_init_held
+        if hw_init_held and hw_init_lock is not None:
+          try:
+            if update_ts and hw_last_init is not None:
+              hw_last_init.value = time.monotonic()
+          except Exception:
+            pass
+          try:
+            hw_init_lock.release()
+          except Exception:
+            pass
+          hw_init_held = False
+
+      try:
+        # 先等待第 1 幀解碼完成再進入硬體初始化鎖，避免解碼期間白白佔用鎖
+        first_item = None
+        while True:
+          if not resume_event.is_set():
+            while not resume_event.is_set():
+              if stop_event.is_set():
+                aborted = True
+                break
+              time.sleep(0.05)
+          if stop_event.is_set() or aborted:
+            aborted = True
+            break
+          try:
+            first_item = frame_queue.get(timeout=0.1)
+            break
+          except queue.Empty:
+            continue
+
+        if not aborted and first_item is not None:
+          if first_item[0] == "error":
+            raise first_item[1]
+          if first_item[0] != "eof":
+            # 多檔硬體編碼錯開工作階段初始化，避免顯卡驅動同時建置造成互相阻塞
+            if (
+                encoder_key != "cpu"
+                and worker_count > 1
+                and hw_init_lock is not None
+            ):
+              hw_init_lock.acquire()
+              hw_init_held = True
+              if hw_last_init is not None:
+                while not stop_event.is_set():
+                  rem_wait = HW_INIT_STAGGER_SEC - (
+                      time.monotonic() - float(hw_last_init.value)
+                  )
+                  if rem_wait <= 0.0:
+                    break
+                  time.sleep(min(0.02, rem_wait))
+              if stop_event.is_set():
+                aborted = True
+                _release_hw_init_lock(update_ts=False)
+
+        if not aborted and first_item is not None and first_item[0] == "frame":
+          entered_encoder = True
+          # 先寫入 .mp4.tmp 暫存檔並明確指定 format="mp4"，完成後再原子取代目標檔
+          with av.open(str(temp_mp4), mode="w", format="mp4") as container:
+            stream = container.add_stream(codec_name, rate=nominal_rate)
+            stream.width = width
+            stream.height = height
+            stream.pix_fmt = target_pix_fmt
+            if bitrate_bps is not None:
+              stream.bit_rate = bitrate_bps
+            stream.options = stream_opts
+
+            if use_vfr:
+              stream.time_base = ms_tb
+              stream.codec_context.time_base = ms_tb
+
+            encode_start_ts: float | None = None
+            paused_total_sec = 0.0
+            fps_samples: deque[tuple[float, int]] = deque()
+            last_fps_push_ts = 0.0
+            fps_push_interval = 0.25
+            pending_item = first_item
+
+            while True:
+              if pending_item is not None:
+                kind, payload_a, yuv_frame, preview_img = pending_item
+                pending_item = None
+              else:
+                if not resume_event.is_set():
+                  pause_started = time.monotonic()
+                  while not resume_event.is_set():
+                    if stop_event.is_set():
+                      aborted = True
+                      break
+                    time.sleep(0.05)
+                  if encode_start_ts is not None:
+                    paused_total_sec += time.monotonic() - pause_started
+
+                if stop_event.is_set():
+                  aborted = True
+                  break
+
+                try:
+                  kind, payload_a, yuv_frame, preview_img = frame_queue.get(
+                      timeout=0.1
+                  )
+                except queue.Empty:
+                  continue
+
+              if kind == "eof":
+                break
+              if kind == "error":
+                raise payload_a
+
+              frame_idx = payload_a
+              if use_vfr:
+                dur_ms = (
+                    vfr_durations[frame_idx - 1]
+                    if frame_idx - 1 < len(vfr_durations)
+                    else vfr_default_ms
+                )
+                dur_ms = max(1, int(dur_ms))
+                yuv_frame.pts = pts_ms
+                yuv_frame.time_base = ms_tb
+                pts_to_duration[pts_ms] = dur_ms
+                pts_ms += dur_ms
+
+              for packet in stream.encode(yuv_frame):
+                if use_vfr:
+                  last_mux_dts = _mux_vfr_packet_core(
+                      container, packet, ms_tb, pts_to_duration, last_mux_dts
+                  )
+                else:
+                  container.mux(packet)
+
+              now = time.monotonic()
+              if frame_idx == 1:
+                # 第 1 幀送進編碼器代表硬體工作階段已完成初始化，立即釋放鎖讓其他檔案接手初始化
+                _release_hw_init_lock(update_ts=True)
+                encode_start_ts = now
+                fps_samples.append((0.0, 1))
+                fps_update = None
+              else:
+                if encode_start_ts is None:
+                  encode_start_ts = now
+                  fps_samples.append((0.0, frame_idx))
+                active_elapsed = max(
+                    0.0, (now - encode_start_ts) - paused_total_sec
+                )
+                fps_samples.append((active_elapsed, frame_idx))
+                while (
+                    len(fps_samples) > 2
+                    and (active_elapsed - fps_samples[1][0]) >= 1.0
+                ):
+                  fps_samples.popleft()
+
+                fps_update = None
+                if (
+                    frame_idx == 2
+                    or frame_idx == total_frames
+                    or (now - last_fps_push_ts) >= fps_push_interval
+                ):
+                  win_dt = active_elapsed - fps_samples[0][0]
+                  win_df = frame_idx - fps_samples[0][1]
+                  if win_dt >= 0.001 and win_df > 0:
+                    last_fps_push_ts = now
+                    fps_update = win_df / win_dt
+
+              # 第 1 幀起即至少顯示 1%（不再卡在 0%），長動畫依精確比例平滑推進
+              if total_frames <= 1:
+                pct_val = 99.0
+              else:
+                pct_val = min(99.9, max(1.0, frame_idx * 100.0 / total_frames))
+              pct_int = min(99, max(1, int(pct_val)))
+              pct_update: float | None = None
+              if pct_int != last_pct_int or (pct_val - last_pct_float) >= 0.5:
+                last_pct_int = pct_int
+                last_pct_float = pct_val
+                pct_update = pct_val
+
+              if pct_update is not None or fps_update is not None:
+                on_progress(
+                    pct_update,
+                    fps_update,
+                    min(actual_item_work, float(frame_idx) * frame_pixels),
+                )
+
+              if (
+                  allow_preview
+                  and session_id is not None
+                  and is_preview_enabled is not None
+                  and is_preview_enabled()
+                  and on_push_preview is not None
+                  and preview_img is not None
+              ):
+                on_push_preview(
+                    preview_img,
+                    frame_idx,
+                    total_frames,
+                    session_id,
+                    (width, height),
+                )
+
+            if not aborted:
+              for packet in stream.encode():
+                if use_vfr:
+                  last_mux_dts = _mux_vfr_packet_core(
+                      container, packet, ms_tb, pts_to_duration, last_mux_dts
+                  )
+                else:
+                  container.mux(packet)
+              on_progress(100.0, None, actual_item_work)
+      finally:
+        _release_hw_init_lock(update_ts=False)
+        producer_stop.set()
+        while True:
+          try:
+            frame_queue.get_nowait()
+          except queue.Empty:
+            break
+        decode_thread.join(timeout=5.0)
+  except Exception as exc:
+    temp_mp4.unlink(missing_ok=True)
+    # 若硬體編碼無法處理特定檔案（例如過小解析度或並行階段上限），自動改用 CPU 重試該檔
+    if entered_encoder and encoder_key != "cpu" and not stop_event.is_set():
+      enc_label = str(
+          ENCODER_SPECS.get(encoder_key, {}).get("label", encoder_key)
+      )
+      on_log(tr(lang, "log_hw_fallback", encoder=enc_label, err=exc))
+      if on_release_preview is not None:
+        on_release_preview()
+      return _convert_single_webp_core(
+          webp_path=webp_path,
+          output_mp4=output_mp4,
+          fallback_fps=fallback_fps,
+          auto_source_fps=auto_source_fps,
+          scale_pct=scale_pct,
+          preset_key=preset_key,
+          cached_durations=cached_durations,
+          allow_preview=allow_preview,
+          avg_bitrate_kbps=avg_bitrate_kbps,
+          worker_count=worker_count,
+          encoder_key="cpu",
+          hw_caps=None,
+          lang=lang,
+          resume_event=resume_event,
+          stop_event=stop_event,
+          on_log=on_log,
+          on_actual_work=on_actual_work,
+          on_progress=on_progress,
+          is_preview_enabled=is_preview_enabled,
+          on_claim_preview=on_claim_preview,
+          on_push_preview=on_push_preview,
+          on_release_preview=on_release_preview,
+          target_res=target_res,
+          keep_aspect=keep_aspect,
+      )
+    raise
+  finally:
+    if on_release_preview is not None:
+      on_release_preview()
+
+  if aborted:
+    temp_mp4.unlink(missing_ok=True)
+    return False
+
+  os.replace(temp_mp4, output_mp4)
+  return True
+
+
+def _mp_conversion_worker_main(
+    conn,
+    mp_resume_event,
+    mp_stop_event,
+    mp_hw_init_lock=None,
+    mp_hw_last_init=None,
+):
+  """多檔並行專用獨立子行程主迴圈：每個並行任務擁有獨立 GIL 與 PyAV 封裝環境，互不阻塞"""
+  _set_current_process_below_normal_win32()
+  try:
+    while True:
+      if mp_stop_event.is_set():
+        break
+      try:
+        if not conn.poll(0.1):
+          continue
+        msg = conn.recv()
+      except (EOFError, OSError, BrokenPipeError):
+        break
+
+      if not msg or msg[0] == "shutdown":
+        break
+      if msg[0] != "task":
+        continue
+
+      task = msg[1]
+      try:
+        completed = _convert_single_webp_core(
+            webp_path=Path(task["webp_path"]),
+            output_mp4=Path(task["output_mp4"]),
+            fallback_fps=task["fallback_fps"],
+            auto_source_fps=task["auto_source_fps"],
+            scale_pct=task["scale_pct"],
+            preset_key=task["preset_key"],
+            cached_durations=task["cached_durations"],
+            allow_preview=False,
+            avg_bitrate_kbps=task["avg_bitrate_kbps"],
+            worker_count=task["worker_count"],
+            encoder_key=task["encoder_key"],
+            hw_caps=task["hw_caps"],
+            lang=task["lang"],
+            resume_event=mp_resume_event,
+            stop_event=mp_stop_event,
+            on_log=lambda text: conn.send(("log", text)),
+            on_actual_work=lambda w: conn.send(("actual_work", w)),
+            on_progress=lambda pct, fps, work: conn.send(
+                ("progress", pct, fps, work)
+            ),
+            hw_init_lock=mp_hw_init_lock,
+            hw_last_init=mp_hw_last_init,
+            audio_mode=task.get("audio_mode", DEFAULT_AUDIO_MODE),
+            audio_bitrate_kbps=task.get(
+                "audio_bitrate_kbps", DEFAULT_AUDIO_BITRATE_KBPS
+            ),
+            target_res=task.get("target_res"),
+            keep_aspect=bool(task.get("keep_aspect", True)),
+        )
+        conn.send(("result", bool(completed), None))
+      except Exception as exc:
+        try:
+          conn.send(("result", False, str(exc)))
+        except Exception:
+          break
+  finally:
+    try:
+      conn.close()
+    except Exception:
+      pass
+
+
+_INVALID_FILENAME_CHARS = set('<>:"/\\|?*')
+_WINDOWS_RESERVED_STEMS = {
+    "CON",
+    "PRN",
+    "AUX",
+    "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+}
+
+
+def has_invalid_filename_chars(raw_name: str) -> bool:
+  """檢查檔名是否包含 Windows/跨平台非法字元或控制字元"""
+  for ch in raw_name:
+    if ord(ch) < 32 or ch in _INVALID_FILENAME_CHARS:
+      return True
+  return False
+
+
+def sanitize_mp4_filename(raw_name: str, fallback_stem: str = "merged") -> str:
+  """清理使用者輸入或自動生成的合併檔名，確保合法且具備 .mp4 副檔名"""
+  cleaned = "".join(
+      "_" if (ord(ch) < 32 or ch in _INVALID_FILENAME_CHARS) else ch
+      for ch in raw_name.strip()
+  )
+  cleaned = cleaned.rstrip(" .")
+  if cleaned.lower().endswith(".mp4"):
+    stem = cleaned[:-4].rstrip(" .")
+  else:
+    stem = cleaned
+  if not stem:
+    stem = fallback_stem
+  if stem.upper() in _WINDOWS_RESERVED_STEMS:
+    stem = f"{stem}_merged"
+  return f"{stem}.mp4"
+
+
+def suggest_merged_filename(
+    paths: list[Path],
+    output_dir: Path,
+    reserved_paths: set[Path] | None = None,
+) -> str:
+  """以第一個檔案檔名加上 _merged 作為預設合併檔名，並自動避開現存檔、單檔輸出與其他合併群組衝突"""
+  stems = [p.stem for p in paths if p.stem]
+  if stems:
+    first_stem = stems[0]
+    base_stem = (
+        first_stem
+        if first_stem.casefold().endswith("_merged")
+        else f"{first_stem}_merged"
+    )
+  else:
+    base_stem = "merged"
+
+  sanitized = sanitize_mp4_filename(base_stem)
+  stem = sanitized[:-4]
+
+  avoid_keys: set[str] = set()
+  for p in paths:
+    for cand_p in (p, get_default_output_mp4_path(p)):
+      try:
+        avoid_keys.add(os.path.normcase(str(cand_p.resolve())))
+      except OSError:
+        avoid_keys.add(os.path.normcase(str(cand_p)))
+  if reserved_paths:
+    for rp in reserved_paths:
+      try:
+        avoid_keys.add(os.path.normcase(str(rp.resolve())))
+      except OSError:
+        avoid_keys.add(os.path.normcase(str(rp)))
+
+  def _is_taken(cand_name: str) -> bool:
+    cand_path = output_dir / cand_name
+    if cand_path.exists():
+      return True
+    try:
+      key = os.path.normcase(str(cand_path.resolve()))
+    except OSError:
+      key = os.path.normcase(str(cand_path))
+    return key in avoid_keys
+
+  if not _is_taken(sanitized):
+    return sanitized
+
+  num = 1
+  while True:
+    cand = f"{stem}({num}).mp4"
+    if not _is_taken(cand):
+      return cand
+    num += 1
+
+
+def _add_remux_stream(out_container, in_stream):
+  """相容 PyAV 14+ (add_stream_from_template) 與舊版 (add_stream(template=...)) 建立無損拷貝串流"""
+  if hasattr(out_container, "add_stream_from_template"):
+    return out_container.add_stream_from_template(in_stream)
+  return out_container.add_stream(template=in_stream)
+
+
+def _analyze_merge_inputs(
+    mp4_paths: list[Path], audio_mode: str = DEFAULT_AUDIO_MODE
+) -> dict:
+  """檢查所有待合併 MP4 的視訊／音訊參數相容性，決定無損串流拷貝或混合音訊補靜音策略"""
+  info = {
+      "video_copy_ok": False,
+      "any_audio": False,
+      "all_audio_copy_ok": False,
+      "target_sr": 48000,
+      "target_layout": "stereo",
+  }
+  if len(mp4_paths) < 2:
+    return info
+
+  ref_vsig = None
+  video_ok = True
+  ref_asig = None
+  audio_copy_ok = audio_mode == "copy"
+  has_audio_flags: list[bool] = []
+  first_sr: int | None = None
+  any_stereo = False
+
+  for p in mp4_paths:
+    try:
+      with av.open(str(p), mode="r") as container:
+        if not container.streams.video:
+          return info
+        vs = container.streams.video[0]
+        vcc = vs.codec_context
+        v_extra = bytes(vcc.extradata) if getattr(vcc, "extradata", None) else b""
+        vsig = (
+            getattr(vcc, "name", None),
+            getattr(vcc, "width", None),
+            getattr(vcc, "height", None),
+            getattr(vcc, "pix_fmt", None),
+            v_extra,
+        )
+        if not vsig[1] or not vsig[2]:
+          return info
+        if ref_vsig is None:
+          ref_vsig = vsig
+        elif vsig != ref_vsig:
+          video_ok = False
+
+        if audio_mode != "mute" and container.streams.audio:
+          has_audio_flags.append(True)
+          as_s = container.streams.audio[0]
+          acc = as_s.codec_context
+          a_name = str(getattr(acc, "name", "") or "").lower()
+          a_sr = int(getattr(acc, "sample_rate", 48000) or 48000)
+          a_ch = int(getattr(acc, "channels", 2) or 2)
+          a_extra = bytes(acc.extradata) if getattr(acc, "extradata", None) else b""
+          if first_sr is None:
+            first_sr = a_sr
+          if a_ch >= 2:
+            any_stereo = True
+          asig = (a_name, a_sr, a_ch, a_extra)
+          if a_name not in MP4_COPY_AUDIO_CODECS:
+            audio_copy_ok = False
+          elif ref_asig is None:
+            ref_asig = asig
+          elif asig != ref_asig:
+            audio_copy_ok = False
+        else:
+          has_audio_flags.append(False)
+          audio_copy_ok = False
+    except Exception:
+      return info
+
+  any_audio = any(has_audio_flags) and (audio_mode != "mute")
+  info["video_copy_ok"] = video_ok and (ref_vsig is not None)
+  info["any_audio"] = any_audio
+  info["all_audio_copy_ok"] = any_audio and all(has_audio_flags) and audio_copy_ok
+  info["target_sr"] = first_sr or 48000
+  info["target_layout"] = "stereo" if any_stereo else "mono"
+  return info
+
+
+def _can_stream_copy_merge(mp4_paths: list[Path]) -> bool:
+  """相容舊介面：檢查所有待合併 MP4 視訊是否可無損高速串流拷貝"""
+  return bool(_analyze_merge_inputs(mp4_paths)["video_copy_ok"])
+
+
+def _emit_clip_aac_audio_aligned(
+    in_container,
+    out_container,
+    out_astream,
+    target_sr: int,
+    target_layout: str,
+    clip_dur_sec: float,
+    last_a_mux_dts: int | None,
+    stop_event,
+) -> tuple[int | None, float]:
+  """將單支片段音訊統一重採樣為 AAC，無聲片段或尾端不足時自動補齊精確長度靜音"""
+  emitted_samples = 0
+
+  def _encode_audio_frame(afrm) -> int | None:
+    nonlocal last_a_mux_dts
+    afrm.pts = None
+    for apkt in out_astream.encode(afrm):
+      if apkt.dts is not None:
+        if last_a_mux_dts is not None and apkt.dts <= last_a_mux_dts:
+          apkt.dts = last_a_mux_dts + 1
+          if apkt.pts is not None and apkt.pts < apkt.dts:
+            apkt.pts = apkt.dts
+        last_a_mux_dts = apkt.dts
+      out_container.mux(apkt)
+    return last_a_mux_dts
+
+  if in_container.streams.audio:
+    in_as = in_container.streams.audio[0]
+    resampler = av.AudioResampler(
+        format="fltp", layout=target_layout, rate=target_sr
+    )
+    for afrm in in_container.decode(in_as):
+      if stop_event.is_set():
+        return last_a_mux_dts, emitted_samples / float(target_sr)
+      for rfrm in _normalize_resampled_frames(resampler.resample(afrm)):
+        emitted_samples += int(getattr(rfrm, "samples", 0) or 0)
+        _encode_audio_frame(rfrm)
+    for rfrm in _normalize_resampled_frames(resampler.resample(None)):
+      emitted_samples += int(getattr(rfrm, "samples", 0) or 0)
+      _encode_audio_frame(rfrm)
+
+  target_samples = max(0, int(round(max(0.0, clip_dur_sec) * target_sr)))
+  deficit = target_samples - emitted_samples
+  # 無聲片段（WebP/GIF/APNG）全段補靜音；有聲片段短於畫面逾 20ms 時補齊尾端靜音維持下段同步
+  if deficit > (0 if not in_container.streams.audio else int(target_sr * 0.02)):
+    rem = deficit
+    while rem > 0 and not stop_event.is_set():
+      chunk = min(1024, rem)
+      sfrm = _create_silent_audio_frame(chunk, target_sr, target_layout)
+      _encode_audio_frame(sfrm)
+      emitted_samples += chunk
+      rem -= chunk
+
+  return last_a_mux_dts, emitted_samples / float(target_sr)
+
+
+def _merge_mp4_stream_copy(
+    mp4_paths: list[Path],
+    temp_mp4: Path,
+    stop_event,
+    copy_audio: bool = False,
+    aac_audio_merge: bool = False,
+    audio_bitrate_kbps: int = DEFAULT_AUDIO_BITRATE_KBPS,
+    target_sr: int = 48000,
+    target_layout: str = "stereo",
+) -> bool:
+  """無損高速串流拷貝合併多支相容 MP4（支援純視訊、同規格音訊無損拷貝，或混搭 WebP+MP4 時無損視訊＋補靜音 AAC 合併）"""
+  common_tb = Fraction(1, 90000)
+  next_clip_start_dts = 0
+  last_mux_dts: int | None = None
+  last_a_mux_dts: int | None = None
+
+  with av.open(str(mp4_paths[0]), mode="r") as first_in:
+    if not first_in.streams.video:
+      raise RuntimeError("No video stream in first clip")
+    first_vs = first_in.streams.video[0]
+    first_as = (
+        first_in.streams.audio[0]
+        if (copy_audio and first_in.streams.audio)
+        else None
+    )
+    with av.open(str(temp_mp4), mode="w", format="mp4") as out_container:
+      out_stream = _add_remux_stream(out_container, first_vs)
+      out_astream = None
+      eff_sr = target_sr
+      eff_lay = target_layout
+      if copy_audio and first_as is not None:
+        out_astream = _add_remux_stream(out_container, first_as)
+      elif aac_audio_merge:
+        out_astream, eff_sr, eff_lay = _create_aac_output_stream(
+            out_container, target_sr, target_layout, audio_bitrate_kbps
+        )
+
+      for clip_idx, clip_path in enumerate(mp4_paths):
+        if stop_event.is_set():
+          return False
+
+        with av.open(str(clip_path), mode="r") as in_container:
+          if not in_container.streams.video:
+            continue
+          in_vs = in_container.streams.video[0]
+          stream_tb = in_vs.time_base or Fraction(1, 1000)
+          avg_rate = getattr(in_vs, "average_rate", None) or Fraction(30, 1)
+          default_dur_ticks = max(
+              1, int(round(Fraction(1, 1) / avg_rate / common_tb))
+          )
+
+          # 先收集該支影片視訊封包以準確計算最小 DTS 與 B-frame 重排偏移
+          raw_packets: list[tuple[object, int, int, int]] = []
+          for pkt in in_container.demux(in_vs):
+            if stop_event.is_set():
+              return False
+            if pkt.dts is None and pkt.pts is None:
+              continue
+            pkt_tb = pkt.time_base or stream_tb
+            raw_dts = pkt.dts if pkt.dts is not None else pkt.pts
+            raw_pts = pkt.pts if pkt.pts is not None else raw_dts
+            dts_90k = int(round(raw_dts * pkt_tb / common_tb))
+            pts_90k = int(round(raw_pts * pkt_tb / common_tb))
+            if pkt.duration is not None and pkt.duration > 0:
+              dur_90k = max(1, int(round(pkt.duration * pkt_tb / common_tb)))
+            else:
+              dur_90k = 0
+            raw_packets.append((pkt, dts_90k, pts_90k, dur_90k))
+
+          if not raw_packets:
+            continue
+
+          inferred_step = default_dur_ticks
+          for k in range(len(raw_packets) - 1):
+            diff = raw_packets[k + 1][1] - raw_packets[k][1]
+            if diff > 0:
+              inferred_step = diff
+              break
+
+          clip_min_dts = min(item[1] for item in raw_packets)
+          clip_offset = next_clip_start_dts - clip_min_dts
+          if last_mux_dts is not None and (clip_min_dts + clip_offset) <= last_mux_dts:
+            clip_offset = (last_mux_dts + 1) - clip_min_dts
+
+          clip_end_ts = next_clip_start_dts
+          for pkt, dts_90k, pts_90k, dur_90k in raw_packets:
+            if stop_event.is_set():
+              return False
+            new_dts = dts_90k + clip_offset
+            new_pts = pts_90k + clip_offset
+            eff_dur = dur_90k if dur_90k > 0 else inferred_step
+            if last_mux_dts is not None and new_dts <= last_mux_dts:
+              bump = (last_mux_dts + 1) - new_dts
+              new_dts += bump
+              new_pts += bump
+            if new_pts < new_dts:
+              new_pts = new_dts
+
+            pkt.stream = out_stream
+            pkt.time_base = common_tb
+            pkt.dts = new_dts
+            pkt.pts = new_pts
+            pkt.duration = eff_dur
+            out_container.mux(pkt)
+
+            last_mux_dts = new_dts
+            clip_end_ts = max(clip_end_ts, new_pts + eff_dur, new_dts + eff_dur)
+
+          if getattr(in_vs, "duration", None) and in_vs.duration > 0:
+            stream_dur_90k = int(round(in_vs.duration * stream_tb / common_tb))
+            clip_end_ts = max(clip_end_ts, next_clip_start_dts + stream_dur_90k)
+
+        # 另開讀取處理該支片段音訊（確保從時間點 0 完整讀取音訊軌）
+        clip_dur_sec = max(0.0, (clip_end_ts - next_clip_start_dts) / 90000.0)
+        if copy_audio and out_astream is not None:
+          with av.open(str(clip_path), mode="r") as a_in:
+            if a_in.streams.audio:
+              in_as = a_in.streams.audio[0]
+              a_stream_tb = in_as.time_base or Fraction(1, 48000)
+              a_raw: list[tuple[object, int, int, int]] = []
+              for apkt in a_in.demux(in_as):
+                if stop_event.is_set():
+                  return False
+                if apkt.dts is None and apkt.pts is None:
+                  continue
+                ptb = apkt.time_base or a_stream_tb
+                rdts = apkt.dts if apkt.dts is not None else apkt.pts
+                rpts = apkt.pts if apkt.pts is not None else rdts
+                dts_90k = int(round(rdts * ptb / common_tb))
+                pts_90k = int(round(rpts * ptb / common_tb))
+                dur_90k = (
+                    max(1, int(round(apkt.duration * ptb / common_tb)))
+                    if (apkt.duration is not None and apkt.duration > 0)
+                    else 0
+                )
+                a_raw.append((apkt, dts_90k, pts_90k, dur_90k))
+              if a_raw:
+                a_min_dts = min(x[1] for x in a_raw)
+                a_offset = next_clip_start_dts - a_min_dts
+                if last_a_mux_dts is not None and (a_min_dts + a_offset) <= last_a_mux_dts:
+                  a_offset = (last_a_mux_dts + 1) - a_min_dts
+                for apkt, dts_90k, pts_90k, dur_90k in a_raw:
+                  if stop_event.is_set():
+                    return False
+                  ndts = dts_90k + a_offset
+                  npts = pts_90k + a_offset
+                  if last_a_mux_dts is not None and ndts <= last_a_mux_dts:
+                    bump = (last_a_mux_dts + 1) - ndts
+                    ndts += bump
+                    npts += bump
+                  if npts < ndts:
+                    npts = ndts
+                  apkt.stream = out_astream
+                  apkt.time_base = common_tb
+                  apkt.dts = ndts
+                  apkt.pts = npts
+                  if dur_90k > 0:
+                    apkt.duration = dur_90k
+                  out_container.mux(apkt)
+                  last_a_mux_dts = ndts
+                  clip_end_ts = max(clip_end_ts, npts + dur_90k, ndts + dur_90k)
+        elif aac_audio_merge and out_astream is not None:
+          with av.open(str(clip_path), mode="r") as a_in:
+            last_a_mux_dts, a_dur_sec = _emit_clip_aac_audio_aligned(
+                a_in,
+                out_container,
+                out_astream,
+                eff_sr,
+                eff_lay,
+                clip_dur_sec,
+                last_a_mux_dts,
+                stop_event,
+            )
+            clip_end_ts = max(
+                clip_end_ts,
+                next_clip_start_dts + int(round(a_dur_sec * 90000.0)),
+            )
+
+        next_clip_start_dts = max(
+            clip_end_ts, (last_mux_dts + 1) if last_mux_dts is not None else 0
+        )
+
+      if aac_audio_merge and out_astream is not None and not stop_event.is_set():
+        for apkt in out_astream.encode():
+          if apkt.dts is not None:
+            if last_a_mux_dts is not None and apkt.dts <= last_a_mux_dts:
+              apkt.dts = last_a_mux_dts + 1
+              if apkt.pts is not None and apkt.pts < apkt.dts:
+                apkt.pts = apkt.dts
+            last_a_mux_dts = apkt.dts
+          out_container.mux(apkt)
+
+  return not stop_event.is_set()
+
+
+def _merge_mp4_reencode(
+    mp4_paths: list[Path],
+    temp_mp4: Path,
+    fallback_fps: int,
+    preset_key: str,
+    avg_bitrate_kbps: int | None,
+    worker_count: int,
+    encoder_key: str,
+    hw_caps: dict[str, dict[str, object]] | None,
+    stop_event,
+    include_audio: bool = False,
+    audio_bitrate_kbps: int = DEFAULT_AUDIO_BITRATE_KBPS,
+    target_sr: int = 48000,
+    target_layout: str = "stereo",
+) -> bool:
+  """解碼後重新編碼合併多支 MP4（當各片段編碼器參數或像素格式不同時的萬用備援，含音訊同步與無聲補靜音）"""
+  with av.open(str(mp4_paths[0]), mode="r") as first_in:
+    if not first_in.streams.video:
+      raise RuntimeError("No video stream in first clip")
+    vs0 = first_in.streams.video[0]
+    width = max(2, (int(vs0.width) // 2) * 2)
+    height = max(2, (int(vs0.height) // 2) * 2)
+
+  codec_name, target_pix_fmt, bitrate_bps, stream_opts = build_encoder_config(
+      encoder_key,
+      preset_key,
+      avg_bitrate_kbps,
+      worker_count=worker_count,
+      hw_caps=hw_caps,
+  )
+  ms_tb = Fraction(1, 1000)
+  nominal_rate = fps_to_rate(fallback_fps)
+  pts_ms = 0
+  pts_to_duration: dict[int, int] = {}
+  last_mux_dts: int | None = None
+  last_a_mux_dts: int | None = None
+
+  with av.open(str(temp_mp4), mode="w", format="mp4") as out_container:
+    stream = out_container.add_stream(codec_name, rate=nominal_rate)
+    stream.width = width
+    stream.height = height
+    stream.pix_fmt = target_pix_fmt
+    if bitrate_bps is not None:
+      stream.bit_rate = bitrate_bps
+    stream.options = stream_opts
+    stream.time_base = ms_tb
+    stream.codec_context.time_base = ms_tb
+
+    out_astream = None
+    eff_sr = target_sr
+    eff_lay = target_layout
+    if include_audio:
+      out_astream, eff_sr, eff_lay = _create_aac_output_stream(
+          out_container, target_sr, target_layout, audio_bitrate_kbps
+      )
+
+    for clip_path in mp4_paths:
+      if stop_event.is_set():
+        return False
+      clip_start_ms = pts_ms
+      with av.open(str(clip_path), mode="r") as in_container:
+        if not in_container.streams.video:
+          continue
+        in_vs = in_container.streams.video[0]
+        in_tb = in_vs.time_base or ms_tb
+        avg_rate = getattr(in_vs, "average_rate", None)
+        default_ms = (
+            max(1, int(round(1000.0 / float(avg_rate))))
+            if (avg_rate and float(avg_rate) > 0)
+            else max(1, int(round(1000.0 / max(1, fallback_fps))))
+        )
+
+        prev_frame = None
+        prev_pts_ms: int | None = None
+
+        def _emit_frame(frm, dur_ms_val: int):
+          nonlocal pts_ms, last_mux_dts
+          dur_ms_val = max(1, int(dur_ms_val))
+          reformatted = frm.reformat(
+              width=width, height=height, format=target_pix_fmt
+          )
+          reformatted.pts = pts_ms
+          reformatted.time_base = ms_tb
+          pts_to_duration[pts_ms] = dur_ms_val
+          pts_ms += dur_ms_val
+          for pkt in stream.encode(reformatted):
+            last_mux_dts = _mux_vfr_packet_core(
+                out_container, pkt, ms_tb, pts_to_duration, last_mux_dts
+            )
+
+        for frame in in_container.decode(in_vs):
+          if stop_event.is_set():
+            return False
+          cur_pts_ms = (
+              int(round(frame.pts * (frame.time_base or in_tb) * 1000))
+              if frame.pts is not None
+              else None
+          )
+          if prev_frame is not None:
+            if (
+                prev_pts_ms is not None
+                and cur_pts_ms is not None
+                and cur_pts_ms > prev_pts_ms
+            ):
+              dur_ms_val = cur_pts_ms - prev_pts_ms
+            else:
+              dur_ms_val = default_ms
+            _emit_frame(prev_frame, dur_ms_val)
+          prev_frame = frame
+          prev_pts_ms = cur_pts_ms
+
+        if prev_frame is not None:
+          _emit_frame(prev_frame, default_ms)
+
+      if include_audio and out_astream is not None and not stop_event.is_set():
+        clip_dur_sec = max(0.0, (pts_ms - clip_start_ms) / 1000.0)
+        with av.open(str(clip_path), mode="r") as a_in:
+          last_a_mux_dts, a_dur_sec = _emit_clip_aac_audio_aligned(
+              a_in,
+              out_container,
+              out_astream,
+              eff_sr,
+              eff_lay,
+              clip_dur_sec,
+              last_a_mux_dts,
+              stop_event,
+          )
+          pts_ms = max(pts_ms, clip_start_ms + int(round(a_dur_sec * 1000.0)))
+
+    if not stop_event.is_set():
+      for pkt in stream.encode():
+        last_mux_dts = _mux_vfr_packet_core(
+            out_container, pkt, ms_tb, pts_to_duration, last_mux_dts
+        )
+      if include_audio and out_astream is not None:
+        for apkt in out_astream.encode():
+          if apkt.dts is not None:
+            if last_a_mux_dts is not None and apkt.dts <= last_a_mux_dts:
+              apkt.dts = last_a_mux_dts + 1
+              if apkt.pts is not None and apkt.pts < apkt.dts:
+                apkt.pts = apkt.dts
+            last_a_mux_dts = apkt.dts
+          out_container.mux(apkt)
+
+  return not stop_event.is_set()
+
+
+def merge_mp4_files_core(
+    mp4_paths: list[Path],
+    output_mp4: Path,
+    fallback_fps: int,
+    preset_key: str,
+    avg_bitrate_kbps: int | None,
+    worker_count: int,
+    encoder_key: str,
+    hw_caps: dict[str, dict[str, object]] | None,
+    lang: str,
+    stop_event,
+    on_log,
+    audio_mode: str = DEFAULT_AUDIO_MODE,
+    audio_bitrate_kbps: int = DEFAULT_AUDIO_BITRATE_KBPS,
+) -> bool:
+  """將多支已轉檔 MP4 依序合併為單一 MP4（優先無損高速串流拷貝；混搭有聲/無聲片段時保留無損視訊並自動補齊靜音 AAC）"""
+  if len(mp4_paths) < 2:
+    raise ValueError("Need at least 2 MP4 files to merge")
+
+  output_mp4.parent.mkdir(parents=True, exist_ok=True)
+  temp_mp4 = output_mp4.with_name(
+      f".{output_mp4.stem}.merge_{os.getpid()}_{threading.get_ident()}.tmp"
+  )
+  completed = False
+  try:
+    merge_plan = _analyze_merge_inputs(mp4_paths, audio_mode=audio_mode)
+    used_stream_copy = False
+    if merge_plan["video_copy_ok"]:
+      try:
+        completed = _merge_mp4_stream_copy(
+            mp4_paths,
+            temp_mp4,
+            stop_event,
+            copy_audio=merge_plan["all_audio_copy_ok"],
+            aac_audio_merge=(
+                merge_plan["any_audio"] and not merge_plan["all_audio_copy_ok"]
+            ),
+            audio_bitrate_kbps=audio_bitrate_kbps,
+            target_sr=merge_plan["target_sr"],
+            target_layout=merge_plan["target_layout"],
+        )
+        used_stream_copy = True
+      except Exception:
+        temp_mp4.unlink(missing_ok=True)
+        used_stream_copy = False
+
+    if not used_stream_copy and not stop_event.is_set():
+      on_log(tr(lang, "log_merge_reencode", name=output_mp4.name))
+      try:
+        completed = _merge_mp4_reencode(
+            mp4_paths,
+            temp_mp4,
+            fallback_fps,
+            preset_key,
+            avg_bitrate_kbps,
+            worker_count,
+            encoder_key,
+            hw_caps,
+            stop_event,
+            include_audio=merge_plan["any_audio"],
+            audio_bitrate_kbps=audio_bitrate_kbps,
+            target_sr=merge_plan["target_sr"],
+            target_layout=merge_plan["target_layout"],
+        )
+      except Exception:
+        if encoder_key != "cpu" and not stop_event.is_set():
+          temp_mp4.unlink(missing_ok=True)
+          completed = _merge_mp4_reencode(
+              mp4_paths,
+              temp_mp4,
+              fallback_fps,
+              preset_key,
+              avg_bitrate_kbps,
+              worker_count,
+              "cpu",
+              None,
+              stop_event,
+              include_audio=merge_plan["any_audio"],
+              audio_bitrate_kbps=audio_bitrate_kbps,
+              target_sr=merge_plan["target_sr"],
+              target_layout=merge_plan["target_layout"],
+          )
+        else:
+          raise
+
+    if not completed or stop_event.is_set():
+      temp_mp4.unlink(missing_ok=True)
+      return False
+
+    os.replace(temp_mp4, output_mp4)
+    return True
+  except Exception:
+    temp_mp4.unlink(missing_ok=True)
+    raise
 
 
 def parse_webp_riff_info(
@@ -1174,11 +4144,140 @@ def parse_webp_riff_info(
   return width, height, frame_durations, parsed_riff
 
 
+def parse_gif_info(
+    gif_path: Path,
+    file_size: int | None = None,
+) -> tuple[int | None, int | None, list[int], bool]:
+  """免解碼 LZW 像素直接解析 GIF 標頭與每幀延遲 (ms)"""
+  width = None
+  height = None
+  frame_durations: list[int] = []
+  parsed_ok = False
+  try:
+    if file_size is None:
+      file_size = gif_path.stat().st_size
+    with open(gif_path, "rb") as f:
+      hdr = f.read(13)
+      if len(hdr) < 13 or hdr[:6] not in (b"GIF87a", b"GIF89a"):
+        return None, None, [], False
+      width, height, packed, _bg, _aspect = struct.unpack("<HHBBB", hdr[6:13])
+      if packed & 0x80:
+        gct_size = 3 * (1 << ((packed & 0x07) + 1))
+        f.seek(gct_size, os.SEEK_CUR)
+      pending_delay_ms = 0
+      parsed_ok = True
+
+      def _skip_sub_blocks():
+        while True:
+          b = f.read(1)
+          if not b or b[0] == 0:
+            break
+          f.seek(b[0], os.SEEK_CUR)
+
+      while f.tell() < file_size:
+        intro = f.read(1)
+        if not intro:
+          break
+        tag = intro[0]
+        if tag == 0x3B:  # Trailer
+          break
+        if tag == 0x21:  # Extension
+          label_b = f.read(1)
+          if not label_b:
+            break
+          if label_b[0] == 0xF9:  # Graphic Control Extension
+            blk_sz_b = f.read(1)
+            if not blk_sz_b:
+              break
+            blk_sz = blk_sz_b[0]
+            gce = f.read(blk_sz)
+            if len(gce) >= 3:
+              delay_cs = struct.unpack("<H", gce[1:3])[0]
+              pending_delay_ms = int(delay_cs) * 10
+            _skip_sub_blocks()
+          else:
+            _skip_sub_blocks()
+        elif tag == 0x2C:  # Image Descriptor
+          desc = f.read(9)
+          if len(desc) < 9:
+            break
+          ipacked = desc[8]
+          if ipacked & 0x80:
+            lct_size = 3 * (1 << ((ipacked & 0x07) + 1))
+            f.seek(lct_size, os.SEEK_CUR)
+          if not f.read(1):  # LZW minimum code size
+            break
+          _skip_sub_blocks()
+          frame_durations.append(pending_delay_ms)
+          pending_delay_ms = 0
+        else:
+          parsed_ok = False
+          break
+  except Exception:
+    parsed_ok = False
+  return width, height, frame_durations, parsed_ok
+
+
+def parse_apng_info(
+    apng_path: Path,
+    file_size: int | None = None,
+) -> tuple[int | None, int | None, list[int], bool]:
+  """免解碼像素直接解析 APNG (IHDR / acTL / fcTL) 標頭與每幀延遲 (ms)"""
+  width = None
+  height = None
+  frame_durations: list[int] = []
+  parsed_ok = False
+  try:
+    if file_size is None:
+      file_size = apng_path.stat().st_size
+    with open(apng_path, "rb") as f:
+      if f.read(8) != b"\x89PNG\r\n\x1a\n":
+        return None, None, [], False
+      parsed_ok = True
+      while f.tell() + 8 <= file_size:
+        ch_hdr = f.read(8)
+        if len(ch_hdr) < 8:
+          break
+        length, ctype = struct.unpack(">I4s", ch_hdr)
+        data_start = f.tell()
+        next_pos = data_start + length + 4
+        if ctype == b"IHDR" and length >= 8:
+          ihdr = f.read(8)
+          if len(ihdr) == 8:
+            width, height = struct.unpack(">II", ihdr)
+        elif ctype == b"fcTL" and length >= 26:
+          fctl = f.read(26)
+          if len(fctl) == 26:
+            delay_num, delay_den = struct.unpack(">HH", fctl[20:24])
+            if delay_den == 0:
+              delay_den = 100
+            dur_ms = (
+                int(round(delay_num * 1000.0 / delay_den))
+                if delay_num > 0
+                else 0
+            )
+            frame_durations.append(dur_ms)
+        elif ctype == b"IEND":
+          break
+        if next_pos < data_start or next_pos > file_size:
+          break
+        f.seek(next_pos)
+  except Exception:
+    parsed_ok = False
+  return width, height, frame_durations, parsed_ok
+
+
 def extract_webp_frame_durations(
     webp_path: Path, opened_img: Image.Image | None = None
 ) -> list[int]:
-  """取得動態 WebP 每一幀的原始延遲毫秒；優先免解碼讀 RIFF，異常時回退 Pillow (seek + load)"""
-  _, _, frame_durations, parsed_riff = parse_webp_riff_info(webp_path)
+  """取得動態圖 (WebP / GIF / APNG) 每一幀的原始延遲毫秒；優先免解碼讀標頭，異常時回退 Pillow"""
+  ext = webp_path.suffix.lower()
+  if ext == ".gif":
+    _, _, frame_durations, parsed_riff = parse_gif_info(webp_path)
+  elif ext in (".apng", ".png"):
+    _, _, frame_durations, parsed_riff = parse_apng_info(webp_path)
+  else:
+    _, _, frame_durations, parsed_riff = parse_webp_riff_info(webp_path)
   expected_frames = (
       max(1, getattr(opened_img, "n_frames", 1))
       if opened_img is not None
@@ -1291,8 +4390,9 @@ def format_webp_info_line(
     file_size: int | None,
     frame_durations: list[int],
     lang: str = DEFAULT_LANGUAGE,
+    media_extra: dict | None = None,
 ) -> tuple[str, float | None]:
-  """依原始預讀數值與目前語系動態格式化清單第二列檔案資訊"""
+  """依原始預讀數值與目前語系動態格式化清單第二列檔案資訊（支援動圖與 MP4/WebM 影片）"""
   if file_size is None:
     return tr(lang, "meta_read_error"), None
 
@@ -1307,6 +4407,29 @@ def format_webp_info_line(
       if (width and height)
       else tr(lang, "meta_unknown_res")
   )
+
+  if isinstance(media_extra, dict) and media_extra.get("kind") == "video":
+    det_fps = media_extra.get("detected_fps")
+    det_fps_f = (
+        float(det_fps)
+        if isinstance(det_fps, (int, float)) and det_fps > 0
+        else None
+    )
+    dur_val = media_extra.get("duration_sec")
+    dur_str = (
+        f"{float(dur_val):.1f}s"
+        if isinstance(dur_val, (int, float)) and dur_val > 0
+        else None
+    )
+    parts = [res_str, size_str]
+    if dur_str is not None:
+      parts.append(dur_str)
+    if det_fps_f is not None:
+      parts.append(f"{format_fps(det_fps_f)} FPS")
+    if media_extra.get("has_audio"):
+      parts.append("🔊")
+    return " | ".join(parts), det_fps_f
+
   analysis = analyze_vfr_durations(frame_durations)
   detected_fps: float | None = None
 
@@ -1338,26 +4461,224 @@ def format_webp_info_line(
   return info_line, detected_fps
 
 
-def read_webp_metadata(
-    webp_path: Path, lang: str = DEFAULT_LANGUAGE
-) -> tuple[str, float | None, list[int], tuple[int | None, int | None, int] | None]:
-  """快速讀取 WebP 首幀解析度、檔案容量(MB)與各幀延遲換算之 VFR/FPS 資訊（免解碼像素）"""
+def resolve_standby_preview_timing(
+    n_frames: int,
+    auto_source_fps: bool,
+    output_fps: int,
+    pre_durs: list[int] | None,
+    pre_fps: float | None,
+    max_fps: int = PREVIEW_MAX_FPS,
+    lang: str = DEFAULT_LANGUAGE,
+) -> dict:
+  """依「輸出 FPS / 和來源一樣」設定與預覽 FPS 上限，計算待機預覽每幀停留秒數與資訊列標籤"""
+  cap_fps = max(1, int(max_fps))
+  min_delay_sec = 1.0 / cap_fps
+  safe_output_fps = max(1, int(output_fps))
+
+  if n_frames <= 1:
+    return {
+        "is_static": True,
+        "frame_delays_sec": [],
+        "default_delay_sec": max(min_delay_sec, 1.0 / safe_output_fps),
+        "effective_fps": 0.0,
+        "is_capped": False,
+        "cap_fps": cap_fps,
+        "base_fps_label": "",
+        "fps_label": tr(lang, "meta_static"),
+    }
+
+  def _cfr_output_result() -> dict:
+    is_capped = safe_output_fps > cap_fps
+    eff_fps = float(min(safe_output_fps, cap_fps))
+    base_lbl = f"{format_fps(safe_output_fps)} FPS"
+    lbl = (
+        tr(lang, "preview_fps_capped", fps=base_lbl, cap=cap_fps)
+        if is_capped
+        else base_lbl
+    )
+    return {
+        "is_static": False,
+        "frame_delays_sec": [],
+        "default_delay_sec": 1.0 / eff_fps,
+        "effective_fps": eff_fps,
+        "is_capped": is_capped,
+        "cap_fps": cap_fps,
+        "base_fps_label": base_lbl,
+        "fps_label": lbl,
+    }
+
+  if not auto_source_fps:
+    return _cfr_output_result()
+
+  if pre_durs:
+    analysis = analyze_vfr_durations(pre_durs, total_frames=n_frames)
+    if analysis["use_vfr"]:
+      avg_fps = float(analysis["avg_fps"])
+      # 容許 60 FPS WebP 以整數 16ms (=62.5 FPS) 儲存時不誤觸「上限」提示；超過 5% 才標示上限
+      is_capped = avg_fps > (cap_fps * 1.05)
+      eff_fps = min(avg_fps, float(cap_fps))
+      delays_sec = [
+          max(min_delay_sec, d / 1000.0) for d in analysis["durations"]
+      ]
+      default_sec = max(min_delay_sec, analysis["avg_ms"] / 1000.0)
+      avg_str = format_fps(avg_fps)
+      base_lbl = (
+          f"VFR ~{avg_str} FPS"
+          if analysis["is_variable"]
+          else f"~{avg_str} FPS"
+      )
+      lbl = (
+          tr(lang, "preview_fps_capped", fps=base_lbl, cap=cap_fps)
+          if is_capped
+          else base_lbl
+      )
+      return {
+          "is_static": False,
+          "frame_delays_sec": delays_sec,
+          "default_delay_sec": default_sec,
+          "effective_fps": eff_fps,
+          "is_capped": is_capped,
+          "cap_fps": cap_fps,
+          "base_fps_label": base_lbl,
+          "fps_label": lbl,
+      }
+    # 0ms 影格過半等異常情況與實際轉檔一致，回退使用指定輸出 FPS
+    return _cfr_output_result()
+
+  if pre_fps is not None and pre_fps > 0:
+    src_fps = float(pre_fps)
+    is_capped = src_fps > (cap_fps * 1.05)
+    eff_fps = min(src_fps, float(cap_fps))
+    base_lbl = f"~{format_fps(src_fps)} FPS"
+    lbl = (
+        tr(lang, "preview_fps_capped", fps=base_lbl, cap=cap_fps)
+        if is_capped
+        else base_lbl
+    )
+    return {
+        "is_static": False,
+        "frame_delays_sec": [],
+        "default_delay_sec": 1.0 / eff_fps,
+        "effective_fps": eff_fps,
+        "is_capped": is_capped,
+        "cap_fps": cap_fps,
+        "base_fps_label": base_lbl,
+        "fps_label": lbl,
+    }
+
+  return _cfr_output_result()
+
+
+def read_media_metadata(
+    media_path: Path, lang: str = DEFAULT_LANGUAGE
+) -> tuple[
+    str,
+    float | None,
+    list[int],
+    tuple[int | None, int | None, int] | None,
+    dict | None,
+]:
+  """快速讀取媒體標頭資訊（WebP/GIF/APNG 讀標頭延遲；MP4/WebM 僅讀容器標頭 FPS 與音訊有無，不重掃影格）"""
   try:
-    file_size = webp_path.stat().st_size
+    file_size = media_path.stat().st_size
   except OSError:
-    return tr(lang, "meta_read_error"), None, [], None
+    return tr(lang, "meta_read_error"), None, [], None, None
 
-  width, height, frame_durations, parsed_riff = parse_webp_riff_info(
-      webp_path, file_size=file_size
-  )
-
-  # 靜態 VP8/VP8L（無 VP8X）或非標準檔案時，改由 Pillow 補讀首幀解析度與延遲
-  if width is None or height is None or not parsed_riff:
+  ext = media_path.suffix.lower()
+  if ext in VIDEO_EXTENSIONS:
+    width = None
+    height = None
+    det_fps: float | None = None
+    dur_sec: float | None = None
+    est_frames = 1
+    has_audio = False
+    audio_codec = ""
     try:
-      with Image.open(webp_path) as img:
+      with av.open(str(media_path), mode="r") as container:
+        if container.streams.video:
+          vs = container.streams.video[0]
+          vcc = getattr(vs, "codec_context", None)
+          w_val = getattr(vs, "width", None) or (
+              getattr(vcc, "width", None) if vcc is not None else None
+          )
+          h_val = getattr(vs, "height", None) or (
+              getattr(vcc, "height", None) if vcc is not None else None
+          )
+          width = int(w_val) if w_val else None
+          height = int(h_val) if h_val else None
+          rate = _extract_video_stream_rate(vs, container=container)
+          if rate is not None:
+            det_fps = float(rate)
+          if getattr(vs, "duration", None) and getattr(vs, "time_base", None):
+            try:
+              dv = float(vs.duration * vs.time_base)
+              if dv > 0:
+                dur_sec = dv
+            except Exception:
+              pass
+          if dur_sec is None and getattr(container, "duration", None):
+            try:
+              dv = float(container.duration) / 1_000_000.0
+              if dv > 0:
+                dur_sec = dv
+            except Exception:
+              pass
+          hdr_f = int(getattr(vs, "frames", 0) or 0)
+          if hdr_f > 0:
+            est_frames = hdr_f
+          elif dur_sec is not None and det_fps is not None:
+            est_frames = max(1, int(round(dur_sec * det_fps)))
+          elif dur_sec is not None:
+            est_frames = max(1, int(round(dur_sec * 30.0)))
+        if container.streams.audio:
+          has_audio = True
+          acc = getattr(container.streams.audio[0], "codec_context", None)
+          audio_codec = (
+              str(getattr(acc, "name", "") or "").lower()
+              if acc is not None
+              else ""
+          )
+    except Exception:
+      pass
+
+    media_extra = {
+        "kind": "video",
+        "duration_sec": dur_sec,
+        "est_frames": est_frames,
+        "detected_fps": det_fps,
+        "has_audio": has_audio,
+        "audio_codec": audio_codec,
+    }
+    info_line, detected_fps = format_webp_info_line(
+        width,
+        height,
+        file_size,
+        [],
+        lang=lang,
+        media_extra=media_extra,
+    )
+    return info_line, detected_fps, [], (width, height, file_size), media_extra
+
+  if ext == ".gif":
+    width, height, frame_durations, parsed_hdr = parse_gif_info(
+        media_path, file_size=file_size
+    )
+  elif ext in (".apng", ".png"):
+    width, height, frame_durations, parsed_hdr = parse_apng_info(
+        media_path, file_size=file_size
+    )
+  else:
+    width, height, frame_durations, parsed_hdr = parse_webp_riff_info(
+        media_path, file_size=file_size
+    )
+
+  # 靜態檔或非標準容器時，改由 Pillow 補讀首幀解析度與延遲
+  if width is None or height is None or not parsed_hdr:
+    try:
+      with Image.open(media_path) as img:
         if width is None or height is None:
           width, height = img.width, img.height
-        if not parsed_riff:
+        if not parsed_hdr:
           n_frames = getattr(img, "n_frames", 1)
           if n_frames > 1:
             for i in range(n_frames):
@@ -1371,10 +4692,32 @@ def read_webp_metadata(
       pass
 
   saved_durations = list(frame_durations) if len(frame_durations) > 1 else []
+  media_extra = {"kind": "image", "has_audio": False}
   info_line, detected_fps = format_webp_info_line(
-      width, height, file_size, saved_durations, lang=lang
+      width,
+      height,
+      file_size,
+      saved_durations,
+      lang=lang,
+      media_extra=media_extra,
   )
-  return info_line, detected_fps, saved_durations, (width, height, file_size)
+  return (
+      info_line,
+      detected_fps,
+      saved_durations,
+      (width, height, file_size),
+      media_extra,
+  )
+
+
+def read_webp_metadata(
+    webp_path: Path, lang: str = DEFAULT_LANGUAGE
+) -> tuple[str, float | None, list[int], tuple[int | None, int | None, int] | None]:
+  """相容舊介面：快速讀取媒體資訊並回傳 4 元組"""
+  info_line, detected_fps, saved_durations, meta_raw, _ = read_media_metadata(
+      webp_path, lang=lang
+  )
+  return info_line, detected_fps, saved_durations, meta_raw
 
 
 class WindowsDropHelper:
@@ -2649,7 +5992,7 @@ class Win32PreviewSurface:
         pass
       self._bg_brush = None
 
-class PercentProgressBar(tk.Canvas):
+class PercentProgressBar(_TK_CANVAS_BASE):
   """自繪進度條，支援平滑推進並於正中間顯示百分比與剩餘時間文字"""
 
   def __init__(self, master, height=22, font_family="Microsoft JhengHei UI", **kwargs):
@@ -2706,6 +6049,8 @@ class PercentProgressBar(tk.Canvas):
         return
 
       fill_w = int(round(w * (self._percent / 100.0)))
+      if self._percent > 0.0 and fill_w < 2:
+        fill_w = 2
       self.coords(self._fill_id, 0, 0, fill_w, h)
       self.coords(self._text_id, w // 2, h // 2)
       text = (
@@ -2719,13 +6064,14 @@ class PercentProgressBar(tk.Canvas):
 
 
 
-class InlineQueueProgressBar(tk.Canvas):
-  """嵌入於待轉檔清單項目內的精簡進度條（同時顯示單檔進度 % 與即時 FPS）"""
+class InlineQueueProgressBar(_TK_CANVAS_BASE):
+  """嵌入於待轉檔清單項目內的精簡進度條（初始化動態指示 + 單檔進度 % 與即時 FPS）"""
 
   def __init__(
       self,
       master,
       font_family: str = "Microsoft JhengHei UI",
+      init_text: str = "初始化中...",
       **kwargs,
   ):
     super().__init__(
@@ -2737,29 +6083,69 @@ class InlineQueueProgressBar(tk.Canvas):
         **kwargs,
     )
     self._font_family = font_family
-    self._percent = 0
+    self._percent: float = -1.0
     self._fps_text = "-- FPS"
+    self._init_text = init_text
+    self._anim_phase = 0.0
     self._last_size = (0, 0)
-    self._fill_id = self.create_rectangle(0, 0, 0, 0, fill="#06b025", outline="")
+    self._fill_id = self.create_rectangle(0, 0, 0, 0, fill="#8ec5fc", outline="")
     self._text_id = self.create_text(
         0,
         0,
-        text="0% | -- FPS",
+        text=self._init_text,
         fill="#111111",
         font=(self._font_family, 8, "bold"),
     )
     self.bind("<Configure>", self._redraw)
 
-  def set_progress(self, percent: int, fps_val: float | None):
-    percent = max(0, min(100, int(percent)))
+  def is_initializing(self) -> bool:
+    return self._percent < 0.0
+
+  def set_init_text(self, init_text: str):
+    if init_text != self._init_text:
+      self._init_text = init_text
+      if self._percent < 0.0:
+        self._redraw()
+
+  def advance_init_animation(self) -> bool:
+    if self._percent >= 0.0:
+      return False
+    self._anim_phase = (self._anim_phase + 0.08) % 1.0
+    self._redraw()
+    return True
+
+  def set_progress(
+      self,
+      percent: float | int | None,
+      fps_val: float | None,
+      init_text: str | None = None,
+  ):
+    if init_text is not None:
+      self._init_text = init_text
+
+    if percent is None or float(percent) < 0.0:
+      changed = self._percent >= 0.0
+      self._percent = -1.0
+      self._fps_text = "-- FPS"
+      if changed or init_text is not None:
+        self._redraw()
+      return
+
+    pct = max(0.0, min(100.0, float(percent)))
     if fps_val is None:
       fps_text = "-- FPS"
     else:
       val = max(0.0, float(fps_val))
       fps_text = f"{val:.2f} FPS" if val < 0.1 else f"{val:.1f} FPS"
 
-    if percent != self._percent or fps_text != self._fps_text:
-      self._percent = percent
+    was_init = self._percent < 0.0
+    if (
+        was_init
+        or abs(pct - self._percent) >= 0.25
+        or int(pct) != int(self._percent)
+        or fps_text != self._fps_text
+    ):
+      self._percent = pct
       self._fps_text = fps_text
       self._redraw()
 
@@ -2777,11 +6163,28 @@ class InlineQueueProgressBar(tk.Canvas):
       h = self.winfo_height()
       if w <= 2 or h <= 2:
         return
-      fill_w = int(w * (self._percent / 100.0))
-      self.coords(self._fill_id, 0, 0, fill_w, h)
       self.coords(self._text_id, w // 2, h // 2)
+      if self._percent < 0.0:
+        seg_w = max(18, int(w * 0.32))
+        x0 = int((w + seg_w) * self._anim_phase) - seg_w
+        x1 = x0 + seg_w
+        self.itemconfigure(self._fill_id, fill="#8ec5fc")
+        self.coords(self._fill_id, max(0, x0), 0, min(w, x1), h)
+        self.itemconfigure(self._text_id, text=self._init_text)
+        return
+
+      fill_w = int(round(w * (self._percent / 100.0)))
+      if self._percent > 0.0 and fill_w < 2:
+        fill_w = 2
+      disp_pct = (
+          100
+          if self._percent >= 100.0
+          else (min(99, max(1, int(self._percent))) if self._percent > 0.0 else 0)
+      )
+      self.itemconfigure(self._fill_id, fill="#06b025")
+      self.coords(self._fill_id, 0, 0, fill_w, h)
       self.itemconfigure(
-          self._text_id, text=f"{self._percent}% | {self._fps_text}"
+          self._text_id, text=f"{disp_pct}% | {self._fps_text}"
       )
     except tk.TclError:
       pass
@@ -2809,6 +6212,7 @@ class WebPConverterApp:
 
     self._rebuild_preset_maps()
     self._rebuild_conflict_maps()
+    self._rebuild_audio_maps()
     self.root.title(self.t("app_title", version=APP_VERSION))
 
     # 依語系統一整體程式介面與資訊視窗字型
@@ -2834,6 +6238,16 @@ class WebPConverterApp:
     self.saved_fps = str(saved_fps_int)
     self.auto_source_fps = bool(self.config.get("auto_source_fps", True))
 
+    saved_encoder = self.config.get("encoder", DEFAULT_ENCODER)
+    if saved_encoder not in ENCODER_KEYS:
+      saved_encoder = DEFAULT_ENCODER
+    self.saved_encoder = saved_encoder
+    self._available_hw_encoders: dict[str, dict[str, object]] = {}
+    self._hw_probe_done = False
+    self._hw_probe_after_id = None
+    self._user_picked_encoder = False
+    self.encoder_radios: dict[str, ttk.Radiobutton] = {}
+
     saved_preset = self.config.get("preset", DEFAULT_PRESET)
     if saved_preset not in self._preset_code_to_label:
       saved_preset = DEFAULT_PRESET
@@ -2856,6 +6270,22 @@ class WebPConverterApp:
       saved_br_int = DEFAULT_AVG_BITRATE_KBPS
     self.saved_avg_bitrate_kbps = str(saved_br_int)
 
+    saved_audio_mode = self.config.get("audio_mode", DEFAULT_AUDIO_MODE)
+    if saved_audio_mode not in self._audio_code_to_label:
+      saved_audio_mode = DEFAULT_AUDIO_MODE
+    self.saved_audio_mode = saved_audio_mode
+
+    saved_audio_br = self.config.get(
+        "audio_bitrate_kbps", DEFAULT_AUDIO_BITRATE_KBPS
+    )
+    try:
+      saved_audio_br_int = int(saved_audio_br)
+      if not (MIN_AUDIO_BITRATE_KBPS <= saved_audio_br_int <= MAX_AUDIO_BITRATE_KBPS):
+        saved_audio_br_int = DEFAULT_AUDIO_BITRATE_KBPS
+    except (TypeError, ValueError):
+      saved_audio_br_int = DEFAULT_AUDIO_BITRATE_KBPS
+    self.saved_audio_bitrate_kbps = str(saved_audio_br_int)
+
     saved_scale = self.config.get("scale_pct", 100)
     try:
       stepped_scale = int(round(float(saved_scale) / 10)) * 10
@@ -2863,8 +6293,25 @@ class WebPConverterApp:
     except (TypeError, ValueError):
       self.scale_pct = 100
 
+    self.use_target_res = bool(self.config.get("use_target_res", False))
+    saved_target_res = self.config.get("target_res", DEFAULT_TARGET_RESOLUTION)
+    if saved_target_res not in TARGET_RESOLUTION_SPECS:
+      saved_target_res = DEFAULT_TARGET_RESOLUTION
+    self.saved_target_res = saved_target_res
+    self.target_res_keep_aspect = bool(
+        self.config.get("target_res_keep_aspect", True)
+    )
+    self.target_res_radios: dict[str, ttk.Radiobutton] = {}
+    self._res_tip_window: tk.Toplevel | None = None
+    self._res_tip_label: tk.Label | None = None
+    self._res_tip_visible = False
+    self._res_tip_size: tuple[int, int] = (0, 0)
+
     self.delete_after_convert = bool(
         self.config.get("delete_after_convert", False)
+    )
+    self.merge_delete_parts = bool(
+        self.config.get("merge_delete_parts", False)
     )
     saved_conflict = self.config.get("conflict_policy", DEFAULT_CONFLICT_POLICY)
     if saved_conflict not in self._conflict_code_to_label:
@@ -2890,6 +6337,7 @@ class WebPConverterApp:
     else:
       self.root.geometry(DEFAULT_GEOMETRY)
 
+    self._closing = False
     self.is_running = False
     self.resume_event = threading.Event()
     self.resume_event.set()
@@ -2904,8 +6352,16 @@ class WebPConverterApp:
     )
     self._batch_current_item_ids: set[int] = set()
     self._active_worker_count = 0
+    self._mp_ctx = None
+    self._mp_resume_event = None
+    self._mp_stop_event = None
+    self._mp_hw_init_lock = None
+    self._mp_hw_last_init = None
+    self._mp_pool: list[tuple] = []
+    self._mp_pool_lock = threading.Lock()
     self._inline_progress_bars: dict[int, InlineQueueProgressBar] = {}
-    self._item_live_progress: dict[int, tuple[int, float | None]] = {}
+    self._inline_anim_after_id = None
+    self._item_live_progress: dict[int, tuple[float, float | None]] = {}
     self._dirty_progress_ids: set[int] = set()
     self._progress_flush_scheduled = False
     self._batch_active = False
@@ -2915,16 +6371,26 @@ class WebPConverterApp:
     self._batch_processed = 0
     self._batch_success_count = 0
     self._batch_skipped_count = 0
+    self._batch_merged_count = 0
+    self._batch_deleted_parts_count = 0
     self._reserved_output_paths: set[Path] = set()
+    self._batch_source_paths: set[str] = set()
+    self._batch_merge_groups: dict[int, dict] = {}
+    self._batch_item_to_merge: dict[int, int] = {}
     # 整體進度（依像素工作量加權平滑推進）與剩餘時間估算狀態
     self._batch_scale_pct = 100
+    self._batch_target_res: str | None = None
+    self._batch_keep_aspect: bool = True
     self._batch_item_weights: dict[int, float] = {}
     self._batch_active_done_work: dict[int, float] = {}
     self._batch_encoded_work = 0.0
     self._batch_default_item_work = 1_000_000.0
     self._batch_start_ts: float | None = None
+    self._batch_wall_start_ts: float | None = None
     self._batch_pause_started_ts: float | None = None
     self._batch_paused_total_sec = 0.0
+    self._batch_wall_paused_sec = 0.0
+    self._batch_last_elapsed_sec: float | None = None
     self._batch_work_samples: deque[tuple[float, float]] = deque()
     self._batch_ema_rate: float | None = None
     self._batch_last_eta_ts = 0.0
@@ -2944,7 +6410,17 @@ class WebPConverterApp:
     self.queue_detected_fps: list[float | None] = []
     self.queue_frame_durations: list[list[int]] = []
     self.queue_meta_raw: list[tuple[int | None, int | None, int] | None] = []
+    self.queue_media_extra: list[dict | None] = []
     self.queue_statuses: list[str] = []
+    self._next_merge_group_id = 0
+    self.merge_groups: dict[int, dict] = {}
+    self._lb_rows: list[tuple[str, int]] = []
+    self._file_to_lb_rows: list[tuple[int, int]] = []
+    self._merge_to_lb_rows: dict[int, tuple[int, int]] = {}
+    self._merge_overlays: dict[int, dict[str, tk.Widget]] = {}
+    self._merge_badge_font_cache: tuple[str, object] | None = None
+    self._merge_bracket_regions: list[tuple[int, int, int, int, int]] = []
+    self._merge_hover_group_id: int | None = None
     self._dir_display_state: tuple[str, dict] | None = None
     self._syncing_listbox_sel = False
     self._prev_lb_sel: set[int] = set()
@@ -2957,10 +6433,15 @@ class WebPConverterApp:
     self._drag_was_selected = False
     self._drag_clicked_file_idx: int | None = None
     self._drag_start_y = 0
+    self._drag_last_x = 0
     self._drag_last_y = 0
     self._drag_moving_ids: list[int] = []
     self._drag_had_locked = False
     self._drag_target_slot: int | None = None
+    self._drag_target_gid: int | None = None
+    self._drag_action: str = "normal"
+    self._drag_highlight_gid: int | None = None
+    self._drag_highlight_valid: bool = True
     self._drag_autoscroll_id = None
     self._drag_autoscroll_delay = 0
 
@@ -3005,6 +6486,7 @@ class WebPConverterApp:
     self.preview_active = False
     self._preview_mode = "none"  # "none" | "conversion" | "selection"
     self._sel_preview_lock = threading.Lock()
+    self._sel_preview_cond = threading.Condition(self._sel_preview_lock)
     self._sel_preview_token = 0
     self._sel_preview_ids: tuple[int, ...] = ()
     self._sel_preview_playlist: list[
@@ -3012,11 +6494,15 @@ class WebPConverterApp:
     ] = []
     self._sel_preview_current_id: int | None = None
     self._sel_preview_fallback_fps: int = saved_fps_int
+    self._sel_preview_auto_fps: bool = self.auto_source_fps
+    self._sel_preview_speed_ver: int = 0
     self.preview_fps_label = f"{saved_fps_int} FPS"
     self._preview_fps_is_static = False
     self._preview_fps_is_loading_short = False
+    self._preview_fps_spec: tuple[str, bool, int] | None = None
     self.preview_filename = ""
     self.preview_target_size: tuple[int, int] | None = None
+    self._sel_preview_src_size: tuple[int, int] | None = None
     self.last_resized_size: tuple[int, int] | None = None
     self.preview_after_id = None
 
@@ -3058,6 +6544,7 @@ class WebPConverterApp:
     def _on_root_deactivate(e):
       if e.widget is self.root:
         self._hide_queue_hover_tip()
+        self._hide_res_option_tip()
         if self._drag_active or self._drag_pending:
           self._cancel_queue_drag()
 
@@ -3085,8 +6572,20 @@ class WebPConverterApp:
     # 啟動時若有前次自動存檔之未完成清單，自動載入（不重新讀取檔案資訊，僅檢查存在）
     self._try_autoload_queue()
 
+    # 待主視窗顯示並完成初始化後再啟動硬體編碼偵測，避免啟動視窗等待過久
+    self._hw_probe_after_id = self.root.after(200, self._start_hw_encoder_probe)
+
   def t(self, key: str, **kwargs) -> str:
     return tr(self.language, key, **kwargs)
+
+  def _safe_ui_after(self, delay_ms: int, func):
+    """安全排程主執行緒回呼，避免視窗關閉瞬間背景執行緒呼叫 root.after 拋出例外"""
+    if getattr(self, "_closing", False):
+      return None
+    try:
+      return self.root.after(delay_ms, func)
+    except (RuntimeError, tk.TclError):
+      return None
 
   def _preview_frame_title(self) -> str:
     base = self.t("frame_preview")
@@ -3122,6 +6621,54 @@ class WebPConverterApp:
     self._conflict_label_to_code = {
         lbl: code for code, lbl in self._conflict_code_to_label.items()
     }
+
+  def _rebuild_audio_maps(self):
+    self._audio_code_to_label = {
+        code: self.t(f"audio_{code}") for code in AUDIO_MODE_KEYS
+    }
+    self._audio_label_to_code = {
+        lbl: code for code, lbl in self._audio_code_to_label.items()
+    }
+
+  def _has_audio_in_queue(self) -> bool:
+    """檢查清單是否含音訊影片（清單為空時回傳 True 讓使用者可先預設；純動圖或全無聲時回傳 False 反灰）"""
+    if not self.queue_files:
+      return True
+    extras = getattr(self, "queue_media_extra", [])
+    for idx, p in enumerate(self.queue_files):
+      ex = extras[idx] if idx < len(extras) else None
+      if isinstance(ex, dict):
+        if ex.get("has_audio"):
+          return True
+      elif is_video_media_path(p):
+        return True
+    return False
+
+  def _update_audio_controls_state(self):
+    """依轉檔狀態、清單是否有音訊及音訊模式，即時切換音訊下拉選單與音訊 kbps 輸入框的啟用／反灰"""
+    if not hasattr(self, "combo_audio_mode"):
+      return
+    try:
+      if self.is_running or not self._has_audio_in_queue():
+        self.combo_audio_mode.configure(state="disabled")
+        self.entry_audio_bitrate.configure(state="disabled")
+        return
+
+      self.combo_audio_mode.configure(state="readonly")
+      mode_code = self._audio_label_to_code.get(
+          self.audio_mode_var.get(), DEFAULT_AUDIO_MODE
+      )
+      br_state = "normal" if mode_code == "aac" else "disabled"
+      self.entry_audio_bitrate.configure(state=br_state)
+    except tk.TclError:
+      pass
+
+  def on_audio_mode_change(self, _event=None):
+    mode_code = self._audio_label_to_code.get(
+        self.audio_mode_var.get(), DEFAULT_AUDIO_MODE
+    )
+    self.saved_audio_mode = mode_code
+    self._update_audio_controls_state()
 
   def _format_queue_name_row(self, status: str, display_name: str) -> str:
     prefix = QUEUE_STATUS_STYLE.get(status, ("", "", "#666666"))[0]
@@ -3159,8 +6706,12 @@ class WebPConverterApp:
     cur_conflict_code = self._conflict_label_to_code.get(
         self.conflict_var.get(), self.saved_conflict_policy
     )
+    cur_audio_code = self._audio_label_to_code.get(
+        self.audio_mode_var.get(), self.saved_audio_mode
+    )
     self._rebuild_preset_maps()
     self._rebuild_conflict_maps()
+    self._rebuild_audio_maps()
 
     # 依語系切換統一字型
     self.ui_font_family = resolve_ui_font_family(self.root, self.language)
@@ -3187,6 +6738,7 @@ class WebPConverterApp:
       else:
         self.btn_start_pause.configure(text=self.t("btn_start"))
 
+      self.lbl_encoder.configure(text=self.t("lbl_encoder"), width=lbl_w)
       self.lbl_preset.configure(text=self.t("lbl_preset"), width=lbl_w)
       self.combo_preset.configure(
           values=[self._preset_code_to_label[c] for c in PRESET_KEYS]
@@ -3198,9 +6750,25 @@ class WebPConverterApp:
       )
       self.lbl_concurrency.configure(text=self.t("lbl_concurrency"))
       self.chk_avg_bitrate.configure(text=self.t("chk_avg_bitrate"))
+      self.lbl_audio.configure(text=self.t("lbl_audio"))
+      self.combo_audio_mode.configure(
+          values=[self._audio_code_to_label[c] for c in AUDIO_MODE_KEYS]
+      )
+      self.audio_mode_var.set(
+          self._audio_code_to_label.get(
+              cur_audio_code, self._audio_code_to_label[DEFAULT_AUDIO_MODE]
+          )
+      )
+      self._update_audio_controls_state()
 
-      self.lbl_scale.configure(text=self.t("lbl_scale"), width=lbl_w)
+      self.rb_scale.configure(text=self.t("lbl_scale"))
       self.scale_slider.configure(font=(self.ui_font_family, 7))
+      self.lbl_target_res.configure(
+          text=self.t("chk_target_res"), width=lbl_w
+      )
+      self.chk_keep_aspect.configure(text=self.t("chk_keep_aspect"))
+      if self._res_tip_label is not None:
+        self._res_tip_label.configure(font=self.ui_font)
       self.chk_delete.configure(text=self.t("chk_delete"))
       self.lbl_conflict.configure(text=self.t("lbl_conflict"))
       self.combo_conflict.configure(
@@ -3225,8 +6793,14 @@ class WebPConverterApp:
         self._apply_overall_progress_ui(
             self._overall_progress_pct, self._batch_last_eta_sec, active=True
         )
+      elif self._batch_last_elapsed_sec is not None:
+        self._finish_overall_progress_ui(
+            completed=True, elapsed_sec=self._batch_last_elapsed_sec
+        )
+      init_txt = self.t("prog_initializing")
       for bar in self._inline_progress_bars.values():
         bar.set_font_family(self.ui_font_family)
+        bar.set_init_text(init_txt)
       self.log_box.configure(font=self.ui_font)
 
       self.right_frame.configure(text=self._preview_frame_title())
@@ -3234,6 +6808,7 @@ class WebPConverterApp:
       self.btn_load_queue.configure(text=self.t("btn_load_queue"))
       self.btn_clear_done.configure(text=self.t("btn_clear_done"))
       self.btn_remove_selected.configure(text=self.t("btn_remove_selected"))
+      self._update_merge_btn_state()
       self.queue_listbox.configure(font=self.ui_font)
       self.queue_context_menu.configure(font=self.ui_font)
       if self._hover_tip_label is not None:
@@ -3256,13 +6831,24 @@ class WebPConverterApp:
           meta = self.queue_meta_raw[i]
           if meta is not None:
             w, h, fsize = meta
+            ex = (
+                self.queue_media_extra[i]
+                if i < len(self.queue_media_extra)
+                else None
+            )
             new_info, _ = format_webp_info_line(
-                w, h, fsize, self.queue_frame_durations[i], lang=self.language
+                w,
+                h,
+                fsize,
+                self.queue_frame_durations[i],
+                lang=self.language,
+                media_extra=ex,
             )
             self.queue_info_texts[i] = new_info
         self._rebuild_queue_listbox(select_item_ids=sel_ids)
       else:
         self._update_queue_header()
+      self._redraw_merge_brackets()
 
       # 同步更新預覽畫布提示文字與下方資訊列
       self.preview_status_text = self.t(self._preview_status_key)
@@ -3271,6 +6857,13 @@ class WebPConverterApp:
           self.preview_fps_label = self.t("meta_static")
         elif self._preview_fps_is_loading_short:
           self.preview_fps_label = self.t("preview_short")
+        elif self._preview_fps_spec is not None:
+          base_lbl, is_cap, cap_val = self._preview_fps_spec
+          self.preview_fps_label = (
+              self.t("preview_fps_capped", fps=base_lbl, cap=cap_val)
+              if is_cap
+              else base_lbl
+          )
 
       self._redraw_canvas(force=True)
       self._refresh_preview_info_label()
@@ -3298,6 +6891,11 @@ class WebPConverterApp:
       style = ttk.Style(self.root)
       style.configure(".", font=self.ui_font)
       style.configure("TLabelframe.Label", font=self.ui_font)
+      style.configure(
+          "Action.TButton",
+          font=(self.ui_font_family, 11, "bold"),
+          padding=(12, 8),
+      )
       self.root.option_add("*Font", self.ui_font)
       self.root.option_add("*TCombobox*Listbox.font", self.ui_font)
     except tk.TclError:
@@ -3351,19 +6949,48 @@ class WebPConverterApp:
       except ValueError:
         br_val = int(self.saved_avg_bitrate_kbps)
 
+      audio_mode_code = self._audio_label_to_code.get(
+          self.audio_mode_var.get(), DEFAULT_AUDIO_MODE
+      )
+      try:
+        audio_br_val = int(self.audio_bitrate_var.get().strip())
+        if not (MIN_AUDIO_BITRATE_KBPS <= audio_br_val <= MAX_AUDIO_BITRATE_KBPS):
+          audio_br_val = int(self.saved_audio_bitrate_kbps)
+      except ValueError:
+        audio_br_val = int(self.saved_audio_bitrate_kbps)
+
+      encoder_val = (
+          self.encoder_var.get()
+          if (self._hw_probe_done or self._user_picked_encoder)
+          else self.saved_encoder
+      )
+      if encoder_val not in ENCODER_KEYS:
+        encoder_val = DEFAULT_ENCODER
+
       data = {
           "language": self.language,
           "geometry": geom,
           "queue_width": queue_width,
           "fps": fps_val,
           "auto_source_fps": bool(self.auto_fps_var.get()),
+          "encoder": encoder_val,
           "preset": preset_code,
           "concurrency": conc_val,
           "use_avg_bitrate": bool(self.use_avg_bitrate_var.get()),
           "avg_bitrate_kbps": br_val,
+          "audio_mode": audio_mode_code,
+          "audio_bitrate_kbps": audio_br_val,
           "conflict_policy": conflict_code,
           "scale_pct": int(self.scale_pct),
+          "use_target_res": self.size_mode_var.get() in TARGET_RESOLUTION_SPECS,
+          "target_res": (
+              self.size_mode_var.get()
+              if self.size_mode_var.get() in TARGET_RESOLUTION_SPECS
+              else self.saved_target_res
+          ),
+          "target_res_keep_aspect": bool(self.keep_aspect_var.get()),
           "delete_after_convert": bool(self.delete_var.get()),
+          "merge_delete_parts": bool(self.merge_delete_parts),
           "enable_preview": bool(
               self._user_enable_preview
               if self._preview_forced_off
@@ -3378,20 +7005,40 @@ class WebPConverterApp:
       pass
 
   def on_close(self):
+    self._closing = True
     self._save_config()
     self._autosave_unfinished_queue()
     self._stop_selection_preview(clear_canvas=False)
     self._cancel_preview_timer()
     self._cancel_eta_tick()
+    if self._hw_probe_after_id is not None:
+      try:
+        self.root.after_cancel(self._hw_probe_after_id)
+      except tk.TclError:
+        pass
+      self._hw_probe_after_id = None
     self._destroy_queue_hover_tip()
+    self._destroy_res_option_tip()
     self._cancel_queue_drag()
     self._clear_all_inline_progress_bars()
+    self._clear_all_merge_overlays()
     if hasattr(self, "_gdi_surface") and self._gdi_surface is not None:
       self._gdi_surface.cleanup()
     if hasattr(self, "_drop_helper") and self._drop_helper is not None:
       self._drop_helper.cleanup()
     self.stop_event.set()
     self.resume_event.set()
+    if self._mp_stop_event is not None:
+      try:
+        self._mp_stop_event.set()
+      except Exception:
+        pass
+    if self._mp_resume_event is not None:
+      try:
+        self._mp_resume_event.set()
+      except Exception:
+        pass
+    self._shutdown_mp_pool(timeout=1.5)
     if hasattr(self, "_priority_guard") and self._priority_guard is not None:
       self._priority_guard.leave_conversion()
     with self.preview_lock:
@@ -3470,15 +7117,16 @@ class WebPConverterApp:
     )
     self.btn_browse.pack(side="left")
 
-    # --- FPS 與控制按鈕 ---
+    # --- FPS 設定 ---
     frame_ctrl = ttk.Frame(left_frame)
-    frame_ctrl.pack(fill="x", pady=(4, 4))
+    frame_ctrl.pack(fill="x", pady=(2, 4))
 
     self.lbl_output_fps = ttk.Label(
         frame_ctrl, text=self.t("lbl_output_fps"), width=lbl_w
     )
     self.lbl_output_fps.pack(side="left")
     self.fps_var = tk.StringVar(value=self.saved_fps)
+    self.fps_var.trace_add("write", self._on_fps_var_change)
     self.entry_fps = ttk.Entry(
         frame_ctrl,
         textvariable=self.fps_var,
@@ -3495,18 +7143,28 @@ class WebPConverterApp:
     )
     self.chk_auto_fps.pack(side="left", padx=(10, 10))
 
-    self.btn_stop = ttk.Button(
-        frame_ctrl,
-        text=self.t("btn_stop"),
-        command=self.stop_conversion,
-        state="disabled",
-    )
-    self.btn_stop.pack(side="right", padx=(6, 0), ipadx=6, ipady=4)
+    # --- 編碼器選擇（CPU + 自動偵測可用硬體加速，不可用項目反灰不可選） ---
+    frame_hw = ttk.Frame(left_frame)
+    frame_hw.pack(fill="x", pady=(2, 2))
 
-    self.btn_start_pause = ttk.Button(
-        frame_ctrl, text=self.t("btn_start"), command=self.on_start_pause_click
+    self.lbl_encoder = ttk.Label(
+        frame_hw, text=self.t("lbl_encoder"), width=lbl_w
     )
-    self.btn_start_pause.pack(side="right", ipadx=10, ipady=4)
+    self.lbl_encoder.pack(side="left")
+
+    self.encoder_var = tk.StringVar(value=DEFAULT_ENCODER)
+    self.encoder_radios = {}
+    for enc_key in ENCODER_KEYS:
+      rb = ttk.Radiobutton(
+          frame_hw,
+          text=str(ENCODER_SPECS[enc_key]["label"]),
+          value=enc_key,
+          variable=self.encoder_var,
+          command=self.on_select_encoder,
+          state="normal" if enc_key == "cpu" else "disabled",
+      )
+      rb.pack(side="left", padx=(0, 10))
+      self.encoder_radios[enc_key] = rb
 
     # --- 編碼速度 Preset 與同時轉檔數設定 ---
     frame_enc = ttk.Frame(left_frame)
@@ -3568,14 +7226,53 @@ class WebPConverterApp:
     self.lbl_bitrate_unit = ttk.Label(frame_bitrate, text="k")
     self.lbl_bitrate_unit.pack(side="left")
 
-    # --- 輸出尺寸縮放滑桿 (10% ~ 200%，每 10% 顯示分段且依分段拖拉移動) ---
+    # 音訊模式與音訊 kbps 設定（常駐於同列右側；無音訊清單時自動反灰，僅轉碼 AAC 時啟用 kbps）
+    self.lbl_audio_unit = ttk.Label(frame_bitrate, text="kbps")
+    self.lbl_audio_unit.pack(side="right")
+
+    self.audio_bitrate_var = tk.StringVar(value=self.saved_audio_bitrate_kbps)
+    self.entry_audio_bitrate = ttk.Entry(
+        frame_bitrate,
+        textvariable=self.audio_bitrate_var,
+        width=5,
+        state="normal" if self.saved_audio_mode == "aac" else "disabled",
+    )
+    self.entry_audio_bitrate.pack(side="right", padx=(4, 2))
+
+    self.audio_mode_var = tk.StringVar(
+        value=self._audio_code_to_label[self.saved_audio_mode]
+    )
+    self.combo_audio_mode = ttk.Combobox(
+        frame_bitrate,
+        textvariable=self.audio_mode_var,
+        values=[self._audio_code_to_label[c] for c in AUDIO_MODE_KEYS],
+        state="readonly",
+        width=13,
+    )
+    self.combo_audio_mode.pack(side="right")
+    self.combo_audio_mode.bind(
+        "<<ComboboxSelected>>", self.on_audio_mode_change
+    )
+
+    self.lbl_audio = ttk.Label(frame_bitrate, text=self.t("lbl_audio"))
+    self.lbl_audio.pack(side="right", padx=(10, 4))
+
+    # --- 輸出尺寸模式（單選互斥：輸出比例 或 目標解析度 4K/2K/1080P/720P/480P） ---
+    self.size_mode_var = tk.StringVar(
+        value=self.saved_target_res if self.use_target_res else "scale"
+    )
+
     frame_scale = ttk.Frame(left_frame)
     frame_scale.pack(fill="x", pady=(2, 6))
 
-    self.lbl_scale = ttk.Label(
-        frame_scale, text=self.t("lbl_scale"), width=lbl_w
+    self.rb_scale = ttk.Radiobutton(
+        frame_scale,
+        text=self.t("lbl_scale"),
+        value="scale",
+        variable=self.size_mode_var,
+        command=self.on_select_size_mode,
     )
-    self.lbl_scale.pack(side="left", anchor="n", pady=(4, 0))
+    self.rb_scale.pack(side="left", anchor="n", pady=(4, 0), padx=(0, 4))
     self.scale_slider = tk.Scale(
         frame_scale,
         from_=10,
@@ -3590,13 +7287,62 @@ class WebPConverterApp:
         font=(self.ui_font_family, 7),
         command=self._on_scale_change,
     )
+    self._scale_default_fg = self.scale_slider.cget("fg")
     self.scale_slider.set(self.scale_pct)
     self.scale_slider.pack(side="left", fill="x", expand=True, padx=(0, 8))
 
     self.scale_label_var = tk.StringVar(value=f"{self.scale_pct}%")
-    ttk.Label(
+    self.lbl_scale_pct = ttk.Label(
         frame_scale, textvariable=self.scale_label_var, width=6, anchor="e"
-    ).pack(side="left", anchor="n", pady=(4, 0))
+    )
+    self.lbl_scale_pct.pack(side="left", anchor="n", pady=(4, 0))
+
+    # --- 目標解析度選項（4K / 2K / 1080P / 720P / 480P + 右側「維持原檔比例」勾選項） ---
+    frame_target_res = ttk.Frame(left_frame)
+    frame_target_res.pack(fill="x", pady=(0, 6))
+
+    self.lbl_target_res = ttk.Label(
+        frame_target_res, text=self.t("chk_target_res"), width=lbl_w
+    )
+    self.lbl_target_res.pack(side="left")
+
+    self.target_res_radios = {}
+    for res_key in TARGET_RESOLUTION_KEYS:
+      res_label, res_w, res_h = TARGET_RESOLUTION_SPECS[res_key]
+      rb = ttk.Radiobutton(
+          frame_target_res,
+          text=res_label,
+          value=res_key,
+          variable=self.size_mode_var,
+          command=self.on_select_size_mode,
+      )
+      rb.pack(side="left", padx=(4, 0))
+      tip_text = f"{res_w}x{res_h}"
+      rb.bind(
+          "<Enter>",
+          lambda e, txt=tip_text: self._show_res_option_tip(txt, e),
+          add="+",
+      )
+      rb.bind(
+          "<Motion>",
+          lambda e, txt=tip_text: self._move_res_option_tip(txt, e),
+          add="+",
+      )
+      rb.bind("<Leave>", lambda _e: self._hide_res_option_tip(), add="+")
+      rb.bind(
+          "<ButtonPress-1>", lambda _e: self._hide_res_option_tip(), add="+"
+      )
+      self.target_res_radios[res_key] = rb
+
+    self.keep_aspect_var = tk.BooleanVar(value=self.target_res_keep_aspect)
+    self.chk_keep_aspect = ttk.Checkbutton(
+        frame_target_res,
+        text=self.t("chk_keep_aspect"),
+        variable=self.keep_aspect_var,
+        command=self.on_toggle_keep_aspect,
+    )
+    self.chk_keep_aspect.pack(side="right")
+    self._update_size_controls_state()
 
     # --- 一般選項（完成後刪除原檔 + 目標檔已存在處理方式） ---
     frame_opt_general = ttk.Frame(left_frame)
@@ -3697,9 +7443,34 @@ class WebPConverterApp:
     )
     self.progress.pack(side="left", fill="x", expand=True)
 
+    # --- 開始／暫停與中斷主操作按鈕（加大並置於歷程視窗正上方） ---
+    frame_action = ttk.Frame(left_frame)
+    frame_action.pack(fill="x", pady=(2, 6))
+    frame_action.columnconfigure(0, weight=3, uniform="actbtn")
+    frame_action.columnconfigure(1, weight=2, uniform="actbtn")
+
+    self.btn_start_pause = ttk.Button(
+        frame_action,
+        text=self.t("btn_start"),
+        style="Action.TButton",
+        command=self.on_start_pause_click,
+    )
+    self.btn_start_pause.grid(
+        row=0, column=0, sticky="ew", padx=(0, 6), ipady=3
+    )
+
+    self.btn_stop = ttk.Button(
+        frame_action,
+        text=self.t("btn_stop"),
+        style="Action.TButton",
+        command=self.stop_conversion,
+        state="disabled",
+    )
+    self.btn_stop.grid(row=0, column=1, sticky="ew", padx=(6, 0), ipady=3)
+
     # --- 執行紀錄視窗（隨視窗上下伸縮，與主介面統一字型） ---
     frame_log = ttk.Frame(left_frame)
-    frame_log.pack(fill="both", expand=True, pady=(4, 0))
+    frame_log.pack(fill="both", expand=True, pady=(0, 0))
 
     self.log_box = scrolledtext.ScrolledText(
         frame_log, state="disabled", font=self.ui_font
@@ -3710,6 +7481,7 @@ class WebPConverterApp:
     self.queue_frame.rowconfigure(0, weight=0)
     self.queue_frame.rowconfigure(1, weight=1)
     self.queue_frame.columnconfigure(0, weight=1)
+    self.queue_frame.columnconfigure(1, weight=0)
 
     queue_toolbar = ttk.Frame(self.queue_frame)
     queue_toolbar.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 4))
@@ -3751,8 +7523,19 @@ class WebPConverterApp:
     )
     self.btn_remove_selected.grid(row=1, column=1, sticky="ew", padx=(2, 0))
 
+    self.btn_merge_selected = ttk.Button(
+        queue_toolbar,
+        text=self.t("btn_merge_selected"),
+        command=self.on_merge_button_click,
+        state="disabled",
+    )
+    self.btn_merge_selected.grid(
+        row=2, column=0, columnspan=2, sticky="ew", pady=(3, 0)
+    )
+
     self.queue_listbox = tk.Listbox(
         self.queue_frame,
+        width=1,  # 由 grid weight=1 伸縮填滿，避免顯示右側合併連線時撐寬整體清單右邊界
         font=self.ui_font,
         activestyle="none",
         selectmode="extended",  # 支援單選、Ctrl 多選、Shift 連續多選
@@ -3767,7 +7550,7 @@ class WebPConverterApp:
     )
     self.queue_listbox.bind("<<ListboxSelect>>", self._on_queue_select)
     self.queue_listbox.bind("<Button-1>", self._on_queue_button_press)
-    self.queue_listbox.bind("<Double-Button-1>", self._on_queue_button_press)
+    self.queue_listbox.bind("<Double-Button-1>", self._on_queue_double_click)
     self.queue_listbox.bind("<B1-Motion>", self._on_queue_drag_motion)
     self.queue_listbox.bind("<ButtonRelease-1>", self._on_queue_button_release)
     self.queue_listbox.bind("<B1-Leave>", lambda _e: "break")
@@ -3808,9 +7591,11 @@ class WebPConverterApp:
     self.queue_listbox.configure(
         yscrollcommand=self._on_queue_yscroll, xscrollcommand=queue_scroll_x.set
     )
-    self.queue_listbox.bind(
-        "<Configure>", lambda _e: self._sync_inline_progress_overlays()
-    )
+    def _on_queue_configure(_e):
+      self._sync_inline_progress_overlays()
+      self._redraw_merge_brackets()
+
+    self.queue_listbox.bind("<Configure>", _on_queue_configure)
 
     # ================= 右側：即時預覽區（固定 Canvas 物件 + 固定雙行資訊列） =================
     right_frame.rowconfigure(0, weight=1)
@@ -3840,33 +7625,80 @@ class WebPConverterApp:
     self.preview_info.grid(row=1, column=0, sticky="ew", pady=(6, 0))
 
   # ================= 拖放與待轉檔清單管理（僅在主執行緒操作 UI） =================
+  def _get_file_lb_rows(self, file_idx: int) -> tuple[int, int] | None:
+    """取得第 file_idx 筆檔案於 Listbox 中的 (檔名列, 資訊列) 索引"""
+    if not (0 <= file_idx < len(self.queue_files)):
+      return None
+    f2r = getattr(self, "_file_to_lb_rows", None)
+    if f2r and file_idx < len(f2r):
+      return f2r[file_idx]
+    return file_idx * 2, file_idx * 2 + 1
+
+  def _lb_row_to_file_idx(self, row: int) -> int | None:
+    """將 Listbox 列索引轉為檔案索引（若該列為合併群組邊界列則回傳 None）"""
+    lb_rows = getattr(self, "_lb_rows", None)
+    if lb_rows:
+      if 0 <= row < len(lb_rows):
+        kind, val = lb_rows[row]
+        if kind in ("file_name", "file_info") and 0 <= val < len(
+            self.queue_files
+        ):
+          return val
+      return None
+    file_idx = row // 2
+    if 0 <= file_idx < len(self.queue_files):
+      return file_idx
+    return None
+
+  def _lb_row_to_merge_border(self, row: int) -> tuple[str, int] | None:
+    """若 Listbox 列為合併群組的上下邊界列，回傳 (kind, gid)，否則回傳 None"""
+    lb_rows = getattr(self, "_lb_rows", None)
+    if lb_rows and 0 <= row < len(lb_rows):
+      kind, val = lb_rows[row]
+      if kind in ("merge_top", "merge_bottom") and val in self.merge_groups:
+        return kind, val
+    return None
+
   def _get_selected_file_indices(self) -> list[int]:
     try:
-      total_files = len(self.queue_files)
-      return sorted({
-          row // 2
-          for row in self.queue_listbox.curselection()
-          if 0 <= (row // 2) < total_files
-      })
+      selected: set[int] = set()
+      for row in self.queue_listbox.curselection():
+        f_idx = self._lb_row_to_file_idx(row)
+        if f_idx is not None:
+          selected.add(f_idx)
+      return sorted(selected)
     except tk.TclError:
       return []
 
-  def _hit_test_queue_file(self, y: int) -> int | None:
-    """依滑鼠 Y 座標判斷命中的檔案索引；若落在清單空白處則回傳 None"""
-    total_files = len(self.queue_files)
+  def _hit_test_queue_row(self, y: int) -> int | None:
+    """依滑鼠 Y 座標判斷命中的 Listbox 列索引；若落在清單空白處則回傳 None"""
     total_rows = self.queue_listbox.size()
-    if total_files == 0 or total_rows == 0:
+    if total_rows == 0:
       return None
-
     nearest_row = self.queue_listbox.nearest(y)
     bbox = self.queue_listbox.bbox(nearest_row)
     if bbox is None or y < bbox[1] or y > bbox[1] + bbox[3]:
       return None
+    return nearest_row
 
-    file_idx = nearest_row // 2
-    if 0 <= file_idx < total_files:
-      return file_idx
-    return None
+  def _hit_test_queue_file(self, y: int) -> int | None:
+    """依滑鼠 Y 座標判斷命中的檔案索引；若落在合併邊界或空白處則回傳 None"""
+    if not self.queue_files:
+      return None
+    row = self._hit_test_queue_row(y)
+    if row is None:
+      return None
+    return self._lb_row_to_file_idx(row)
+
+  def _hit_test_queue_merge_border(self, y: int) -> int | None:
+    """依滑鼠 Y 座標判斷是否命中合併群組的上下邊界列，命中時回傳群組 gid"""
+    if not self.merge_groups:
+      return None
+    row = self._hit_test_queue_row(y)
+    if row is None:
+      return None
+    hit = self._lb_row_to_merge_border(row)
+    return hit[1] if hit is not None else None
 
   # ================= 清單檔名懸停浮動路徑列（延遲 0.5 秒顯示、跟隨游標） =================
   def _ensure_queue_hover_tip(self) -> tuple[tk.Toplevel, tk.Label]:
@@ -4017,8 +7849,32 @@ class WebPConverterApp:
 
       file_idx = self._hit_test_queue_file(event.y)
       if file_idx is None or not (0 <= file_idx < len(self.queue_item_ids)):
+        border_gid = self._hit_test_queue_merge_border(event.y)
+        if border_gid is not None and border_gid in self.merge_groups:
+          grp = self.merge_groups[border_gid]
+          tip, lbl = self._ensure_queue_hover_tip()
+          tip_text = self.t(
+              "merge_tip_fmt",
+              name=grp["output_name"],
+              count=len(grp["item_ids"]),
+          )
+          if self._merge_hover_group_id != border_gid or not self._hover_tip_visible:
+            self._hide_queue_hover_tip()
+            self._merge_hover_group_id = border_gid
+            lbl.configure(text=tip_text, font=self.ui_font)
+            tip.update_idletasks()
+            self._hover_tip_size = (tip.winfo_reqwidth(), tip.winfo_reqheight())
+            tip.deiconify()
+            tip.lift()
+            self._hover_tip_visible = True
+          self._position_queue_hover_tip(int(event.x_root), int(event.y_root))
+          return
+        self._merge_hover_group_id = None
         self._hide_queue_hover_tip()
         return
+      if self._merge_hover_group_id is not None:
+        self._merge_hover_group_id = None
+        self._hide_queue_hover_tip()
 
       item_id = self.queue_item_ids[file_idx]
       x_root = int(event.x_root)
@@ -4069,77 +7925,90 @@ class WebPConverterApp:
     try:
       total_files = len(self.queue_files)
       total_rows = self.queue_listbox.size()
-      valid_files = sorted(
-          i
-          for i in set(file_indices)
-          if 0 <= i < total_files and (i * 2 + 1) < total_rows
-      )
-
+      valid_files: list[int] = []
       new_sel: set[int] = set()
-      for file_idx in valid_files:
-        new_sel.add(file_idx * 2)
-        new_sel.add(file_idx * 2 + 1)
+      for i in sorted(set(file_indices)):
+        rows = self._get_file_lb_rows(i)
+        if rows is not None and rows[1] < total_rows:
+          valid_files.append(i)
+          new_sel.add(rows[0])
+          new_sel.add(rows[1])
 
       self._syncing_listbox_sel = True
       try:
         self.queue_listbox.selection_clear(0, "end")
         for file_idx in valid_files:
-          self.queue_listbox.selection_set(file_idx * 2, file_idx * 2 + 1)
+          rows = self._get_file_lb_rows(file_idx)
+          if rows is not None:
+            self.queue_listbox.selection_set(rows[0], rows[1])
 
         if anchor_file_idx is not None and 0 <= anchor_file_idx < total_files:
           self._selection_anchor_file_idx = anchor_file_idx
-          if anchor_file_idx * 2 < total_rows:
-            self.queue_listbox.selection_anchor(anchor_file_idx * 2)
+          a_rows = self._get_file_lb_rows(anchor_file_idx)
+          if a_rows is not None and a_rows[0] < total_rows:
+            self.queue_listbox.selection_anchor(a_rows[0])
         elif not valid_files:
           self._selection_anchor_file_idx = None
 
         if active_file_idx is not None and 0 <= active_file_idx < total_files:
-          if active_file_idx * 2 < total_rows:
-            self.queue_listbox.activate(active_file_idx * 2)
+          act_rows = self._get_file_lb_rows(active_file_idx)
+          if act_rows is not None and act_rows[0] < total_rows:
+            self.queue_listbox.activate(act_rows[0])
         elif valid_files:
-          self.queue_listbox.activate(valid_files[0] * 2)
+          first_rows = self._get_file_lb_rows(valid_files[0])
+          if first_rows is not None and first_rows[0] < total_rows:
+            self.queue_listbox.activate(first_rows[0])
 
         if see_file_idx is not None and 0 <= see_file_idx < total_files:
-          row_name = see_file_idx * 2
-          row_info = row_name + 1
-          if row_info < total_rows:
-            self.queue_listbox.see(row_info)
-            self.queue_listbox.see(row_name)
+          s_rows = self._get_file_lb_rows(see_file_idx)
+          if s_rows is not None and s_rows[1] < total_rows:
+            self.queue_listbox.see(s_rows[1])
+            self.queue_listbox.see(s_rows[0])
 
         self._prev_lb_sel = new_sel
       finally:
         self._syncing_listbox_sel = False
 
       self._update_remove_btn_state()
+      self._update_merge_btn_state()
+      if self.merge_groups:
+        self._redraw_merge_brackets()
       if sync_preview and not self._drag_active:
         self._sync_selection_preview()
     except tk.TclError:
       pass
 
   def _on_queue_select(self, _event=None):
-    """維持檔名列與下方資訊列成對連動選取／取消選取（外部或鍵盤觸發時的保底同步）"""
+    """維持檔名列與下方資訊列成對連動選取／取消選取（自動排除合併邊界列）"""
     if self._syncing_listbox_sel:
       return
 
     try:
       total_rows = self.queue_listbox.size()
       cur = set(self.queue_listbox.curselection())
-      selected_files = {r // 2 for r in cur if (r // 2) * 2 + 1 < total_rows}
+      selected_files: set[int] = set()
+      for r in cur:
+        f_idx = self._lb_row_to_file_idx(r)
+        if f_idx is not None:
+          rows = self._get_file_lb_rows(f_idx)
+          if rows is not None and rows[1] < total_rows:
+            selected_files.add(f_idx)
 
       new_sel: set[int] = set()
       for file_idx in selected_files:
-        row_name = file_idx * 2
-        row_info = row_name + 1
-        if row_info < total_rows:
-          new_sel.add(row_name)
-          new_sel.add(row_info)
+        rows = self._get_file_lb_rows(file_idx)
+        if rows is not None and rows[1] < total_rows:
+          new_sel.add(rows[0])
+          new_sel.add(rows[1])
 
       if new_sel != cur:
         self._syncing_listbox_sel = True
         try:
           self.queue_listbox.selection_clear(0, "end")
           for file_idx in sorted(selected_files):
-            self.queue_listbox.selection_set(file_idx * 2, file_idx * 2 + 1)
+            rows = self._get_file_lb_rows(file_idx)
+            if rows is not None:
+              self.queue_listbox.selection_set(rows[0], rows[1])
         finally:
           self._syncing_listbox_sel = False
 
@@ -4150,11 +8019,14 @@ class WebPConverterApp:
       pass
 
     self._update_remove_btn_state()
+    self._update_merge_btn_state()
+    if self.merge_groups:
+      self._redraw_merge_brackets()
     if not self._drag_active:
       self._sync_selection_preview()
 
   def _on_queue_arrow_nav(self, event):
-    """上下鍵一次移動一筆完整檔案（2 列），搭配 Shift 可連續擴充選取"""
+    """上下鍵一次移動一筆完整檔案（自動略過合併邊界列），搭配 Shift 可連續擴充選取"""
     total_files = len(self.queue_files)
     if total_files == 0:
       return "break"
@@ -4166,7 +8038,8 @@ class WebPConverterApp:
 
     try:
       try:
-        active_idx = self.queue_listbox.index("active") // 2
+        raw_active = self._lb_row_to_file_idx(self.queue_listbox.index("active"))
+        active_idx = raw_active if raw_active is not None else -1
       except tk.TclError:
         active_idx = -1
 
@@ -4317,14 +8190,21 @@ class WebPConverterApp:
     self._drag_blocked_locked = False
     self._drag_was_selected = False
     self._drag_clicked_file_idx = None
+    had_highlight = self._drag_highlight_gid is not None
     self._drag_moving_ids = []
     self._drag_had_locked = False
     self._drag_target_slot = None
+    self._drag_target_gid = None
+    self._drag_action = "normal"
+    self._drag_highlight_gid = None
+    self._drag_highlight_valid = True
     try:
       self._drop_indicator.place_forget()
     except tk.TclError:
       pass
     self._set_listbox_cursor("")
+    if had_highlight:
+      self._redraw_merge_brackets()
 
   def _select_single_file(self, file_idx: int):
     self._apply_file_selection(
@@ -4344,6 +8224,23 @@ class WebPConverterApp:
       cur = getattr(cur, "master", None)
     return False
 
+  def _is_widget_preview_hot_control(self, widget) -> bool:
+    """待機預覽即時熱切換例外控制項：輸出 FPS / 和來源一樣 / 輸出比例與 5 個目標解析度選項 / 維持原檔比例 / 預覽固定為輸出解析度 / 允許放大"""
+    hot_widgets = (
+        getattr(self, "lbl_output_fps", None),
+        getattr(self, "entry_fps", None),
+        getattr(self, "chk_auto_fps", None),
+        getattr(self, "rb_scale", None),
+        getattr(self, "scale_slider", None),
+        getattr(self, "lbl_scale_pct", None),
+        getattr(self, "lbl_target_res", None),
+        *getattr(self, "target_res_radios", {}).values(),
+        getattr(self, "chk_keep_aspect", None),
+        getattr(self, "chk_exact_preview", None),
+        getattr(self, "chk_upscale_preview", None),
+    )
+    return any(w is not None and widget is w for w in hot_widgets)
+
   def _clear_queue_selection(self, stop_preview: bool = True):
     try:
       self._selection_anchor_file_idx = None
@@ -4355,6 +8252,9 @@ class WebPConverterApp:
         finally:
           self._syncing_listbox_sel = False
         self._update_remove_btn_state()
+        self._update_merge_btn_state()
+        if self.merge_groups:
+          self._redraw_merge_brackets()
     except tk.TclError:
       pass
     if stop_preview and not self.is_running:
@@ -4379,8 +8279,9 @@ class WebPConverterApp:
       pass
 
   def _on_global_click(self, event):
-    """滑鼠點選清單以外區域時取消檔案選取並結束待機預覽（拉動中間分隔線除外）"""
+    """滑鼠點選清單以外區域時取消檔案選取並結束待機預覽（分隔線與即時熱切換預覽設定除外）"""
     try:
+      self._hide_res_option_tip()
       try:
         self.queue_context_menu.unpost()
       except tk.TclError:
@@ -4389,6 +8290,9 @@ class WebPConverterApp:
         self._cancel_queue_drag()
         return
       if self._is_widget_in_queue_area(event.widget):
+        return
+      if self._is_widget_preview_hot_control(event.widget):
+        self._cancel_queue_drag()
         return
       self._cancel_queue_drag()
       self._clear_queue_selection(stop_preview=True)
@@ -4413,6 +8317,27 @@ class WebPConverterApp:
       file_idx = self._hit_test_queue_file(event.y)
 
       if file_idx is None:
+        border_gid = self._hit_test_queue_merge_border(event.y)
+        if border_gid is not None and border_gid in self.merge_groups:
+          self._cancel_queue_drag()
+          self._select_merge_group_items(border_gid)
+          if not shift_held and not ctrl_held:
+            self._drag_pending = True
+            self._drag_active = False
+            self._drag_blocked_locked = False
+            self._drag_was_selected = False
+            self._drag_clicked_file_idx = None
+            self._drag_start_y = event.y
+            self._drag_last_x = event.x
+            self._drag_last_y = event.y
+            self._drag_moving_ids = []
+            self._drag_had_locked = False
+            self._drag_target_slot = None
+            self._drag_target_gid = None
+            self._drag_action = "normal"
+            self._drag_highlight_gid = None
+            self._drag_highlight_valid = True
+          return "break"
         self._cancel_queue_drag()
         if not ctrl_held:
           self._clear_queue_selection(stop_preview=True)
@@ -4463,17 +8388,36 @@ class WebPConverterApp:
       self._drag_was_selected = was_selected
       self._drag_clicked_file_idx = file_idx
       self._drag_start_y = event.y
+      self._drag_last_x = event.x
       self._drag_last_y = event.y
       self._drag_moving_ids = []
       self._drag_had_locked = False
       self._drag_target_slot = None
+      self._drag_target_gid = None
+      self._drag_action = "normal"
+      self._drag_highlight_gid = None
+      self._drag_highlight_valid = True
       return "break"
     except tk.TclError:
       return "break"
 
+  def _on_queue_double_click(self, event):
+    """雙擊合併群組上下邊界列開啟合併設定，其餘交由一般點擊處理"""
+    try:
+      border_gid = self._hit_test_queue_merge_border(event.y)
+      if border_gid is not None and border_gid in self.merge_groups:
+        self._cancel_queue_drag()
+        self._select_merge_group_items(border_gid)
+        if not self.is_running:
+          self.edit_merge_group(border_gid)
+        return "break"
+    except tk.TclError:
+      pass
+    return self._on_queue_button_press(event)
+
   # ================= 清單右鍵選單與快捷操作 =================
   def _on_queue_right_click(self, event):
-    """清單右鍵選單：點選未選項目時先單選該檔，點選已選項目則保留多選"""
+    """清單右鍵選單：點選未選項目時先單選該檔，點選合併邊界則選取整個群組"""
     try:
       self._hide_queue_hover_tip()
       self._cancel_queue_drag()
@@ -4484,6 +8428,10 @@ class WebPConverterApp:
         selected_files = self._get_selected_file_indices()
         if file_idx not in selected_files:
           self._select_single_file(file_idx)
+      else:
+        border_gid = self._hit_test_queue_merge_border(event.y)
+        if border_gid is not None and border_gid in self.merge_groups:
+          self._select_merge_group_items(border_gid)
 
       self._populate_queue_context_menu()
       self.queue_context_menu.tk_popup(event.x_root, event.y_root)
@@ -4517,6 +8465,10 @@ class WebPConverterApp:
     has_resettable = (not self.is_running) and any(
         self.queue_statuses[i] in ("done", "failed", "skipped") for i in selected_indices
     )
+    can_merge = self._can_merge_selected()
+    sel_merge_groups = self._get_merge_groups_for_indices(selected_indices)
+    can_edit_merge = (not self.is_running) and len(sel_merge_groups) == 1
+    can_unmerge = (not self.is_running) and bool(sel_merge_groups)
 
     menu.add_command(
         label=self.t("menu_open_folder"),
@@ -4539,6 +8491,23 @@ class WebPConverterApp:
         command=self.move_selected_to_bottom,
         state="normal" if has_movable else "disabled",
     )
+    menu.add_separator()
+    menu.add_command(
+        label=self.t("menu_merge_selected"),
+        command=self.merge_selected_in_queue,
+        state="normal" if can_merge else "disabled",
+    )
+    if sel_merge_groups:
+      menu.add_command(
+          label=self.t("menu_edit_merge"),
+          command=lambda gid=sel_merge_groups[0]: self.edit_merge_group(gid),
+          state="normal" if can_edit_merge else "disabled",
+      )
+      menu.add_command(
+          label=self.t("menu_unmerge"),
+          command=self.unmerge_selected_in_queue,
+          state="normal" if can_unmerge else "disabled",
+      )
     menu.add_separator()
     menu.add_command(
         label=self.t("menu_select_all"),
@@ -4662,79 +8631,408 @@ class WebPConverterApp:
     if self.is_running:
       return
     selected_indices = self._get_selected_file_indices()
-    reset_count = 0
-    for idx in selected_indices:
-      if 0 <= idx < len(self.queue_statuses) and self.queue_statuses[idx] in (
-          "done",
-          "failed",
-          "skipped",
-      ):
-        self._apply_queue_item_status(idx, "pending")
-        reset_count += 1
-    if reset_count > 0:
-      self.log(self.t("log_reset_pending", count=reset_count))
-
-  def _compute_drop_slot_and_y(self, y: int) -> tuple[int, int | None]:
-    """依滑鼠 Y 座標計算插入槽位（受已轉檔／轉檔中項目邊界限制）與指示線像素位置"""
-    n = len(self.queue_files)
-    if n == 0:
-      return 0, None
-
-    lb_h = self.queue_listbox.winfo_height()
-    clamped_y_hit = max(0, min(max(0, lb_h - 1), int(y)))
-    nearest_row = self.queue_listbox.nearest(clamped_y_hit)
-    file_idx = max(0, min(n - 1, nearest_row // 2))
-    row_name = file_idx * 2
-    row_info = row_name + 1
-    bbox_top = self.queue_listbox.bbox(row_name)
-    bbox_bot = self.queue_listbox.bbox(row_info)
-
-    if y < 0:
-      raw_slot = file_idx
-    elif lb_h > 0 and y >= lb_h:
-      raw_slot = file_idx + 1
-    elif bbox_top is not None and bbox_bot is not None:
-      top_y = bbox_top[1]
-      bot_y = bbox_bot[1] + bbox_bot[3]
-      mid_y = (top_y + bot_y) / 2.0
-      raw_slot = file_idx if y < mid_y else (file_idx + 1)
-    elif bbox_top is not None:
-      raw_slot = file_idx if y < bbox_top[1] + bbox_top[3] else (file_idx + 1)
-    elif bbox_bot is not None:
-      raw_slot = file_idx if y < bbox_bot[1] else (file_idx + 1)
+    reset_indices = [
+        idx
+        for idx in selected_indices
+        if 0 <= idx < len(self.queue_statuses)
+        and self.queue_statuses[idx] in ("done", "failed", "skipped")
+    ]
+    if not reset_indices:
+      return
+    for gid in self._get_merge_groups_for_indices(selected_indices):
+      grp = self.merge_groups.get(gid)
+      if grp is not None:
+        grp["status"] = "pending"
+    if len(reset_indices) == 1:
+      self._apply_queue_item_status(reset_indices[0], "pending")
     else:
-      raw_slot = n
+      sel_ids = {self.queue_item_ids[i] for i in selected_indices}
+      for idx in reset_indices:
+        self.queue_statuses[idx] = "pending"
+      self._rebuild_queue_listbox(select_item_ids=sel_ids)
+    self.log(self.t("log_reset_pending", count=len(reset_indices)))
 
-    min_slot = self._get_min_drop_slot(set(self._drag_moving_ids))
-    target_slot = max(min_slot, min(n, raw_slot))
+  def _get_merge_group_visual_bounds(
+      self, gid: int, first_vis_row: int, last_vis_row: int, lb_h: int
+  ) -> tuple[float, float, float, float, float, float] | None:
+    """取得合併群組上下邊界列在 Listbox 可見區域中的 Y 座標：
+    回傳 (top_y0, top_y1, top_mid, bot_y0, bot_y1, bot_mid)；若完全在視窗外則回傳 None。
+    """
+    m2r = getattr(self, "_merge_to_lb_rows", None)
+    if not m2r or gid not in m2r:
+      return None
+    row_top, row_bot = m2r[gid]
+    if row_bot < first_vis_row or row_top > last_vis_row:
+      return None
 
-    # 計算指示線在 Listbox 內的可見 Y 座標
+    b_top = self.queue_listbox.bbox(row_top)
+    b_bot = self.queue_listbox.bbox(row_bot)
+
+    if b_top is not None:
+      top_y0 = float(b_top[1])
+      top_y1 = float(b_top[1] + b_top[3])
+      top_mid = (top_y0 + top_y1) / 2.0
+    elif row_top < first_vis_row:
+      top_y0 = top_y1 = top_mid = -10000.0
+    else:
+      return None
+
+    if b_bot is not None:
+      bot_y0 = float(b_bot[1])
+      bot_y1 = float(b_bot[1] + b_bot[3])
+      bot_mid = (bot_y0 + bot_y1) / 2.0
+    elif row_bot > last_vis_row:
+      bot_y0 = bot_y1 = bot_mid = float(lb_h + 10000)
+    else:
+      return None
+
+    return top_y0, top_y1, top_mid, bot_y0, bot_y1, bot_mid
+
+  def _compute_line_y_for_slot(
+      self,
+      target_slot: int,
+      n: int,
+      lb_h: int,
+      target_gid: int | None = None,
+      action: str = "normal",
+  ) -> int:
+    """依目標插入槽位與是否位於合併群組內側／外側，計算精確指示線 Y 座標"""
     line_y: int | None = None
-    if target_slot < n:
-      b = self.queue_listbox.bbox(target_slot * 2)
-      if b is not None:
-        line_y = b[1]
-    if line_y is None and target_slot > 0:
-      b = self.queue_listbox.bbox((target_slot - 1) * 2 + 1)
-      if b is not None:
-        line_y = b[1] + b[3]
+    inside_group = (
+        action in ("add_to_group", "invalid_group_add", "reorder_in_group")
+        and target_gid is not None
+        and target_gid in self.merge_groups
+    )
+
+    if inside_group:
+      id_to_idx = {iid: i for i, iid in enumerate(self.queue_item_ids)}
+      g_indices = sorted(
+          id_to_idx[iid]
+          for iid in self.merge_groups[target_gid]["item_ids"]
+          if iid in id_to_idx
+      )
+      m_rows = getattr(self, "_merge_to_lb_rows", {}).get(target_gid)
+      if g_indices:
+        a0, a1 = g_indices[0], g_indices[-1]
+        if target_slot <= a0:
+          f_rows = self._get_file_lb_rows(a0)
+          if f_rows is not None:
+            b = self.queue_listbox.bbox(f_rows[0])
+            if b is not None:
+              line_y = b[1]
+          if line_y is None and m_rows is not None:
+            b = self.queue_listbox.bbox(m_rows[0])
+            if b is not None:
+              line_y = b[1] + b[3]
+        elif target_slot > a1:
+          f_rows = self._get_file_lb_rows(a1)
+          if f_rows is not None:
+            b = self.queue_listbox.bbox(f_rows[1])
+            if b is not None:
+              line_y = b[1] + b[3]
+          if line_y is None and m_rows is not None:
+            b = self.queue_listbox.bbox(m_rows[1])
+            if b is not None:
+              line_y = b[1]
+        else:
+          f_rows = self._get_file_lb_rows(target_slot)
+          if f_rows is not None:
+            b = self.queue_listbox.bbox(f_rows[0])
+            if b is not None:
+              line_y = b[1]
+          if line_y is None and target_slot > 0:
+            p_rows = self._get_file_lb_rows(target_slot - 1)
+            if p_rows is not None:
+              b = self.queue_listbox.bbox(p_rows[1])
+              if b is not None:
+                line_y = b[1] + b[3]
+    else:
+      # 落於群組外側：若有合併群組上下邊界列相鄰，指示線精準貼在邊界列的外側
+      if target_slot < n:
+        f_rows = self._get_file_lb_rows(target_slot)
+        if f_rows is not None:
+          anchor_row = f_rows[0]
+          if (
+              anchor_row > 0
+              and self._lb_row_to_merge_border(anchor_row - 1) is not None
+              and self._lb_row_to_merge_border(anchor_row - 1)[0] == "merge_top"
+          ):
+            anchor_row -= 1
+          b = self.queue_listbox.bbox(anchor_row)
+          if b is not None:
+            line_y = b[1]
+      if line_y is None and target_slot > 0:
+        p_rows = self._get_file_lb_rows(target_slot - 1)
+        if p_rows is not None:
+          anchor_row = p_rows[1]
+          if (
+              self._lb_row_to_merge_border(anchor_row + 1) is not None
+              and self._lb_row_to_merge_border(anchor_row + 1)[0]
+              == "merge_bottom"
+          ):
+            anchor_row += 1
+          b = self.queue_listbox.bbox(anchor_row)
+          if b is not None:
+            line_y = b[1] + b[3]
+
     if line_y is None:
       first_vis_row = self.queue_listbox.nearest(0)
-      if target_slot * 2 <= first_vis_row:
+      ref_row = (
+          self._get_file_lb_rows(target_slot)[0]
+          if (target_slot < n and self._get_file_lb_rows(target_slot))
+          else self.queue_listbox.size()
+      )
+      if ref_row <= first_vis_row:
         line_y = 1
       else:
         line_y = max(1, lb_h - 2)
-    return target_slot, line_y
+    return line_y
 
-  def _update_drag_indicator(self, y: int):
+  def _resolve_drag_target(
+      self, x: int, y: int, moving_ids: list[int]
+  ) -> tuple[int, int | None, str, int | None]:
+    """解析拖拉落點與合併群組互動（利用群組上下加寬邊界區分內側最頭／最尾加入與外側移除）。
+    回傳 (target_slot, target_gid, action, line_y)。
+    """
+    n = len(self.queue_files)
+    if n == 0:
+      return 0, None, "normal", None
+
+    lb_w = self.queue_listbox.winfo_width()
+    lb_h = self.queue_listbox.winfo_height()
+    moving_set = set(moving_ids)
+    id_to_idx = {iid: i for i, iid in enumerate(self.queue_item_ids)}
+    min_slot = self._get_min_drop_slot(moving_set)
+
+    # 1. 計算 Listbox 內的原始插入槽位（相容檔案列與合併上下邊界列）
+    clamped_y_hit = max(0, min(max(0, lb_h - 1), int(y)))
+    nearest_row = self.queue_listbox.nearest(clamped_y_hit)
+    _ix0, _iy0, _ix1, _iy1, _, _ = self._get_listbox_inner_rect()
+    first_vis_row = self.queue_listbox.nearest(_iy0)
+    last_vis_row = self.queue_listbox.nearest(max(_iy0, _iy1 - 1))
+
+    border_hit = self._lb_row_to_merge_border(nearest_row)
+    if border_hit is not None:
+      b_kind, b_gid = border_hit
+      g_idx_hit = sorted(
+          id_to_idx[iid]
+          for iid in self.merge_groups[b_gid]["item_ids"]
+          if iid in id_to_idx
+      )
+      if g_idx_hit:
+        raw_slot = g_idx_hit[0] if b_kind == "merge_top" else (g_idx_hit[-1] + 1)
+      else:
+        raw_slot = 0 if b_kind == "merge_top" else n
+    else:
+      file_idx = self._lb_row_to_file_idx(nearest_row)
+      if file_idx is None:
+        raw_slot = 0 if y < 0 else n
+      else:
+        f_rows = self._get_file_lb_rows(file_idx)
+        row_name, row_info = f_rows if f_rows is not None else (file_idx * 2, file_idx * 2 + 1)
+        bbox_top = self.queue_listbox.bbox(row_name)
+        bbox_bot = self.queue_listbox.bbox(row_info)
+        if y < 0:
+          raw_slot = file_idx
+        elif lb_h > 0 and y >= lb_h:
+          raw_slot = file_idx + 1
+        elif bbox_top is not None and bbox_bot is not None:
+          mid_y = (bbox_top[1] + bbox_bot[1] + bbox_bot[3]) / 2.0
+          raw_slot = file_idx if y < mid_y else (file_idx + 1)
+        elif bbox_top is not None:
+          raw_slot = file_idx if y < bbox_top[1] + bbox_top[3] else (file_idx + 1)
+        elif bbox_bot is not None:
+          raw_slot = file_idx if y < bbox_bot[1] else (file_idx + 1)
+        else:
+          raw_slot = n
+
+    target_slot = max(min_slot, min(n, raw_slot))
+
+    # 2. 若拖曳滑出清單右側並對準合併群組右側括號區域，直接鎖定該群組作為加入或內部排序目標
+    if not self.is_running and self.merge_groups and lb_w > 0 and x >= lb_w:
+      hit_gid = self._hit_test_merge_bracket(y)
+      if hit_gid is not None and hit_gid in self.merge_groups:
+        grp = self.merge_groups[hit_gid]
+        all_idx = sorted(
+            id_to_idx[iid] for iid in grp["item_ids"] if iid in id_to_idx
+        )
+        if all_idx:
+          a0, a1 = all_idx[0], all_idx[-1]
+          br_slot = max(min_slot, max(a0, min(a1 + 1, raw_slot)))
+          if moving_set and moving_set.issubset(set(grp["item_ids"])):
+            act = "reorder_in_group"
+          else:
+            ok, _ = self._can_add_items_to_merge_group(hit_gid, moving_ids)
+            act = "add_to_group" if ok else "invalid_group_add"
+          line_y = self._compute_line_y_for_slot(
+              br_slot, n, lb_h, target_gid=hit_gid, action=act
+          )
+          return br_slot, hit_gid, act, line_y
+
+    # 轉檔中不更動既定合併群組成員，僅避開群組縫隙
+    if self.is_running or not self.merge_groups:
+      target_slot = self._snap_drop_slot_around_merge_groups(
+          target_slot, moving_set
+      )
+      return (
+          target_slot,
+          None,
+          "normal",
+          self._compute_line_y_for_slot(target_slot, n, lb_h),
+      )
+
+    # 3. 利用各合併群組上下加寬邊界的中線 [top_mid, bot_mid] 精準判斷「群組內（含最頭／最尾）」
+    for gid, grp in self.merge_groups.items():
+      all_idx = sorted(
+          id_to_idx[iid] for iid in grp["item_ids"] if iid in id_to_idx
+      )
+      if not all_idx:
+        continue
+      bounds = self._get_merge_group_visual_bounds(
+          gid, first_vis_row, last_vis_row, lb_h
+      )
+      if bounds is None:
+        continue
+      top_y0, top_y1, top_mid, bot_y0, bot_y1, bot_mid = bounds
+      if not (top_mid <= y <= bot_mid):
+        continue
+
+      a0, a1 = all_idx[0], all_idx[-1]
+      if min_slot > a1 + 1:
+        continue
+
+      if y <= top_y1:
+        inner_slot = a0
+      elif y >= bot_y0:
+        inner_slot = a1 + 1
+      else:
+        inner_slot = max(a0, min(a1 + 1, raw_slot))
+      inner_slot = max(min_slot, min(a1 + 1, inner_slot))
+
+      g_set = set(grp["item_ids"])
+      rem_idx = [
+          i for i in all_idx if self.queue_item_ids[i] not in moving_set
+      ]
+
+      if moving_set and moving_set.issubset(g_set):
+        if not rem_idx:
+          # 整組全選且落回原群組範圍內：保持群組完整
+          return (
+              inner_slot,
+              gid,
+              "normal",
+              self._compute_line_y_for_slot(
+                  inner_slot, n, lb_h, target_gid=gid, action="reorder_in_group"
+              ),
+          )
+        return (
+            inner_slot,
+            gid,
+            "reorder_in_group",
+            self._compute_line_y_for_slot(
+                inner_slot, n, lb_h, target_gid=gid, action="reorder_in_group"
+            ),
+        )
+
+      if not rem_idx:
+        continue
+
+      ok, _ = self._can_add_items_to_merge_group(gid, moving_ids)
+      act = "add_to_group" if ok else "invalid_group_add"
+      return (
+          inner_slot,
+          gid,
+          act,
+          self._compute_line_y_for_slot(
+              inner_slot, n, lb_h, target_gid=gid, action=act
+          ),
+      )
+
+    # 4. 游標位於所有合併群組上下邊界之外：判定整組搬移、移出群組或一般排序
+    src_gids = {
+        gid
+        for iid in moving_ids
+        for gid in (self._find_merge_group_for_item_id(iid),)
+        if gid is not None
+    }
+    if len(src_gids) == 1:
+      src_gid = next(iter(src_gids))
+      g_set = set(self.merge_groups[src_gid]["item_ids"])
+      if moving_set == g_set:
+        # 整組全選搬移至他處：保持合併群組完整
+        return (
+            target_slot,
+            src_gid,
+            "normal",
+            self._compute_line_y_for_slot(
+                target_slot, n, lb_h, target_gid=None, action="normal"
+            ),
+        )
+
+    if src_gids:
+      # 拖出合併群組上下邊界外 -> 立即標示為移出群組（無須跨越群組外相鄰檔案）
+      return (
+          target_slot,
+          None,
+          "remove_from_group",
+          self._compute_line_y_for_slot(
+              target_slot, n, lb_h, target_gid=None, action="remove_from_group"
+          ),
+      )
+
+    return (
+        target_slot,
+        None,
+        "normal",
+        self._compute_line_y_for_slot(
+            target_slot, n, lb_h, target_gid=None, action="normal"
+        ),
+    )
+
+  def _update_drag_indicator(self, y: int, x: int | None = None):
     try:
-      target_slot, line_y = self._compute_drop_slot_and_y(y)
+      if x is None:
+        x = self._drag_last_x
+      target_slot, target_gid, action, line_y = self._resolve_drag_target(
+          x, y, self._drag_moving_ids
+      )
       self._drag_target_slot = target_slot
+      self._drag_target_gid = target_gid
+      self._drag_action = action
+
+      new_hl_gid = (
+          target_gid if action in ("add_to_group", "invalid_group_add") else None
+      )
+      new_hl_valid = action != "invalid_group_add"
+      if (
+          new_hl_gid != self._drag_highlight_gid
+          or new_hl_valid != self._drag_highlight_valid
+      ):
+        self._drag_highlight_gid = new_hl_gid
+        self._drag_highlight_valid = new_hl_valid
+        self._redraw_merge_brackets()
+
+      if action == "invalid_group_add":
+        ind_color, ind_h = "#c62828", 3
+        self._set_listbox_cursor("no")
+      elif action == "add_to_group":
+        ind_color, ind_h = "#0f8a2c", 3
+        self._set_listbox_cursor("sb_v_double_arrow")
+      elif action == "remove_from_group":
+        ind_color, ind_h = "#d96b1f", 2
+        self._set_listbox_cursor("sb_v_double_arrow")
+      else:
+        ind_color, ind_h = "#0078d7", 2
+        self._set_listbox_cursor("sb_v_double_arrow")
+
       if line_y is not None:
-        lb_h = self.queue_listbox.winfo_height()
-        clamped_y = max(0, min(max(0, lb_h - 2), line_y - 1))
-        self._drop_indicator.place(x=0, y=clamped_y, relwidth=1.0, height=2)
-        self._drop_indicator.lift()
+        ix0, iy0, _ix1, iy1, iw, _lb_h = self._get_listbox_inner_rect()
+        clamped_y = max(iy0, min(max(iy0, iy1 - ind_h), line_y - 1))
+        self._drop_indicator.configure(bg=ind_color)
+        self._drop_indicator.place(
+            x=ix0, y=clamped_y, width=iw, height=ind_h, bordermode="outside"
+        )
+        self._raise_overlay_widget(self._drop_indicator)
       else:
         self._drop_indicator.place_forget()
     except tk.TclError:
@@ -4748,6 +9046,7 @@ class WebPConverterApp:
     try:
       lb_h = self.queue_listbox.winfo_height()
       y = self._drag_last_y
+      x = self._drag_last_x
       step, delay_ms = compute_drag_autoscroll(y, lb_h)
       if step == 0:
         return
@@ -4756,10 +9055,10 @@ class WebPConverterApp:
       can_scroll = (step < 0 and top_frac > 0.0) or (step > 0 and bot_frac < 1.0)
       if can_scroll:
         self.queue_listbox.yview_scroll(step, "units")
-        self._update_drag_indicator(y)
+        self._update_drag_indicator(y, x)
         next_delay = delay_ms
       else:
-        self._update_drag_indicator(y)
+        self._update_drag_indicator(y, x)
         next_delay = 80
 
       self._drag_autoscroll_delay = next_delay
@@ -4775,6 +9074,7 @@ class WebPConverterApp:
       return "break"
 
     try:
+      self._drag_last_x = event.x
       self._drag_last_y = event.y
       if not self._drag_active and not self._drag_blocked_locked:
         if abs(event.y - self._drag_start_y) < 6:
@@ -4800,7 +9100,7 @@ class WebPConverterApp:
         return "break"
 
       if self._drag_active:
-        self._update_drag_indicator(event.y)
+        self._update_drag_indicator(event.y, event.x)
         lb_h = self.queue_listbox.winfo_height()
         step, delay_ms = compute_drag_autoscroll(event.y, lb_h)
         if step == 0:
@@ -4816,7 +9116,7 @@ class WebPConverterApp:
       return None
 
   def _on_queue_button_release(self, _event):
-    """放開滑鼠：提交重新排序，或於未拖拉時切換為單選該項目"""
+    """放開滑鼠：提交重新排序（含拖入／拖出合併群組），或於未拖拉時切換為單選該項目"""
     if not self._drag_pending:
       return "break"
 
@@ -4826,13 +9126,30 @@ class WebPConverterApp:
     clicked_idx = self._drag_clicked_file_idx
     moving_ids = list(self._drag_moving_ids)
     target_slot = self._drag_target_slot
+    target_gid = self._drag_target_gid
+    drag_action = self._drag_action
     had_locked = self._drag_had_locked
 
     self._cancel_queue_drag()
 
     if was_active:
+      if drag_action == "invalid_group_add":
+        grp_res = (
+            self._get_merge_group_resolution(target_gid)
+            if target_gid is not None
+            else None
+        )
+        w, h = grp_res if grp_res is not None else (0, 0)
+        self.log(self.t("log_merge_drag_incompatible", w=w, h=h))
+        return "break"
       if target_slot is not None:
-        self._commit_queue_reorder(moving_ids, target_slot, had_locked)
+        self._commit_queue_reorder(
+            moving_ids,
+            target_slot,
+            had_locked,
+            drag_action=drag_action,
+            target_gid=target_gid,
+        )
       return "break"
 
     if was_blocked:
@@ -4843,16 +9160,93 @@ class WebPConverterApp:
       self._select_single_file(clicked_idx)
     return "break"
 
+  def _get_merge_group_style(
+      self, gid: int
+  ) -> tuple[str, str, str, str]:
+    """取得合併群組目前的 (線條色, 底色, 文字色, 標籤文字)，含狀態與拖拉高光"""
+    grp = self.merge_groups[gid]
+    st = grp.get("status", "pending")
+    stroke, badge_bg, badge_fg = MERGE_GROUP_COLORS[
+        grp.get("color_idx", 0) % len(MERGE_GROUP_COLORS)
+    ]
+    if st == "done":
+      badge_txt = self.t("merge_badge_done")
+      stroke, badge_bg, badge_fg = "#0f8a2c", "#e6f6ea", "#0b6b21"
+    elif st == "merging":
+      badge_txt = self.t("merge_badge_running")
+      stroke, badge_bg, badge_fg = "#005fb8", "#e3f0fd", "#004b93"
+    elif st == "failed":
+      badge_txt = self.t("merge_badge_failed")
+      stroke, badge_bg, badge_fg = "#c62828", "#fdeaea", "#9c1d1d"
+    elif st == "skipped":
+      badge_txt = self.t("merge_badge_skipped")
+      stroke, badge_bg, badge_fg = "#b26a00", "#fdf3e1", "#8a5200"
+    else:
+      badge_txt = self.t("merge_badge")
+
+    if self._drag_highlight_gid == gid:
+      if self._drag_highlight_valid:
+        stroke, badge_bg, badge_fg = "#0f8a2c", "#d8f5df", "#0b6b21"
+      else:
+        stroke, badge_bg, badge_fg = "#c62828", "#fde2e2", "#9c1d1d"
+    return stroke, badge_bg, badge_fg, badge_txt
+
+  def _get_listbox_bg(self) -> str:
+    try:
+      bg = self.queue_listbox.cget("bg")
+      if bg:
+        return str(bg)
+    except Exception:
+      pass
+    return "#ffffff"
+
+  def _sync_merge_border_row_styles(self):
+    """主執行緒限定：同步 Listbox 內各合併群組上下留白邊界列底色（實際線條由精準裁切 Canvas 繪製）"""
+    try:
+      total_rows = self.queue_listbox.size()
+      lb_bg = self._get_listbox_bg()
+      for gid, (r_top, r_bot) in list(self._merge_to_lb_rows.items()):
+        if gid not in self.merge_groups:
+          continue
+        for r in (r_top, r_bot):
+          if 0 <= r < total_rows:
+            self.queue_listbox.itemconfig(
+                r,
+                fg=lb_bg,
+                bg=lb_bg,
+                selectbackground=lb_bg,
+                selectforeground=lb_bg,
+            )
+    except tk.TclError:
+      pass
+
   def _rebuild_queue_listbox(self, select_item_ids: set[int] | None = None):
-    """主執行緒限定：依目前資料重繪整個 Listbox 並保留捲動位置與指定選取"""
+    """主執行緒限定：依目前資料與合併群組邊界重繪整個 Listbox 並保留捲動位置與指定選取"""
     try:
       self._hide_queue_hover_tip()
       yview = self.queue_listbox.yview()
       self._syncing_listbox_sel = True
       try:
         self.queue_listbox.delete(0, "end")
+        self._lb_rows = []
+        self._file_to_lb_rows = []
+        self._merge_to_lb_rows = {}
         new_sel: set[int] = set()
         first_sel_row: int | None = None
+        first_sel_file_idx: int | None = None
+
+        id_to_idx = {iid: i for i, iid in enumerate(self.queue_item_ids)}
+        start_of_group: dict[int, int] = {}
+        end_of_group: dict[int, int] = {}
+        for gid, grp in self.merge_groups.items():
+          g_indices = sorted(
+              id_to_idx[iid] for iid in grp["item_ids"] if iid in id_to_idx
+          )
+          if g_indices:
+            start_of_group[g_indices[0]] = gid
+            end_of_group[g_indices[-1]] = gid
+
+        top_row_by_gid: dict[int, int] = {}
 
         for idx, (iid, name, info, status) in enumerate(
             zip(
@@ -4862,29 +9256,64 @@ class WebPConverterApp:
                 self.queue_statuses,
             )
         ):
-          prefix, name_fg, info_fg = QUEUE_STATUS_STYLE.get(
+          if idx in start_of_group:
+            gid = start_of_group[idx]
+            lb_bg = self._get_listbox_bg()
+            row_top = len(self._lb_rows)
+            self.queue_listbox.insert("end", " ")
+            self.queue_listbox.itemconfig(
+                row_top,
+                fg=lb_bg,
+                bg=lb_bg,
+                selectbackground=lb_bg,
+                selectforeground=lb_bg,
+            )
+            self._lb_rows.append(("merge_top", gid))
+            top_row_by_gid[gid] = row_top
+
+          _, name_fg, info_fg = QUEUE_STATUS_STYLE.get(
               status, ("", "", "#666666")
           )
           bg = QUEUE_ROW_BG[idx % 2]
-          row_name = idx * 2
+          row_name = len(self._lb_rows)
           row_info = row_name + 1
           self.queue_listbox.insert("end", self._format_queue_name_row(status, name))
           self.queue_listbox.insert("end", f"  {info}")
           self.queue_listbox.itemconfig(row_name, fg=name_fg, bg=bg)
           self.queue_listbox.itemconfig(row_info, fg=info_fg, bg=bg)
+          self._lb_rows.append(("file_name", idx))
+          self._lb_rows.append(("file_info", idx))
+          self._file_to_lb_rows.append((row_name, row_info))
 
           if select_item_ids and iid in select_item_ids:
             new_sel.add(row_name)
             new_sel.add(row_info)
             if first_sel_row is None:
               first_sel_row = row_name
+              first_sel_file_idx = idx
+
+          if idx in end_of_group:
+            gid = end_of_group[idx]
+            lb_bg = self._get_listbox_bg()
+            row_bot = len(self._lb_rows)
+            self.queue_listbox.insert("end", " ")
+            self.queue_listbox.itemconfig(
+                row_bot,
+                fg=lb_bg,
+                bg=lb_bg,
+                selectbackground=lb_bg,
+                selectforeground=lb_bg,
+            )
+            self._lb_rows.append(("merge_bottom", gid))
+            if gid in top_row_by_gid:
+              self._merge_to_lb_rows[gid] = (top_row_by_gid[gid], row_bot)
 
         for r in sorted(new_sel):
           self.queue_listbox.selection_set(r)
         if first_sel_row is not None:
           self.queue_listbox.activate(first_sel_row)
           self.queue_listbox.selection_anchor(first_sel_row)
-          self._selection_anchor_file_idx = first_sel_row // 2
+          self._selection_anchor_file_idx = first_sel_file_idx
         else:
           self._selection_anchor_file_idx = None
         self._prev_lb_sel = new_sel
@@ -4895,6 +9324,7 @@ class WebPConverterApp:
       self._update_queue_header()
       self._update_queue_toolbar_states()
       self._sync_inline_progress_overlays()
+      self._redraw_merge_brackets()
     except tk.TclError:
       pass
 
@@ -4903,11 +9333,27 @@ class WebPConverterApp:
       moving_item_ids: list[int],
       target_slot: int,
       had_locked: bool = False,
+      drag_action: str | None = None,
+      target_gid: int | None = None,
   ):
-    """原子化重排清單與執行中批次佇列，確保不更動轉檔中與已完成項目"""
+    """原子化重排清單與執行中批次佇列，並支援拖拉新增／移除合併群組成員（不解除原群組）"""
     moved_ids: list[int] = []
     skipped_mid_drag = False
     reordered_during_run = False
+
+    # 若為拖入既有合併群組，先重跑一次完整合併條件檢查（解析度一致）
+    if (
+        drag_action == "add_to_group"
+        and target_gid is not None
+        and not self.is_running
+    ):
+      ok_merge, grp_res = self._can_add_items_to_merge_group(
+          target_gid, moving_item_ids
+      )
+      if not ok_merge:
+        w, h = grp_res if grp_res is not None else (0, 0)
+        self.log(self.t("log_merge_drag_incompatible", w=w, h=h))
+        return
 
     with self._batch_lock:
       batch_active = self._batch_active and not self.stop_event.is_set()
@@ -4960,6 +9406,10 @@ class WebPConverterApp:
 
       min_slot = (max(locked_remaining) + 1) if locked_remaining else 0
       clamped_slot = max(min_slot, min(n, target_slot))
+      if batch_active or drag_action is None:
+        clamped_slot = self._snap_drop_slot_around_merge_groups(
+            clamped_slot, {self.queue_item_ids[i] for i in valid_moving_indices}
+        )
       insert_pos = sum(1 for i in remaining_indices if i < clamped_slot)
       new_order = (
           remaining_indices[:insert_pos]
@@ -4967,22 +9417,29 @@ class WebPConverterApp:
           + remaining_indices[insert_pos:]
       )
 
-      if new_order == list(range(n)):
+      moved_ids = [self.queue_item_ids[i] for i in valid_moving_indices]
+      membership_changing = (not batch_active) and (
+          drag_action in ("add_to_group", "remove_from_group")
+      )
+      if new_order == list(range(n)) and not membership_changing:
         return
 
-      moved_ids = [self.queue_item_ids[i] for i in valid_moving_indices]
-      self.queue_item_ids = [self.queue_item_ids[i] for i in new_order]
-      self.queue_files = [self.queue_files[i] for i in new_order]
-      self.queue_display_names = [
-          self.queue_display_names[i] for i in new_order
-      ]
-      self.queue_info_texts = [self.queue_info_texts[i] for i in new_order]
-      self.queue_detected_fps = [self.queue_detected_fps[i] for i in new_order]
-      self.queue_frame_durations = [
-          self.queue_frame_durations[i] for i in new_order
-      ]
-      self.queue_meta_raw = [self.queue_meta_raw[i] for i in new_order]
-      self.queue_statuses = [self.queue_statuses[i] for i in new_order]
+      if new_order != list(range(n)):
+        self.queue_item_ids = [self.queue_item_ids[i] for i in new_order]
+        self.queue_files = [self.queue_files[i] for i in new_order]
+        self.queue_display_names = [
+            self.queue_display_names[i] for i in new_order
+        ]
+        self.queue_info_texts = [self.queue_info_texts[i] for i in new_order]
+        self.queue_detected_fps = [self.queue_detected_fps[i] for i in new_order]
+        self.queue_frame_durations = [
+            self.queue_frame_durations[i] for i in new_order
+        ]
+        self.queue_meta_raw = [self.queue_meta_raw[i] for i in new_order]
+        self.queue_media_extra = [
+            self.queue_media_extra[i] for i in new_order
+        ]
+        self.queue_statuses = [self.queue_statuses[i] for i in new_order]
 
       if batch_active:
         self._batch_tasks = deque(
@@ -4997,9 +9454,81 @@ class WebPConverterApp:
         )
         reordered_during_run = True
 
+    # 更新合併群組成員歸屬（移出成員時不解除原合併群組）
+    added_to_name: str | None = None
+    removed_from_merge_cnt = 0
+    moved_id_set = set(moved_ids)
+    if not self.is_running and self.merge_groups:
+      if drag_action == "add_to_group" and target_gid in self.merge_groups:
+        for gid in list(self.merge_groups.keys()):
+          if gid == target_gid:
+            continue
+          old_len = len(self.merge_groups[gid]["item_ids"])
+          remain = [
+              iid
+              for iid in self.merge_groups[gid]["item_ids"]
+              if iid not in moved_id_set
+          ]
+          if len(remain) != old_len:
+            if not remain:
+              self.merge_groups.pop(gid, None)
+            else:
+              self.merge_groups[gid]["item_ids"] = remain
+              self.merge_groups[gid]["status"] = "pending"
+        tgrp = self.merge_groups[target_gid]
+        for iid in moved_ids:
+          if iid not in tgrp["item_ids"]:
+            tgrp["item_ids"].append(iid)
+        tgrp["status"] = "pending"
+      elif drag_action == "remove_from_group":
+        for gid in list(self.merge_groups.keys()):
+          old_ids = self.merge_groups[gid]["item_ids"]
+          remain = [iid for iid in old_ids if iid not in moved_id_set]
+          diff = len(old_ids) - len(remain)
+          if diff > 0:
+            removed_from_merge_cnt += diff
+            if not remain:
+              self.merge_groups.pop(gid, None)
+            else:
+              self.merge_groups[gid]["item_ids"] = remain
+              self.merge_groups[gid]["status"] = "pending"
+      elif drag_action is None:
+        # 例如右鍵「移到待轉最前 / 最後」：若僅移動群組內部分項目導致分離，僅將被移項目移出群組，不解除原群組
+        id_to_idx_now = {iid: i for i, iid in enumerate(self.queue_item_ids)}
+        for gid in list(self.merge_groups.keys()):
+          g_ids = self.merge_groups[gid]["item_ids"]
+          if any(iid in moved_id_set for iid in g_ids) and not set(
+              g_ids
+          ).issubset(moved_id_set):
+            pos_all = sorted(
+                id_to_idx_now[iid] for iid in g_ids if iid in id_to_idx_now
+            )
+            if pos_all and (pos_all[-1] - pos_all[0] + 1 != len(pos_all)):
+              remain = [iid for iid in g_ids if iid not in moved_id_set]
+              removed_from_merge_cnt += len(g_ids) - len(remain)
+              if not remain:
+                self.merge_groups.pop(gid, None)
+              else:
+                self.merge_groups[gid]["item_ids"] = remain
+                self.merge_groups[gid]["status"] = "pending"
+
+    self._sync_merge_groups_after_queue_change()
+    if drag_action == "add_to_group" and target_gid in self.merge_groups:
+      added_to_name = str(self.merge_groups[target_gid]["output_name"])
+
     self._rebuild_queue_listbox(select_item_ids=set(moved_ids))
     if not self.is_running:
       self._sync_selection_preview()
+    if added_to_name is not None:
+      self.log(
+          self.t(
+              "log_merge_drag_added", count=len(moved_ids), name=added_to_name
+          )
+      )
+    elif removed_from_merge_cnt > 0:
+      self.log(
+          self.t("log_merge_drag_removed", count=removed_from_merge_cnt)
+      )
 
     if reordered_during_run or had_locked or skipped_mid_drag:
       skip_note = (
@@ -5010,21 +9539,6 @@ class WebPConverterApp:
       self.log(
           self.t("log_reordered", count=len(moved_ids), skip_note=skip_note)
       )
-
-  def _refresh_queue_backgrounds(self):
-    """依目前順序重套交替底色，讓每個兩列檔案區塊保持清晰區隔"""
-    try:
-      total_rows = self.queue_listbox.size()
-      for file_idx in range(len(self.queue_files)):
-        row_name = file_idx * 2
-        row_info = row_name + 1
-        if row_info >= total_rows:
-          break
-        bg = QUEUE_ROW_BG[file_idx % 2]
-        self.queue_listbox.itemconfig(row_name, bg=bg)
-        self.queue_listbox.itemconfig(row_info, bg=bg)
-    except tk.TclError:
-      pass
 
   def _update_queue_header(self):
     total = len(self.queue_files)
@@ -5079,6 +9593,1304 @@ class WebPConverterApp:
     self._update_remove_btn_state()
     self._update_clear_done_btn_state()
     self._update_save_load_btn_state()
+    self._update_merge_btn_state()
+    self._update_audio_controls_state()
+
+  # ================= 檔案合併群組管理、視覺連線與命名視窗 =================
+  def _get_queue_item_resolution(self, idx: int) -> tuple[int, int] | None:
+    """取得清單第 idx 筆檔案的解析度 (w, h)，無法辨識時回傳 None"""
+    if not (0 <= idx < len(self.queue_files)):
+      return None
+    if idx < len(self.queue_meta_raw):
+      mr = self.queue_meta_raw[idx]
+      if mr is not None and mr[0] and mr[1]:
+        return int(mr[0]), int(mr[1])
+    if idx < len(self.queue_info_texts):
+      first_part = self.queue_info_texts[idx].split(" | ", 1)[0].strip()
+      if "x" in first_part:
+        parts = first_part.split("x", 1)
+        if parts[0].isdigit() and parts[1].isdigit():
+          w_val, h_val = int(parts[0]), int(parts[1])
+          if w_val > 0 and h_val > 0:
+            return w_val, h_val
+    return None
+
+  def _find_merge_group_for_item_id(self, item_id: int) -> int | None:
+    for gid, grp in self.merge_groups.items():
+      if item_id in grp["item_ids"]:
+        return gid
+    return None
+
+  def _get_merge_groups_for_indices(self, indices: list[int]) -> list[int]:
+    gids: list[int] = []
+    seen: set[int] = set()
+    for idx in indices:
+      if 0 <= idx < len(self.queue_item_ids):
+        gid = self._find_merge_group_for_item_id(self.queue_item_ids[idx])
+        if gid is not None and gid not in seen:
+          seen.add(gid)
+          gids.append(gid)
+    return gids
+
+  def _get_queue_item_output_resolution(
+      self, idx: int
+  ) -> tuple[int, int] | None:
+    """依目前輸出比例／目標解析度設定計算清單第 idx 筆檔案之實際輸出解析度 (w, h)"""
+    src_res = self._get_queue_item_resolution(idx)
+    if src_res is None:
+      return None
+    return compute_output_dimensions(
+        src_res[0],
+        src_res[1],
+        scale_pct=self.scale_pct,
+        target_res=(self.saved_target_res if self.use_target_res else None),
+        keep_aspect=self.target_res_keep_aspect,
+    )
+
+  def _can_merge_selected(self) -> bool:
+    """多選至少 2 個檔案且實際目標輸出解析度完全相同（非轉檔中）時回傳 True"""
+    if self.is_running:
+      return False
+    selected = self._get_selected_file_indices()
+    if len(selected) < 2:
+      return False
+    first_res: tuple[int, int] | None = None
+    for idx in selected:
+      res = self._get_queue_item_output_resolution(idx)
+      if res is None:
+        return False
+      if first_res is None:
+        first_res = res
+      elif res != first_res:
+        return False
+    return first_res is not None
+
+  def _get_exact_selected_merge_group_id(self) -> int | None:
+    """若目前選取項目恰好等於某一個既有合併群組的全部成員，回傳該群組 gid，否則回傳 None"""
+    if not self.merge_groups:
+      return None
+    selected = self._get_selected_file_indices()
+    if not selected:
+      return None
+    sel_ids = {
+        self.queue_item_ids[i]
+        for i in selected
+        if 0 <= i < len(self.queue_item_ids)
+    }
+    if not sel_ids:
+      return None
+    for gid, grp in self.merge_groups.items():
+      g_ids = set(grp["item_ids"])
+      if g_ids and g_ids == sel_ids:
+        return gid
+    return None
+
+  def _update_merge_btn_state(self):
+    try:
+      if self._get_exact_selected_merge_group_id() is not None:
+        self.btn_merge_selected.configure(
+            text=self.t("btn_unmerge_selected"),
+            state="disabled" if self.is_running else "normal",
+        )
+      else:
+        self.btn_merge_selected.configure(
+            text=self.t("btn_merge_selected"),
+            state="normal" if self._can_merge_selected() else "disabled",
+        )
+    except tk.TclError:
+      pass
+
+  def on_merge_button_click(self):
+    """工具列合併按鈕：全選單一既有合併群組時執行取消合併，其餘情況執行合併設定"""
+    if self.is_running:
+      return
+    if self._get_exact_selected_merge_group_id() is not None:
+      self.unmerge_selected_in_queue()
+    else:
+      self.merge_selected_in_queue()
+
+  def _get_merge_group_resolution(self, gid: int) -> tuple[int, int] | None:
+    """取得合併群組目前的基準目標輸出解析度 (w, h)"""
+    grp = self.merge_groups.get(gid)
+    if grp is None:
+      return None
+    id_to_idx = {iid: i for i, iid in enumerate(self.queue_item_ids)}
+    for iid in grp["item_ids"]:
+      idx = id_to_idx.get(iid)
+      if idx is not None:
+        res = self._get_queue_item_output_resolution(idx)
+        if res is not None:
+          return res
+    return None
+
+  def _can_add_items_to_merge_group(
+      self, gid: int, item_ids: list[int]
+  ) -> tuple[bool, tuple[int, int] | None]:
+    """拖入檔案至合併群組時重新執行合併條件檢查：全部現有成員與新增項目皆須具相同有效目標輸出解析度"""
+    if self.is_running or gid not in self.merge_groups or not item_ids:
+      return False, None
+    grp = self.merge_groups[gid]
+    grp_res = self._get_merge_group_resolution(gid)
+    if grp_res is None:
+      return False, None
+    id_to_idx = {iid: i for i, iid in enumerate(self.queue_item_ids)}
+    check_ids = list(dict.fromkeys(list(grp["item_ids"]) + list(item_ids)))
+    for iid in check_ids:
+      idx = id_to_idx.get(iid)
+      if idx is None:
+        return False, grp_res
+      res = self._get_queue_item_output_resolution(idx)
+      if res is None or res != grp_res:
+        return False, grp_res
+    return True, grp_res
+
+  def _refresh_merge_group_default_name(self, gid: int):
+    """若該合併群組未自訂檔名，依目前首個檔案自動更新為「第一個檔案+_merged.mp4」並避開衝突"""
+    grp = self.merge_groups.get(gid)
+    if grp is None or grp.get("custom_name", False):
+      return
+    id_to_idx = {iid: i for i, iid in enumerate(self.queue_item_ids)}
+    ordered_paths = [
+        self.queue_files[id_to_idx[iid]]
+        for iid in grp["item_ids"]
+        if iid in id_to_idx
+    ]
+    if not ordered_paths:
+      return
+    other_paths = self._get_other_merge_target_paths(exclude_group_id=gid)
+    grp["output_name"] = suggest_merged_filename(
+        ordered_paths, Path(grp["output_dir"]), reserved_paths=other_paths
+    )
+
+  def _snap_drop_slot_around_merge_groups(
+      self, target_slot: int, moving_ids: set[int]
+  ) -> int:
+    """避免將外部項目拖放插入其他既有合併群組的縫隙中而意外拆散群組"""
+    if not self.merge_groups:
+      return target_slot
+    id_to_idx = {iid: i for i, iid in enumerate(self.queue_item_ids)}
+    for grp in self.merge_groups.values():
+      g_ids = grp["item_ids"]
+      if any(iid in moving_ids for iid in g_ids):
+        continue
+      g_indices = sorted(id_to_idx[iid] for iid in g_ids if iid in id_to_idx)
+      if len(g_indices) < 2:
+        continue
+      g_start, g_end = g_indices[0], g_indices[-1]
+      if g_start < target_slot <= g_end:
+        mid = (g_start + g_end + 1) / 2.0
+        target_slot = g_start if target_slot < mid else (g_end + 1)
+    return target_slot
+
+  def _sync_merge_groups_after_queue_change(self) -> int:
+    """清單重排或刪減後校準所有合併群組順序與預設檔名；移除檔案時保留合併群組（僅於 0 檔時清除）"""
+    if not self.merge_groups:
+      return 0
+    id_to_idx = {iid: i for i, iid in enumerate(self.queue_item_ids)}
+    to_delete: list[int] = []
+    for gid, grp in list(self.merge_groups.items()):
+      present = [iid for iid in grp["item_ids"] if iid in id_to_idx]
+      if not present:
+        to_delete.append(gid)
+        continue
+      present.sort(key=lambda iid: id_to_idx[iid])
+      grp["item_ids"] = present
+      first_id = present[0]
+      if not grp.get("custom_name", False):
+        if grp.get("_name_first_id") != first_id:
+          self._refresh_merge_group_default_name(gid)
+      grp["_name_first_id"] = first_id
+    for gid in to_delete:
+      self.merge_groups.pop(gid, None)
+    return len(to_delete)
+
+  def _set_merge_group_status(self, group_id: int, status: str):
+    """背景執行緒安全呼叫：更新合併群組右側標籤狀態"""
+    def _apply():
+      grp = self.merge_groups.get(group_id)
+      if grp is not None:
+        grp["status"] = status
+        self._redraw_merge_brackets()
+
+    self._safe_ui_after(0, _apply)
+
+  def _get_other_merge_target_paths(
+      self, exclude_group_id: int | None = None
+  ) -> set[Path]:
+    paths: set[Path] = set()
+    for gid, grp in self.merge_groups.items():
+      if exclude_group_id is not None and gid == exclude_group_id:
+        continue
+      paths.add(Path(grp["output_dir"]) / grp["output_name"])
+    return paths
+
+  def _open_merge_dialog(
+      self,
+      item_ids: list[int],
+      resolution: tuple[int, int],
+      editing_group_id: int | None = None,
+  ) -> dict | None:
+    """顯示合併檔名與設定對話框：自動提供無衝突建議檔名，並即時檢查與提醒檔名衝突"""
+    id_to_idx = {iid: i for i, iid in enumerate(self.queue_item_ids)}
+    ordered_paths = [
+        self.queue_files[id_to_idx[iid]]
+        for iid in item_ids
+        if iid in id_to_idx
+    ]
+    ordered_names = [
+        self.queue_display_names[id_to_idx[iid]]
+        for iid in item_ids
+        if iid in id_to_idx
+    ]
+    min_required = 1 if editing_group_id is not None else 2
+    if len(ordered_paths) < min_required:
+      return None
+
+    other_group_paths = self._get_other_merge_target_paths(
+        exclude_group_id=editing_group_id
+    )
+    if editing_group_id is not None and editing_group_id in self.merge_groups:
+      cur_grp = self.merge_groups[editing_group_id]
+      init_dir = Path(cur_grp["output_dir"])
+      init_name = str(cur_grp["output_name"])
+      init_del = bool(cur_grp.get("delete_parts", self.merge_delete_parts))
+    else:
+      init_dir = ordered_paths[0].parent
+      init_name = suggest_merged_filename(
+          ordered_paths, init_dir, reserved_paths=other_group_paths
+      )
+      init_del = bool(self.merge_delete_parts)
+
+    dlg = tk.Toplevel(self.root)
+    dlg.title(self.t("dlg_merge_title"))
+    dlg.transient(self.root)
+    dlg.resizable(True, False)
+    dlg.minsize(480, 310)
+
+    result: dict | None = None
+    dir_var = tk.StringVar(value=str(init_dir))
+    name_var = tk.StringVar(value=init_name)
+    del_parts_var = tk.BooleanVar(value=init_del)
+    status_var = tk.StringVar(value="")
+
+    body = ttk.Frame(dlg, padding=12)
+    body.pack(fill="both", expand=True)
+
+    ttk.Label(
+        body,
+        text=self.t(
+            "dlg_merge_summary",
+            count=len(ordered_paths),
+            w=resolution[0],
+            h=resolution[1],
+        ),
+        font=(self.ui_font_family, 9, "bold"),
+    ).pack(anchor="w", pady=(0, 6))
+
+    # 預覽將依序合併的檔案清單
+    list_frame = ttk.Frame(body)
+    list_frame.pack(fill="x", pady=(0, 8))
+    preview_lb = tk.Listbox(
+        list_frame,
+        height=min(6, max(3, len(ordered_names))),
+        font=self.ui_font,
+        activestyle="none",
+        exportselection=False,
+    )
+    preview_sb = ttk.Scrollbar(
+        list_frame, orient="vertical", command=preview_lb.yview
+    )
+    preview_lb.configure(yscrollcommand=preview_sb.set)
+    preview_lb.pack(side="left", fill="x", expand=True)
+    preview_sb.pack(side="right", fill="y")
+    for seq, nm in enumerate(ordered_names, start=1):
+      preview_lb.insert("end", f"{seq}. {nm}")
+
+    # 輸出資料夾選擇列
+    dir_row = ttk.Frame(body)
+    dir_row.pack(fill="x", pady=(0, 6))
+    ttk.Label(dir_row, text=self.t("dlg_merge_dir"), width=12).pack(side="left")
+    entry_out_dir = ttk.Entry(dir_row, textvariable=dir_var)
+    entry_out_dir.pack(side="left", fill="x", expand=True, padx=(0, 6))
+
+    def _browse_out_dir():
+      cur_d = dir_var.get().strip()
+      kw = {"initialdir": cur_d} if cur_d and Path(cur_d).is_dir() else {}
+      chosen = filedialog.askdirectory(parent=dlg, **kw)
+      if chosen:
+        dir_var.set(chosen)
+
+    ttk.Button(
+        dir_row, text=self.t("btn_browse"), command=_browse_out_dir
+    ).pack(side="left")
+
+    # 合併輸出檔名輸入列 + 自動命名鈕
+    name_row = ttk.Frame(body)
+    name_row.pack(fill="x", pady=(0, 4))
+    ttk.Label(name_row, text=self.t("dlg_merge_filename"), width=12).pack(
+        side="left"
+    )
+    entry_name = ttk.Entry(name_row, textvariable=name_var)
+    entry_name.pack(side="left", fill="x", expand=True, padx=(0, 6))
+
+    def _auto_fill_name():
+      out_d = Path(dir_var.get().strip()) if dir_var.get().strip() else init_dir
+      name_var.set(
+          suggest_merged_filename(
+              ordered_paths, out_d, reserved_paths=other_group_paths
+          )
+      )
+      entry_name.focus_set()
+      entry_name.select_range(0, "end")
+
+    ttk.Button(
+        name_row, text=self.t("dlg_merge_auto_name"), command=_auto_fill_name
+    ).pack(side="left")
+
+    # 即時檔名驗證與衝突提示列
+    lbl_status = tk.Label(
+        body,
+        textvariable=status_var,
+        anchor="w",
+        justify="left",
+        font=self.ui_font,
+        fg="#555555",
+        wraplength=460,
+    )
+    lbl_status.pack(fill="x", pady=(2, 6))
+
+    ttk.Checkbutton(
+        body,
+        text=self.t("dlg_merge_delete_parts"),
+        variable=del_parts_var,
+    ).pack(anchor="w", pady=(0, 10))
+
+    # 底部按鈕列
+    btn_row = ttk.Frame(body)
+    btn_row.pack(fill="x")
+
+    btn_ok = ttk.Button(btn_row, text=self.t("dlg_merge_ok"), width=10)
+    btn_cancel = ttk.Button(
+        btn_row, text=self.t("dlg_merge_cancel"), width=10, command=dlg.destroy
+    )
+    btn_cancel.pack(side="right", padx=(6, 0))
+    btn_ok.pack(side="right")
+
+    if editing_group_id is not None:
+      def _on_unmerge():
+        nonlocal result
+        result = {"action": "unmerge"}
+        dlg.destroy()
+
+      ttk.Button(
+          btn_row, text=self.t("dlg_merge_unmerge"), command=_on_unmerge
+      ).pack(side="left")
+
+    member_mp4_keys = set()
+    for p in ordered_paths:
+      for cand_p in (p, get_default_output_mp4_path(p)):
+        try:
+          member_mp4_keys.add(os.path.normcase(str(cand_p.resolve())))
+        except OSError:
+          member_mp4_keys.add(os.path.normcase(str(cand_p)))
+
+    other_group_keys = set()
+    for gp in other_group_paths:
+      try:
+        other_group_keys.add(os.path.normcase(str(gp.resolve())))
+      except OSError:
+        other_group_keys.add(os.path.normcase(str(gp)))
+
+    policy_label = self.conflict_var.get()
+
+    def _validate(*_args) -> bool:
+      raw_nm = name_var.get().strip()
+      if not raw_nm or raw_nm.rstrip(" .") in ("", ".mp4", ".MP4"):
+        status_var.set(self.t("dlg_merge_err_empty"))
+        lbl_status.configure(fg="#c62828")
+        btn_ok.configure(state="disabled")
+        return False
+      if has_invalid_filename_chars(raw_nm):
+        status_var.set(self.t("dlg_merge_err_invalid"))
+        lbl_status.configure(fg="#c62828")
+        btn_ok.configure(state="disabled")
+        return False
+
+      norm_name = sanitize_mp4_filename(raw_nm)
+      out_d = Path(dir_var.get().strip()) if dir_var.get().strip() else init_dir
+      target = out_d / norm_name
+      try:
+        target_key = os.path.normcase(str(target.resolve()))
+      except OSError:
+        target_key = os.path.normcase(str(target))
+
+      btn_ok.configure(state="normal")
+      if target_key in other_group_keys:
+        status_var.set(
+            self.t("dlg_merge_warn_other_group", policy=policy_label)
+        )
+        lbl_status.configure(fg="#b26a00")
+      elif target_key in member_mp4_keys:
+        status_var.set(self.t("dlg_merge_warn_member", policy=policy_label))
+        lbl_status.configure(fg="#b26a00")
+      elif target.exists():
+        status_var.set(self.t("dlg_merge_warn_exists", policy=policy_label))
+        lbl_status.configure(fg="#b26a00")
+      else:
+        status_var.set(self.t("dlg_merge_ok_path", path=target))
+        lbl_status.configure(fg="#2e7d32")
+      return True
+
+    def _on_ok(_event=None):
+      nonlocal result
+      if not _validate():
+        return
+      out_d = Path(dir_var.get().strip()) if dir_var.get().strip() else init_dir
+      norm_name = sanitize_mp4_filename(name_var.get().strip())
+      auto_default = suggest_merged_filename(
+          ordered_paths, out_d, reserved_paths=other_group_paths
+      )
+      is_custom = norm_name.casefold() != auto_default.casefold()
+      result = {
+          "action": "save",
+          "output_dir": out_d,
+          "output_name": norm_name,
+          "delete_parts": bool(del_parts_var.get()),
+          "custom_name": is_custom,
+      }
+      dlg.destroy()
+
+    btn_ok.configure(command=_on_ok)
+    name_var.trace_add("write", _validate)
+    dir_var.trace_add("write", _validate)
+    dlg.bind("<Return>", _on_ok)
+    dlg.bind("<Escape>", lambda _e: dlg.destroy())
+    _validate()
+
+    # 置中顯示於主視窗上方
+    dlg.update_idletasks()
+    try:
+      dw = max(480, dlg.winfo_reqwidth())
+      dh = dlg.winfo_reqheight()
+      px = self.root.winfo_rootx() + (self.root.winfo_width() - dw) // 2
+      py = self.root.winfo_rooty() + (self.root.winfo_height() - dh) // 2
+      dlg.geometry(f"{dw}x{dh}+{max(0, px)}+{max(0, py)}")
+    except tk.TclError:
+      pass
+
+    entry_name.focus_set()
+    dot_pos = name_var.get().lower().rfind(".mp4")
+    entry_name.select_range(0, dot_pos if dot_pos > 0 else "end")
+    dlg.grab_set()
+    self.root.wait_window(dlg)
+    return result
+
+  def merge_selected_in_queue(self):
+    """將多選且解析度相同的檔案重新排序為相鄰並連結為合併群組"""
+    if not self._can_merge_selected():
+      return
+
+    selected_indices = self._get_selected_file_indices()
+    selected_ids = [self.queue_item_ids[i] for i in selected_indices]
+    resolution = self._get_queue_item_output_resolution(selected_indices[0])
+    if resolution is None:
+      return
+
+    # 若選取項目恰好等於某既有合併群組，直接進入編輯模式
+    editing_gid: int | None = None
+    sel_set = set(selected_ids)
+    for gid, grp in self.merge_groups.items():
+      if set(grp["item_ids"]) == sel_set:
+        editing_gid = gid
+        break
+
+    dialog_res = self._open_merge_dialog(
+        selected_ids, resolution, editing_group_id=editing_gid
+    )
+    if not dialog_res:
+      return
+
+    if dialog_res.get("action") == "unmerge" and editing_gid is not None:
+      self.merge_groups.pop(editing_gid, None)
+      self._rebuild_queue_listbox(select_item_ids=set(selected_ids))
+      self.log(self.t("log_merge_group_removed", count=1))
+      return
+
+    self.merge_delete_parts = bool(dialog_res["delete_parts"])
+    out_dir = Path(dialog_res["output_dir"])
+    out_name = str(dialog_res["output_name"])
+    is_custom_name = bool(dialog_res.get("custom_name", False))
+
+    if editing_gid is not None and editing_gid in self.merge_groups:
+      grp = self.merge_groups[editing_gid]
+      grp["output_dir"] = out_dir
+      grp["output_name"] = out_name
+      grp["delete_parts"] = self.merge_delete_parts
+      grp["custom_name"] = is_custom_name
+      grp["status"] = "pending"
+      self._redraw_merge_brackets()
+      self.log(self.t("log_merge_group_updated", name=out_name))
+      return
+
+    # 從任何重疊的舊群組抽離選取項目（移除檔案時不解除原群組，僅於 0 檔時清除）
+    for gid in list(self.merge_groups.keys()):
+      remain = [iid for iid in self.merge_groups[gid]["item_ids"] if iid not in sel_set]
+      if not remain:
+        self.merge_groups.pop(gid, None)
+      else:
+        self.merge_groups[gid]["item_ids"] = remain
+
+    # 重新排序：將多選檔案依目前順序集中排列於最前選取位置，使其相鄰並保留其他群組連續
+    n = len(self.queue_files)
+    moving_indices = sorted(selected_indices)
+    moving_set = set(moving_indices)
+    anchor_idx = moving_indices[0]
+    remaining_indices = [i for i in range(n) if i not in moving_set]
+    insert_pos = sum(1 for i in remaining_indices if i < anchor_idx)
+    new_order = (
+        remaining_indices[:insert_pos]
+        + moving_indices
+        + remaining_indices[insert_pos:]
+    )
+
+    if new_order != list(range(n)):
+      self.queue_item_ids = [self.queue_item_ids[i] for i in new_order]
+      self.queue_files = [self.queue_files[i] for i in new_order]
+      self.queue_display_names = [
+          self.queue_display_names[i] for i in new_order
+      ]
+      self.queue_info_texts = [self.queue_info_texts[i] for i in new_order]
+      self.queue_detected_fps = [self.queue_detected_fps[i] for i in new_order]
+      self.queue_frame_durations = [
+          self.queue_frame_durations[i] for i in new_order
+      ]
+      self.queue_meta_raw = [self.queue_meta_raw[i] for i in new_order]
+      self.queue_media_extra = [
+          self.queue_media_extra[i] for i in new_order
+      ]
+      self.queue_statuses = [self.queue_statuses[i] for i in new_order]
+
+    self._next_merge_group_id += 1
+    new_gid = self._next_merge_group_id
+    used_colors = {g.get("color_idx", 0) for g in self.merge_groups.values()}
+    color_idx = next(
+        (c for c in range(len(MERGE_GROUP_COLORS)) if c not in used_colors),
+        (new_gid - 1) % len(MERGE_GROUP_COLORS),
+    )
+    self.merge_groups[new_gid] = {
+        "id": new_gid,
+        "item_ids": list(selected_ids),
+        "output_dir": out_dir,
+        "output_name": out_name,
+        "delete_parts": self.merge_delete_parts,
+        "custom_name": is_custom_name,
+        "_name_first_id": selected_ids[0] if selected_ids else None,
+        "color_idx": color_idx,
+        "status": "pending",
+    }
+
+    self._sync_merge_groups_after_queue_change()
+    self._rebuild_queue_listbox(select_item_ids=set(selected_ids))
+    self._save_config()
+    self.log(
+        self.t(
+            "log_merge_group_set", count=len(selected_ids), name=out_name
+        )
+    )
+
+  def edit_merge_group(self, group_id: int):
+    """開啟既有合併群組的編輯對話框（可更改輸出檔名、資料夾或取消合併）"""
+    if self.is_running or group_id not in self.merge_groups:
+      return
+    grp = self.merge_groups[group_id]
+    item_ids = list(grp["item_ids"])
+    first_idx = self._find_queue_index_by_id(item_ids[0]) if item_ids else None
+    if first_idx is None:
+      return
+    res = self._get_queue_item_output_resolution(first_idx) or (0, 0)
+    dialog_res = self._open_merge_dialog(
+        item_ids, res, editing_group_id=group_id
+    )
+    if not dialog_res:
+      return
+    if dialog_res.get("action") == "unmerge":
+      self.merge_groups.pop(group_id, None)
+      self._rebuild_queue_listbox(select_item_ids=set(item_ids))
+      self.log(self.t("log_merge_group_removed", count=1))
+      return
+    self.merge_delete_parts = bool(dialog_res["delete_parts"])
+    grp["output_dir"] = Path(dialog_res["output_dir"])
+    grp["output_name"] = str(dialog_res["output_name"])
+    grp["delete_parts"] = self.merge_delete_parts
+    grp["custom_name"] = bool(dialog_res.get("custom_name", False))
+    grp["status"] = "pending"
+    self._redraw_merge_brackets()
+    self._save_config()
+    self.log(self.t("log_merge_group_updated", name=grp["output_name"]))
+
+  def unmerge_selected_in_queue(self):
+    """解除目前選取檔案所屬的所有合併群組"""
+    if self.is_running:
+      return
+    sel_indices = self._get_selected_file_indices()
+    sel_ids = {self.queue_item_ids[i] for i in sel_indices}
+    gids = self._get_merge_groups_for_indices(sel_indices)
+    if not gids:
+      return
+    for gid in gids:
+      self.merge_groups.pop(gid, None)
+    self._rebuild_queue_listbox(select_item_ids=sel_ids)
+    self.log(self.t("log_merge_group_removed", count=len(gids)))
+
+  def _clear_all_merge_overlays(self):
+    """主執行緒限定：銷毀所有覆蓋於清單上的合併邊界與右側大括號元件"""
+    overlays = getattr(self, "_merge_overlays", None)
+    if not overlays:
+      return
+    for parts in list(overlays.values()):
+      for w in parts.values():
+        try:
+          w.destroy()
+        except Exception:
+          pass
+    overlays.clear()
+
+  def _hide_merge_overlay(self, gid: int):
+    parts = self._merge_overlays.get(gid)
+    if not parts:
+      return
+    for w in parts.values():
+      try:
+        w.place_forget()
+      except tk.TclError:
+        pass
+
+  def _ensure_merge_overlay(self, gid: int) -> dict[str, tk.Widget]:
+    """主執行緒限定：建立單一合併群組的清單內嵌覆蓋層（上邊界、下邊界、右側連線與合併標籤）"""
+    existing = self._merge_overlays.get(gid)
+    if existing is not None:
+      return existing
+
+    lb = self.queue_listbox
+    top_cv = tk.Canvas(lb, bd=0, highlightthickness=0, cursor="hand2")
+    bot_cv = tk.Canvas(lb, bd=0, highlightthickness=0, cursor="hand2")
+    spine_cv = tk.Canvas(lb, bd=0, highlightthickness=0, cursor="hand2")
+    badge_cv = tk.Canvas(lb, bd=0, highlightthickness=0, cursor="hand2")
+    parts: dict[str, tk.Widget] = {
+        "top": top_cv,
+        "bot": bot_cv,
+        "spine": spine_cv,
+        "badge": badge_cv,
+    }
+
+    for w in parts.values():
+      w.bind(
+          "<Button-1>",
+          lambda e, g=gid, src=w: self._on_merge_overlay_press(g, src, e),
+      )
+      w.bind(
+          "<B1-Motion>",
+          lambda e, src=w: self._forward_overlay_mouse_event(
+              src, self._on_queue_drag_motion, e
+          ),
+      )
+      w.bind(
+          "<ButtonRelease-1>",
+          lambda e, src=w: self._forward_overlay_mouse_event(
+              src, self._on_queue_button_release, e
+          ),
+      )
+      w.bind(
+          "<Double-Button-1>",
+          lambda e, g=gid: self._on_merge_overlay_double_click(g, e),
+      )
+      w.bind(
+          "<Button-3>",
+          lambda e, g=gid: self._on_merge_overlay_right_click(g, e),
+      )
+      w.bind(
+          "<Motion>",
+          lambda e, g=gid: self._on_merge_overlay_motion(g, e),
+      )
+      w.bind("<Leave>", self._on_merge_overlay_leave)
+      w.bind("<MouseWheel>", self._forward_overlay_wheel)
+      w.bind("<Button-4>", self._forward_overlay_wheel)
+      w.bind("<Button-5>", self._forward_overlay_wheel)
+
+    self._merge_overlays[gid] = parts
+    return parts
+
+  def _raise_overlay_widget(self, widget):
+    """安全提升子元件堆疊層級（避免 tk.Canvas.lift 誤觸 tag_raise 而拋出 TclError）"""
+    try:
+      if isinstance(widget, tk.Misc):
+        tk.Misc.lift(widget)
+      else:
+        widget.lift()
+    except tk.TclError:
+      pass
+
+  def _measure_merge_badge_width(
+      self, badge_txt: str, inner_w: int, left_rx: int, right_margin: int = 2
+  ) -> int:
+    """依目前語系與字型實測合併標籤像素寬度，確保各語言文字完整顯示且絕不超出清單右邊界"""
+    txt_w: int | None = None
+    if tkfont is not None and isinstance(self.queue_listbox, tk.Misc):
+      try:
+        cache = getattr(self, "_merge_badge_font_cache", None)
+        if cache is None or cache[0] != self.ui_font_family:
+          f_obj = tkfont.Font(
+              root=self.root,
+              family=self.ui_font_family,
+              size=8,
+              weight="bold",
+          )
+          self._merge_badge_font_cache = (self.ui_font_family, f_obj)
+        else:
+          f_obj = cache[1]
+        txt_w = int(f_obj.measure(badge_txt))
+      except Exception:
+        txt_w = None
+    if txt_w is None:
+      txt_w = sum(11 if ord(ch) > 127 else 7 for ch in badge_txt)
+    desired_w = txt_w + 12
+    max_w = max(24, inner_w - left_rx - right_margin - 8)
+    min_w = min(34, max_w)
+    return max(min_w, min(desired_w, max_w))
+
+  def _raise_all_merge_overlays(self):
+    """維持合併覆蓋層位於內嵌進度條之上，並於拖拉時讓插入指示線保持最頂層"""
+    overlays = getattr(self, "_merge_overlays", None)
+    if overlays:
+      for parts in overlays.values():
+        for key in ("top", "bot", "spine", "badge"):
+          w = parts.get(key)
+          if w is not None:
+            self._raise_overlay_widget(w)
+    if getattr(self, "_drag_active", False):
+      self._raise_overlay_widget(self._drop_indicator)
+
+  def _get_selected_merge_spine_spans(
+      self,
+      file_indices: list[int],
+      selected_rows: set[int],
+      spine_y0: int,
+      spine_y1: int,
+      total_rows: int,
+  ) -> list[tuple[int, int]]:
+    """計算合併群組垂直主線中，與目前選取(藍色)檔案列重疊的局部 Y 區段（已排除內嵌進度條覆蓋列）"""
+    if not selected_rows or spine_y1 <= spine_y0:
+      return []
+    try:
+      sel_bd = max(0, int(self.queue_listbox.cget("selectborderwidth")))
+    except Exception:
+      sel_bd = 0
+
+    raw_spans: list[tuple[int, int]] = []
+    inline_bars = getattr(self, "_inline_progress_bars", {})
+    for f_idx in file_indices:
+      f_rows = self._get_file_lb_rows(f_idx)
+      if f_rows is None:
+        continue
+      row_name, row_info = f_rows
+      info_covered_by_bar = (
+          0 <= f_idx < len(self.queue_statuses)
+          and self.queue_statuses[f_idx] == "processing"
+          and self.queue_item_ids[f_idx] in inline_bars
+      )
+      for row, covered in ((row_name, False), (row_info, info_covered_by_bar)):
+        if covered or row not in selected_rows:
+          continue
+        bbox = self.queue_listbox.bbox(row)
+        if bbox is None:
+          continue
+        cell_y0 = bbox[1] - sel_bd
+        next_bbox = (
+            self.queue_listbox.bbox(row + 1) if (row + 1 < total_rows) else None
+        )
+        if next_bbox is not None:
+          cell_y1 = max(bbox[1] + bbox[3], next_bbox[1] - sel_bd)
+        else:
+          cell_y1 = bbox[1] + bbox[3] + 1 + sel_bd
+
+        sy0 = max(spine_y0, cell_y0)
+        sy1 = min(spine_y1, cell_y1)
+        if sy1 > sy0:
+          raw_spans.append((sy0 - spine_y0, sy1 - spine_y0))
+
+    if not raw_spans:
+      return []
+    raw_spans.sort()
+    merged: list[tuple[int, int]] = []
+    for y0, y1 in raw_spans:
+      if merged and y0 <= merged[-1][1] + 1:
+        merged[-1] = (merged[-1][0], max(merged[-1][1], y1))
+      else:
+        merged.append((y0, y1))
+    return merged
+
+  def _get_listbox_inner_rect(self) -> tuple[int, int, int, int, int, int]:
+    """回傳 queue_listbox 內部可繪製矩形 (inner_x0, inner_y0, inner_x1, inner_y1, inner_w, lb_h)"""
+    lb_w = self.queue_listbox.winfo_width()
+    lb_h = self.queue_listbox.winfo_height()
+    try:
+      bd = int(self.queue_listbox.cget("bd"))
+    except Exception:
+      bd = 2
+    try:
+      ht = int(self.queue_listbox.cget("highlightthickness"))
+    except Exception:
+      ht = 1
+    inset = max(1, bd + ht)
+    inner_x0 = inset
+    inner_y0 = inset
+    inner_x1 = max(inner_x0 + 1, lb_w - inset)
+    inner_y1 = max(inner_y0 + 1, lb_h - inset)
+    return inner_x0, inner_y0, inner_x1, inner_y1, inner_x1 - inner_x0, lb_h
+
+  def _redraw_merge_brackets(self):
+    """主執行緒限定：由「合併」字框正中向上下延伸畫線並往左包住群組，且字框絕不超出清單右邊界"""
+    try:
+      self._merge_bracket_regions = []
+      if not hasattr(self, "_merge_overlays"):
+        self._merge_overlays = {}
+
+      # 清除已失效群組的覆蓋層元件
+      for old_gid in list(self._merge_overlays.keys()):
+        if old_gid not in self.merge_groups:
+          parts = self._merge_overlays.pop(old_gid, {})
+          for w in parts.values():
+            try:
+              w.destroy()
+            except Exception:
+              pass
+
+      if not self.merge_groups:
+        self._clear_all_merge_overlays()
+        return
+
+      inner_x0, inner_y0, inner_x1, inner_y1, inner_w, lb_h = (
+          self._get_listbox_inner_rect()
+      )
+      total_rows = self.queue_listbox.size()
+      if lb_h <= 10 or inner_w <= 24 or total_rows <= 0:
+        for gid in list(self._merge_overlays.keys()):
+          self._hide_merge_overlay(gid)
+        return
+
+      id_to_idx = {iid: i for i, iid in enumerate(self.queue_item_ids)}
+      selected_rows = set(self.queue_listbox.curselection())
+      first_vis_row = self.queue_listbox.nearest(inner_y0)
+      last_vis_row = self.queue_listbox.nearest(max(inner_y0, inner_y1 - 1))
+      lb_bg = self._get_listbox_bg()
+      left_rx = 5
+      right_margin = 2
+
+      self._sync_merge_border_row_styles()
+
+      for gid, grp in self.merge_groups.items():
+        indices = sorted(
+            id_to_idx[iid] for iid in grp["item_ids"] if iid in id_to_idx
+        )
+        if not indices:
+          self._hide_merge_overlay(gid)
+          continue
+        m_rows = self._merge_to_lb_rows.get(gid)
+        f0 = self._get_file_lb_rows(indices[0])
+        f1 = self._get_file_lb_rows(indices[-1])
+        if m_rows is not None:
+          first_row, last_row = m_rows
+          has_border_rows = True
+        elif f0 is not None and f1 is not None:
+          first_row, last_row = f0[0], f1[1]
+          has_border_rows = False
+        else:
+          self._hide_merge_overlay(gid)
+          continue
+
+        if last_row < first_vis_row or first_row > last_vis_row:
+          self._hide_merge_overlay(gid)
+          continue
+
+        bbox_top = self.queue_listbox.bbox(first_row)
+        bbox_bot = self.queue_listbox.bbox(last_row)
+        top_visible = bbox_top is not None
+        bot_visible = bbox_bot is not None
+        if not top_visible and not bot_visible and not (
+            first_row < first_vis_row and last_row > last_vis_row
+        ):
+          self._hide_merge_overlay(gid)
+          continue
+
+        # 嚴格夾緊上下邊界位置，確保永遠不覆蓋首檔檔名或最後一檔資訊列
+        first_file_top_y = None
+        if f0 is not None:
+          b_f0 = self.queue_listbox.bbox(f0[0])
+          if b_f0 is not None:
+            first_file_top_y = b_f0[1]
+        last_file_bot_y = None
+        if f1 is not None:
+          b_f1 = self.queue_listbox.bbox(f1[1])
+          if b_f1 is not None:
+            last_file_bot_y = b_f1[1] + b_f1[3]
+
+        stroke, badge_bg, badge_fg, badge_txt = self._get_merge_group_style(gid)
+        line_w = 3 if self._drag_highlight_gid == gid else 2
+        box_w = 2 if self._drag_highlight_gid == gid else 1
+
+        # 依目前語系與狀態精準量測「合併」字框寬度，貼齊清單右內緣且不超出右邊界，
+        # 並以字框正中央 X 座標 (spine_rx) 作為上下垂直大括號主線位置
+        badge_w = self._measure_merge_badge_width(
+            badge_txt, inner_w, left_rx, right_margin=right_margin
+        )
+        badge_rx1 = max(left_rx + 8, inner_w - right_margin)
+        badge_rx0 = max(left_rx + 4, badge_rx1 - badge_w)
+        eff_badge_w = max(12, badge_rx1 - badge_rx0)
+        spine_rx = (badge_rx0 + badge_rx1) // 2
+
+        # 記錄右側括號有效 Y 範圍供拖拉與點擊判定
+        reg_y0 = (
+            (bbox_top[1] + bbox_top[3] // 2) if top_visible else inner_y0
+        )
+        reg_y1 = (
+            (bbox_bot[1] + bbox_bot[3] // 2) if bot_visible else inner_y1
+        )
+        if reg_y1 <= reg_y0:
+          self._hide_merge_overlay(gid)
+          continue
+        self._merge_bracket_regions.append(
+            (gid, inner_x0, int(reg_y0), inner_x1, int(reg_y1))
+        )
+
+        # 無實質 Tk 視窗（單元測試假 Listbox）時只更新區域快取不建立實體子元件
+        if not isinstance(self.queue_listbox, tk.Misc):
+          continue
+
+        parts = self._ensure_merge_overlay(gid)
+        top_cv = parts["top"]
+        bot_cv = parts["bot"]
+        spine_cv = parts["spine"]
+        badge_cv = parts["badge"]
+
+        # 1. 上邊界橫線（自字框中央線往上延伸後往左包住群組頂部）
+        top_placed = False
+        top_cy1 = inner_y0
+        if has_border_rows and top_visible:
+          by, bh = bbox_top[1], bbox_top[3]
+          cy0 = max(inner_y0, by)
+          max_y1 = (
+              min(inner_y1, by + bh, first_file_top_y)
+              if first_file_top_y is not None
+              else min(inner_y1, by + bh)
+          )
+          cy1 = max_y1
+          if cy1 > cy0:
+            top_h = cy1 - cy0
+            line_y_loc = (by + bh // 2) - cy0
+            top_cv.configure(bg=lb_bg)
+            top_cv.delete("all")
+            # 橫線下方至首檔之間填淡色群組內底色，讓「跨過橫線即進群組最頭」一目了然
+            if line_y_loc < top_h:
+              top_cv.create_rectangle(
+                  left_rx,
+                  max(0, line_y_loc),
+                  spine_rx + 1,
+                  top_h,
+                  fill=badge_bg,
+                  outline="",
+              )
+            if 0 <= line_y_loc <= top_h:
+              top_cv.create_line(
+                  left_rx,
+                  min(top_h, line_y_loc + 5),
+                  left_rx,
+                  line_y_loc,
+                  spine_rx,
+                  line_y_loc,
+                  spine_rx,
+                  top_h,
+                  fill=stroke,
+                  width=line_w,
+                  joinstyle="miter",
+              )
+            elif line_y_loc < 0:
+              top_cv.create_line(
+                  spine_rx, 0, spine_rx, top_h, fill=stroke, width=line_w
+              )
+            top_cv.place(
+                x=inner_x0,
+                y=cy0,
+                width=inner_w,
+                height=top_h,
+                bordermode="outside",
+            )
+            self._raise_overlay_widget(top_cv)
+            top_cy1 = cy1
+            top_placed = True
+        if not top_placed:
+          top_cv.place_forget()
+
+        # 2. 下邊界橫線（嚴格置於最後一個檔案資訊列正下方，自字框中央線往下延伸後往左包住群組底部）
+        bot_placed = False
+        bot_cy0 = inner_y1
+        if has_border_rows and bot_visible:
+          by, bh = bbox_bot[1], bbox_bot[3]
+          min_y0 = (
+              max(inner_y0, by, last_file_bot_y)
+              if last_file_bot_y is not None
+              else max(inner_y0, by)
+          )
+          cy0 = min_y0
+          cy1 = min(inner_y1, by + bh)
+          if cy1 > cy0:
+            bot_h = cy1 - cy0
+            line_y_loc = (by + bh // 2) - cy0
+            bot_cv.configure(bg=lb_bg)
+            bot_cv.delete("all")
+            # 橫線上方至尾檔資訊列之間填淡色群組內底色，清楚分隔且絕不蓋到文字
+            if line_y_loc > 0:
+              bot_cv.create_rectangle(
+                  left_rx,
+                  0,
+                  spine_rx + 1,
+                  min(bot_h, line_y_loc),
+                  fill=badge_bg,
+                  outline="",
+              )
+            if 0 <= line_y_loc <= bot_h:
+              bot_cv.create_line(
+                  left_rx,
+                  max(0, line_y_loc - 5),
+                  left_rx,
+                  line_y_loc,
+                  spine_rx,
+                  line_y_loc,
+                  spine_rx,
+                  0,
+                  fill=stroke,
+                  width=line_w,
+                  joinstyle="miter",
+              )
+            elif line_y_loc > bot_h:
+              bot_cv.create_line(
+                  spine_rx, 0, spine_rx, bot_h, fill=stroke, width=line_w
+              )
+            bot_cv.place(
+                x=inner_x0,
+                y=cy0,
+                width=inner_w,
+                height=bot_h,
+                bordermode="outside",
+            )
+            self._raise_overlay_widget(bot_cv)
+            bot_cy0 = cy0
+            bot_placed = True
+        if not bot_placed:
+          bot_cv.place_forget()
+
+        # 3. 垂直大括號主線（對齊「合併」字框正中央向上下延伸，行經已選取藍底檔案列時即時切為白色）
+        spine_y0 = top_cy1 if top_placed else inner_y0
+        spine_y1 = bot_cy0 if bot_placed else inner_y1
+        if spine_y1 > spine_y0:
+          spine_h = spine_y1 - spine_y0
+          spine_x_abs = inner_x0 + spine_rx - (line_w // 2)
+          spine_cv.configure(bg=stroke)
+          spine_cv.delete("all")
+          sel_spans = self._get_selected_merge_spine_spans(
+              indices, selected_rows, spine_y0, spine_y1, total_rows
+          )
+          for sy0, sy1 in sel_spans:
+            spine_cv.create_rectangle(
+                0,
+                sy0,
+                line_w,
+                sy1,
+                fill=MERGE_SPINE_SELECTED_COLOR,
+                outline="",
+            )
+          spine_cv.place(
+              x=spine_x_abs,
+              y=spine_y0,
+              width=line_w,
+              height=spine_h,
+              bordermode="outside",
+          )
+          self._raise_overlay_widget(spine_cv)
+        else:
+          spine_cv.place_forget()
+
+        # 4. 「合併」字框膠囊（置中蓋於垂直大括號主線中段，右緣貼齊清單內界絕不超出）
+        badge_h = 18
+        vis_y0 = max(inner_y0, reg_y0)
+        vis_y1 = min(inner_y1, reg_y1)
+        if vis_y1 - vis_y0 >= 12:
+          y_mid = (vis_y0 + vis_y1) / 2.0
+          badge_x = inner_x0 + badge_rx0
+          badge_y = int(round(y_mid - badge_h / 2.0))
+          if spine_y1 - spine_y0 >= badge_h + 2:
+            badge_y = max(
+                spine_y0 + 1, min(spine_y1 - badge_h - 1, badge_y)
+            )
+          else:
+            badge_y = max(
+                inner_y0 + 1, min(inner_y1 - badge_h - 1, badge_y)
+            )
+          badge_cv.configure(bg=badge_bg)
+          badge_cv.delete("all")
+          if box_w >= 2:
+            badge_cv.create_rectangle(
+                1,
+                1,
+                eff_badge_w - 2,
+                badge_h - 2,
+                fill=badge_bg,
+                outline=stroke,
+                width=box_w,
+            )
+          else:
+            badge_cv.create_rectangle(
+                0,
+                0,
+                eff_badge_w - 1,
+                badge_h - 1,
+                fill=badge_bg,
+                outline=stroke,
+                width=1,
+            )
+          badge_cv.create_text(
+              eff_badge_w / 2.0,
+              badge_h / 2.0,
+              text=badge_txt,
+              fill=badge_fg,
+              font=(self.ui_font_family, 8, "bold"),
+          )
+          badge_cv.place(
+              x=badge_x,
+              y=badge_y,
+              width=eff_badge_w,
+              height=badge_h,
+              bordermode="outside",
+          )
+          self._raise_overlay_widget(badge_cv)
+        else:
+          badge_cv.place_forget()
+
+      if self._drag_active:
+        self._raise_overlay_widget(self._drop_indicator)
+    except tk.TclError:
+      pass
+
+  def _hit_test_merge_bracket(self, y: int) -> int | None:
+    for gid, _x0, y0, _x1, y1 in self._merge_bracket_regions:
+      if y0 - 4 <= y <= y1 + 4:
+        return gid
+    return None
+
+  def _select_merge_group_items(self, group_id: int):
+    grp = self.merge_groups.get(group_id)
+    if grp is None:
+      return
+    id_to_idx = {iid: i for i, iid in enumerate(self.queue_item_ids)}
+    indices = [id_to_idx[iid] for iid in grp["item_ids"] if iid in id_to_idx]
+    if indices:
+      self._apply_file_selection(
+          indices,
+          active_file_idx=indices[0],
+          anchor_file_idx=indices[0],
+          sync_preview=True,
+      )
+
+  def _on_merge_overlay_press(self, gid: int, src_widget, event):
+    """點擊合併邊界或右側大括號：選取整組檔案並準備整組拖拉搬移"""
+    try:
+      self._hide_queue_hover_tip()
+      try:
+        self.queue_context_menu.unpost()
+      except tk.TclError:
+        pass
+      if gid not in self.merge_groups:
+        return "break"
+      self.queue_listbox.focus_set()
+      self._cancel_queue_drag()
+      self._select_merge_group_items(gid)
+      shift_held = bool(getattr(event, "state", 0) & 0x1)
+      ctrl_held = bool(getattr(event, "state", 0) & 0x4)
+      if not shift_held and not ctrl_held:
+        local_x = int(event.x) + src_widget.winfo_x()
+        local_y = int(event.y) + src_widget.winfo_y()
+        self._drag_pending = True
+        self._drag_active = False
+        self._drag_blocked_locked = False
+        self._drag_was_selected = False
+        self._drag_clicked_file_idx = None
+        self._drag_start_y = local_y
+        self._drag_last_x = local_x
+        self._drag_last_y = local_y
+        self._drag_moving_ids = []
+        self._drag_had_locked = False
+        self._drag_target_slot = None
+        self._drag_target_gid = None
+        self._drag_action = "normal"
+        self._drag_highlight_gid = None
+        self._drag_highlight_valid = True
+    except tk.TclError:
+      pass
+    return "break"
+
+  def _on_merge_overlay_double_click(self, gid: int, _event):
+    if gid in self.merge_groups and not self.is_running:
+      self._cancel_queue_drag()
+      self._select_merge_group_items(gid)
+      self.edit_merge_group(gid)
+    return "break"
+
+  def _on_merge_overlay_right_click(self, gid: int, event):
+    if gid in self.merge_groups:
+      self._hide_queue_hover_tip()
+      self._cancel_queue_drag()
+      self.queue_listbox.focus_set()
+      self._select_merge_group_items(gid)
+      try:
+        self._populate_queue_context_menu()
+        self.queue_context_menu.tk_popup(event.x_root, event.y_root)
+      except tk.TclError:
+        pass
+      finally:
+        try:
+          self.queue_context_menu.grab_release()
+        except tk.TclError:
+          pass
+    return "break"
+
+  def _on_merge_overlay_motion(self, gid: int, event):
+    if self._drag_active or self._drag_pending or gid not in self.merge_groups:
+      self._merge_hover_group_id = None
+      self._hide_queue_hover_tip()
+      return
+    try:
+      grp = self.merge_groups[gid]
+      tip, lbl = self._ensure_queue_hover_tip()
+      tip_text = self.t(
+          "merge_tip_fmt",
+          name=grp["output_name"],
+          count=len(grp["item_ids"]),
+      )
+      if self._merge_hover_group_id != gid or not self._hover_tip_visible:
+        self._hide_queue_hover_tip()
+        self._merge_hover_group_id = gid
+        lbl.configure(text=tip_text, font=self.ui_font)
+        tip.update_idletasks()
+        self._hover_tip_size = (tip.winfo_reqwidth(), tip.winfo_reqheight())
+        tip.deiconify()
+        tip.lift()
+        self._hover_tip_visible = True
+      self._position_queue_hover_tip(int(event.x_root), int(event.y_root))
+    except tk.TclError:
+      pass
+
+  def _on_merge_overlay_leave(self, _event=None):
+    self._merge_hover_group_id = None
+    self._hide_queue_hover_tip()
 
   def _serialize_queue_items(self, only_unfinished: bool = False) -> list[dict]:
     """將目前清單與預讀資訊序列化為 JSON 可儲存清單（不重新讀取檔案）"""
@@ -5101,15 +10913,45 @@ class WebPConverterApp:
               if self.queue_meta_raw[idx] is not None
               else None
           ),
+          "media_extra": (
+              dict(self.queue_media_extra[idx])
+              if (
+                  idx < len(self.queue_media_extra)
+                  and isinstance(self.queue_media_extra[idx], dict)
+              )
+              else None
+          ),
           "status": saved_status,
       })
     return items
 
+  def _serialize_merge_groups(self, included_paths: set[str]) -> list[dict]:
+    id_to_idx = {iid: i for i, iid in enumerate(self.queue_item_ids)}
+    out: list[dict] = []
+    for grp in self.merge_groups.values():
+      member_paths = [
+          str(self.queue_files[id_to_idx[iid]])
+          for iid in grp["item_ids"]
+          if iid in id_to_idx and str(self.queue_files[id_to_idx[iid]]) in included_paths
+      ]
+      if len(member_paths) >= 1:
+        out.append({
+            "paths": member_paths,
+            "output_dir": str(grp["output_dir"]),
+            "output_name": str(grp["output_name"]),
+            "delete_parts": bool(grp.get("delete_parts", False)),
+            "custom_name": bool(grp.get("custom_name", False)),
+            "color_idx": int(grp.get("color_idx", 0)),
+        })
+    return out
+
   def _write_queue_file(self, save_path: Path, items: list[dict]):
+    included = {it["path"] for it in items if isinstance(it, dict) and "path" in it}
     payload = {
         "version": 1,
         "saved_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         "items": items,
+        "merge_groups": self._serialize_merge_groups(included),
     }
     with open(save_path, "w", encoding="utf-8") as f:
       json.dump(payload, f, ensure_ascii=False, indent=2)
@@ -5167,6 +11009,7 @@ class WebPConverterApp:
     detected_fps_list: list[float | None] = []
     frame_durations_list: list[list[int]] = []
     meta_raw_list: list[tuple[int | None, int | None, int] | None] = []
+    media_extra_list: list[dict | None] = []
     statuses: list[str] = []
     seen: set[Path] = set()
     missing_count = 0
@@ -5179,7 +11022,7 @@ class WebPConverterApp:
         continue
 
       p = Path(path_str)
-      if p.suffix.lower() != ".webp" or not p.is_file():
+      if p.suffix.lower() not in SUPPORTED_MEDIA_EXTENSIONS or not p.is_file():
         missing_count += 1
         continue
 
@@ -5211,6 +11054,13 @@ class WebPConverterApp:
           if isinstance(d, (int, float)):
             durs.append(int(d))
 
+      media_extra_entry = entry.get("media_extra")
+      media_extra: dict | None = (
+          dict(media_extra_entry)
+          if isinstance(media_extra_entry, dict)
+          else ({"kind": "video", "detected_fps": det_fps, "has_audio": True} if is_video_media_path(p) else None)
+      )
+
       meta_raw_entry = entry.get("meta_raw")
       meta_raw: tuple[int | None, int | None, int] | None = None
       if isinstance(meta_raw_entry, list) and len(meta_raw_entry) == 3:
@@ -5220,7 +11070,12 @@ class WebPConverterApp:
           mh_i = int(mh) if isinstance(mh, (int, float)) else None
           meta_raw = (mw_i, mh_i, int(mfsize))
           info_text, _ = format_webp_info_line(
-              mw_i, mh_i, int(mfsize), durs, lang=self.language
+              mw_i,
+              mh_i,
+              int(mfsize),
+              durs,
+              lang=self.language,
+              media_extra=media_extra,
           )
       elif len(durs) > 1 and info_text.count(" | ") == 2:
         # 相容舊版清單存檔：直接以存檔內已記錄的每幀延遲補算估算秒數（不重新讀檔）
@@ -5243,6 +11098,7 @@ class WebPConverterApp:
       detected_fps_list.append(det_fps)
       frame_durations_list.append(durs)
       meta_raw_list.append(meta_raw)
+      media_extra_list.append(media_extra)
       statuses.append(st)
 
     # 取消進行中的掃描與待機預覽，直接套用讀取到的快取清單
@@ -5263,7 +11119,61 @@ class WebPConverterApp:
     self.queue_detected_fps = detected_fps_list
     self.queue_frame_durations = frame_durations_list
     self.queue_meta_raw = meta_raw_list
+    self.queue_media_extra = media_extra_list
     self.queue_statuses = statuses
+    self.merge_groups = {}
+
+    # 還原存檔中的合併群組（相容舊版無 merge_groups 欄位的存檔）
+    raw_groups = raw.get("merge_groups") if isinstance(raw, dict) else None
+    if isinstance(raw_groups, list) and files:
+      path_to_id: dict[str, int] = {}
+      for iid, p in zip(new_ids, files):
+        try:
+          path_to_id[os.path.normcase(str(p.resolve()))] = iid
+        except OSError:
+          path_to_id[os.path.normcase(str(p))] = iid
+      for g_entry in raw_groups:
+        if not isinstance(g_entry, dict):
+          continue
+        g_paths = g_entry.get("paths")
+        if not isinstance(g_paths, list) or len(g_paths) < 1:
+          continue
+        g_ids: list[int] = []
+        for gp in g_paths:
+          if not isinstance(gp, str):
+            continue
+          p_obj = Path(gp)
+          try:
+            k = os.path.normcase(str(p_obj.resolve()))
+          except OSError:
+            k = os.path.normcase(str(p_obj))
+          iid = path_to_id.get(k)
+          if iid is not None and iid not in g_ids:
+            g_ids.append(iid)
+        if len(g_ids) >= 1:
+          out_name = g_entry.get("output_name")
+          if not isinstance(out_name, str) or not out_name.strip():
+            continue
+          out_dir_raw = g_entry.get("output_dir")
+          out_dir = (
+              Path(out_dir_raw)
+              if isinstance(out_dir_raw, str) and out_dir_raw.strip()
+              else files[0].parent
+          )
+          self._next_merge_group_id += 1
+          gid = self._next_merge_group_id
+          self.merge_groups[gid] = {
+              "id": gid,
+              "item_ids": g_ids,
+              "output_dir": out_dir,
+              "output_name": sanitize_mp4_filename(out_name),
+              "delete_parts": bool(g_entry.get("delete_parts", False)),
+              "custom_name": bool(g_entry.get("custom_name", False)),
+              "_name_first_id": g_ids[0] if g_ids else None,
+              "color_idx": int(g_entry.get("color_idx", (gid - 1) % len(MERGE_GROUP_COLORS))),
+              "status": "pending",
+          }
+      self._sync_merge_groups_after_queue_change()
 
     self._rebuild_queue_listbox()
 
@@ -5409,39 +11319,38 @@ class WebPConverterApp:
 
     self._hide_queue_hover_tip()
     self._cancel_queue_drag()
-    self._syncing_listbox_sel = True
-    try:
-      for idx in reversed(removable_indices):
-        if 0 <= idx < len(self.queue_files):
-          self._remove_inline_progress_bar(self.queue_item_ids[idx])
-          del self.queue_item_ids[idx]
-          del self.queue_files[idx]
-          del self.queue_display_names[idx]
-          del self.queue_info_texts[idx]
-          del self.queue_detected_fps[idx]
-          del self.queue_frame_durations[idx]
-          del self.queue_meta_raw[idx]
-          del self.queue_statuses[idx]
-        self.queue_listbox.delete(idx * 2, idx * 2 + 1)
-      self._prev_lb_sel = set(self.queue_listbox.curselection())
-      remaining_sel = self._get_selected_file_indices()
-      self._selection_anchor_file_idx = remaining_sel[0] if remaining_sel else None
-    finally:
-      self._syncing_listbox_sel = False
+    removable_idx_set = set(removable_indices)
+    remaining_sel_ids = {
+        self.queue_item_ids[i]
+        for i in selected_indices
+        if i not in removable_idx_set and 0 <= i < len(self.queue_item_ids)
+    }
+    for idx in reversed(removable_indices):
+      if 0 <= idx < len(self.queue_files):
+        self._remove_inline_progress_bar(self.queue_item_ids[idx])
+        del self.queue_item_ids[idx]
+        del self.queue_files[idx]
+        del self.queue_display_names[idx]
+        del self.queue_info_texts[idx]
+        del self.queue_detected_fps[idx]
+        del self.queue_frame_durations[idx]
+        if idx < len(self.queue_media_extra):
+          del self.queue_media_extra[idx]
+        del self.queue_meta_raw[idx]
+        del self.queue_statuses[idx]
 
     if new_overall_pct is not None:
       self._apply_overall_progress_ui(
           new_overall_pct, new_overall_eta, active=True
       )
 
-    self._refresh_queue_backgrounds()
-    self._sync_inline_progress_overlays()
+    self._sync_merge_groups_after_queue_change()
+    self._rebuild_queue_listbox(select_item_ids=remaining_sel_ids)
     try:
       self.root.after_idle(self._sync_inline_progress_overlays)
+      self.root.after_idle(self._redraw_merge_brackets)
     except tk.TclError:
       pass
-    self._update_queue_header()
-    self._update_queue_toolbar_states()
     self._sync_selection_preview()
 
     if self.is_running or skipped_processing_count > 0:
@@ -5473,34 +11382,33 @@ class WebPConverterApp:
 
     self._hide_queue_hover_tip()
     self._cancel_queue_drag()
-    self._syncing_listbox_sel = True
-    try:
-      for idx in reversed(done_indices):
-        if 0 <= idx < len(self.queue_files):
-          self._remove_inline_progress_bar(self.queue_item_ids[idx])
-          del self.queue_item_ids[idx]
-          del self.queue_files[idx]
-          del self.queue_display_names[idx]
-          del self.queue_info_texts[idx]
-          del self.queue_detected_fps[idx]
-          del self.queue_frame_durations[idx]
-          del self.queue_meta_raw[idx]
-          del self.queue_statuses[idx]
-        self.queue_listbox.delete(idx * 2, idx * 2 + 1)
-      self._prev_lb_sel = set(self.queue_listbox.curselection())
-      remaining_sel = self._get_selected_file_indices()
-      self._selection_anchor_file_idx = remaining_sel[0] if remaining_sel else None
-    finally:
-      self._syncing_listbox_sel = False
+    done_idx_set = set(done_indices)
+    remaining_sel_ids = {
+        self.queue_item_ids[i]
+        for i in self._get_selected_file_indices()
+        if i not in done_idx_set and 0 <= i < len(self.queue_item_ids)
+    }
+    for idx in reversed(done_indices):
+      if 0 <= idx < len(self.queue_files):
+        self._remove_inline_progress_bar(self.queue_item_ids[idx])
+        del self.queue_item_ids[idx]
+        del self.queue_files[idx]
+        del self.queue_display_names[idx]
+        del self.queue_info_texts[idx]
+        del self.queue_detected_fps[idx]
+        del self.queue_frame_durations[idx]
+        if idx < len(self.queue_media_extra):
+          del self.queue_media_extra[idx]
+        del self.queue_meta_raw[idx]
+        del self.queue_statuses[idx]
 
-    self._refresh_queue_backgrounds()
-    self._sync_inline_progress_overlays()
+    self._sync_merge_groups_after_queue_change()
+    self._rebuild_queue_listbox(select_item_ids=remaining_sel_ids)
     try:
       self.root.after_idle(self._sync_inline_progress_overlays)
+      self.root.after_idle(self._redraw_merge_brackets)
     except tk.TclError:
       pass
-    self._update_queue_header()
-    self._update_queue_toolbar_states()
     self._sync_selection_preview()
 
   def _read_metadata_batch(
@@ -5509,9 +11417,15 @@ class WebPConverterApp:
       lang: str,
       cancel_token: int | None = None,
   ) -> list[
-      tuple[str, float | None, list[int], tuple[int | None, int | None, int] | None]
+      tuple[
+          str,
+          float | None,
+          list[int],
+          tuple[int | None, int | None, int] | None,
+          dict | None,
+      ]
   ] | None:
-    """使用多執行緒池批次預讀 WebP 檔案資訊（保留原始順序並支援中途取消）"""
+    """使用多執行緒池批次預讀媒體標頭資訊（保留原始順序並支援中途取消）"""
     if not paths:
       return []
 
@@ -5520,13 +11434,13 @@ class WebPConverterApp:
       for p in paths:
         if cancel_token is not None and cancel_token != self._scan_token:
           return None
-        out.append(read_webp_metadata(p, lang=lang))
+        out.append(read_media_metadata(p, lang=lang))
       return out
 
     def _one(p: Path):
       if cancel_token is not None and cancel_token != self._scan_token:
         return None
-      return read_webp_metadata(p, lang=lang)
+      return read_media_metadata(p, lang=lang)
 
     results = []
     with ThreadPoolExecutor(max_workers=SCAN_MAX_WORKERS) as pool:
@@ -5559,30 +11473,48 @@ class WebPConverterApp:
     def _worker():
       collected: list[tuple[Path, str]] = []
       seen: set[Path] = set()
+      sorted_paths = sorted(
+          paths,
+          key=lambda p: (_LogicalPathKey(p.name), _LogicalPathKey(p)),
+      )
 
-      for p in paths:
+      for p in sorted_paths:
         if not attach_to_running_batch and scan_token != self._scan_token:
           self.root.after(0, _finish_cancelled)
           return
-        if p.is_file() and p.suffix.lower() == ".webp":
-          resolved = p.resolve()
+        if is_supported_media_file(p):
+          try:
+            resolved = p.resolve()
+          except OSError:
+            resolved = p
           if resolved not in seen:
             seen.add(resolved)
             collected.append((p, p.name))
         elif p.is_dir():
           try:
-            for sub in p.rglob("*.webp"):
+            dir_items: list[tuple[Path, str]] = []
+            for sub in iter_supported_media_in_dir(p):
               if not attach_to_running_batch and scan_token != self._scan_token:
                 self.root.after(0, _finish_cancelled)
                 return
-              resolved = sub.resolve()
+              try:
+                resolved = sub.resolve()
+              except OSError:
+                resolved = sub
               if resolved not in seen:
                 seen.add(resolved)
                 try:
                   rel = str(sub.relative_to(p))
                 except ValueError:
                   rel = sub.name
-                collected.append((sub, rel))
+                dir_items.append((sub, rel))
+            dir_items.sort(
+                key=lambda item: (
+                    _LogicalPathKey(item[1]),
+                    _LogicalPathKey(item[0]),
+                )
+            )
+            collected.extend(dir_items)
           except Exception:
             pass
 
@@ -5597,10 +11529,14 @@ class WebPConverterApp:
         return
 
       results = [
-          (p, disp, info_str, det_fps, frame_durs, meta_raw)
-          for (p, disp), (info_str, det_fps, frame_durs, meta_raw) in zip(
-              collected, meta_batch
-          )
+          (p, disp, info_str, det_fps, frame_durs, meta_raw, media_extra)
+          for (p, disp), (
+              info_str,
+              det_fps,
+              frame_durs,
+              meta_raw,
+              media_extra,
+          ) in zip(collected, meta_batch)
       ]
 
       def _apply():
@@ -5624,13 +11560,27 @@ class WebPConverterApp:
 
           added_tasks: list[tuple[int, Path, float | None, list[int]]] = []
           added_meta_info: list[
-              tuple[int, tuple[int | None, int | None, int] | None, list[int], str]
+              tuple[
+                  int,
+                  tuple[int | None, int | None, int] | None,
+                  list[int],
+                  str,
+                  dict | None,
+              ]
           ] = []
           first_added_row: int | None = None
           dup_count = 0
           _, name_fg, info_fg = QUEUE_STATUS_STYLE["pending"]
 
-          for p, disp, info_str, det_fps, frame_durs, meta_raw in results:
+          for (
+              p,
+              disp,
+              info_str,
+              det_fps,
+              frame_durs,
+              meta_raw,
+              media_extra,
+          ) in results:
             try:
               resolved = p.resolve()
             except OSError:
@@ -5647,6 +11597,7 @@ class WebPConverterApp:
                   meta_raw[2],
                   frame_durs,
                   lang=self.language,
+                  media_extra=media_extra,
               )
 
             self._next_queue_item_id += 1
@@ -5659,9 +11610,10 @@ class WebPConverterApp:
             self.queue_detected_fps.append(det_fps)
             self.queue_frame_durations.append(frame_durs)
             self.queue_meta_raw.append(meta_raw)
+            self.queue_media_extra.append(media_extra)
             self.queue_statuses.append("pending")
 
-            row_name = new_idx * 2
+            row_name = len(self._lb_rows)
             row_info = row_name + 1
             if first_added_row is None:
               first_added_row = row_name
@@ -5670,9 +11622,14 @@ class WebPConverterApp:
             self.queue_listbox.insert("end", f"  {info_str}")
             self.queue_listbox.itemconfig(row_name, fg=name_fg, bg=bg)
             self.queue_listbox.itemconfig(row_info, fg=info_fg, bg=bg)
+            self._lb_rows.append(("file_name", new_idx))
+            self._lb_rows.append(("file_info", new_idx))
+            self._file_to_lb_rows.append((row_name, row_info))
 
             added_tasks.append((item_id, p, det_fps, frame_durs))
-            added_meta_info.append((item_id, meta_raw, frame_durs, info_str))
+            added_meta_info.append(
+                (item_id, meta_raw, frame_durs, info_str, media_extra)
+            )
 
           if added_tasks and not self.is_running:
             if not had_existing_files:
@@ -5721,13 +11678,23 @@ class WebPConverterApp:
             )
             if can_attach:
               self._batch_tasks.extend(added_tasks)
+              for _iid, _p, _fps, _durs in added_tasks:
+                self._batch_source_paths.add(_norm_path_key(_p))
               self._batch_total += len(added_tasks)
               new_total = self._batch_total
               scale_for_batch = self._batch_scale_pct
+              target_res_for_batch = self._batch_target_res
+              keep_aspect_for_batch = self._batch_keep_aspect
               fallback_work = self._batch_default_item_work
-              for iid, m_raw, f_durs, i_str in added_meta_info:
+              for iid, m_raw, f_durs, i_str, m_extra in added_meta_info:
                 w_est = estimate_webp_pixel_work(
-                    m_raw, f_durs, info_text=i_str, scale_pct=scale_for_batch
+                    m_raw,
+                    f_durs,
+                    info_text=i_str,
+                    scale_pct=scale_for_batch,
+                    media_extra=m_extra,
+                    target_res=target_res_for_batch,
+                    keep_aspect=keep_aspect_for_batch,
                 )
                 self._batch_item_weights[iid] = (
                     w_est if w_est is not None else fallback_work
@@ -5779,7 +11746,7 @@ class WebPConverterApp:
         except tk.TclError:
           pass
 
-      self.root.after(0, _apply)
+      self._safe_ui_after(0, _apply)
 
     threading.Thread(target=_worker, daemon=True).start()
 
@@ -5813,12 +11780,12 @@ class WebPConverterApp:
       return
 
     target_path = Path(path_str)
-    if target_path.is_file() and target_path.suffix.lower() == ".webp":
+    if is_supported_media_file(target_path):
       self.queue_frame.configure(text=self.t("frame_queue_reading"))
 
       def _single_worker():
-        info_str, det_fps, frame_durs, meta_raw = read_webp_metadata(
-            target_path, lang=self.language
+        info_str, det_fps, frame_durs, meta_raw, media_extra = (
+            read_media_metadata(target_path, lang=self.language)
         )
 
         def _apply():
@@ -5830,9 +11797,10 @@ class WebPConverterApp:
                 [det_fps],
                 [frame_durs],
                 [meta_raw],
+                [media_extra],
             )
 
-        self.root.after(0, _apply)
+        self._safe_ui_after(0, _apply)
 
       threading.Thread(target=_single_worker, daemon=True).start()
       return
@@ -5851,15 +11819,26 @@ class WebPConverterApp:
       fps_list: list[float | None] = []
       dur_list: list[list[int]] = []
       meta_list: list[tuple[int | None, int | None, int] | None] = []
+      extra_list: list[dict | None] = []
       try:
-        for p in target_path.rglob("*.webp"):
+        pairs: list[tuple[Path, str]] = []
+        for p in iter_supported_media_in_dir(target_path):
           if current_token != self._scan_token:
             return
-          webp_files.append(p)
           try:
-            items.append(str(p.relative_to(target_path)))
+            rel = str(p.relative_to(target_path))
           except ValueError:
-            items.append(p.name)
+            rel = p.name
+          pairs.append((p, rel))
+
+        pairs.sort(
+            key=lambda item: (
+                _LogicalPathKey(item[1]),
+                _LogicalPathKey(item[0]),
+            )
+        )
+        webp_files = [p for p, _ in pairs]
+        items = [rel for _, rel in pairs]
 
         meta_batch = self._read_metadata_batch(
             webp_files, lang=cur_lang, cancel_token=current_token
@@ -5870,6 +11849,7 @@ class WebPConverterApp:
         fps_list = [m[1] for m in meta_batch]
         dur_list = [m[2] for m in meta_batch]
         meta_list = [m[3] for m in meta_batch]
+        extra_list = [m[4] for m in meta_batch]
       except Exception:
         webp_files = []
         items = []
@@ -5877,14 +11857,21 @@ class WebPConverterApp:
         fps_list = []
         dur_list = []
         meta_list = []
+        extra_list = []
 
       def _apply():
         if current_token == self._scan_token and not self.is_running:
           self._set_queue_data(
-              webp_files, items, infos, fps_list, dur_list, meta_list
+              webp_files,
+              items,
+              infos,
+              fps_list,
+              dur_list,
+              meta_list,
+              extra_list,
           )
 
-      self.root.after(0, _apply)
+      self._safe_ui_after(0, _apply)
 
     threading.Thread(target=_worker, daemon=True).start()
 
@@ -5897,11 +11884,14 @@ class WebPConverterApp:
       frame_durations_items: list[list[int]] | None = None,
       meta_raw_items: list[tuple[int | None, int | None, int] | None]
       | None = None,
+      media_extra_items: list[dict | None] | None = None,
   ):
     if frame_durations_items is None:
       frame_durations_items = [[] for _ in files]
     if meta_raw_items is None:
       meta_raw_items = [None for _ in files]
+    if media_extra_items is None:
+      media_extra_items = [None for _ in files]
 
     def _update():
       try:
@@ -5920,9 +11910,10 @@ class WebPConverterApp:
         for i, info in enumerate(info_items):
           mr = meta_raw_items[i] if i < len(meta_raw_items) else None
           fd = frame_durations_items[i] if i < len(frame_durations_items) else []
+          me = media_extra_items[i] if i < len(media_extra_items) else None
           if mr is not None:
             new_info, _ = format_webp_info_line(
-                mr[0], mr[1], mr[2], fd, lang=self.language
+                mr[0], mr[1], mr[2], fd, lang=self.language, media_extra=me
             )
             formatted_infos.append(new_info)
           else:
@@ -5931,22 +11922,30 @@ class WebPConverterApp:
         self.queue_detected_fps = list(detected_fps_items)
         self.queue_frame_durations = [list(d) for d in frame_durations_items]
         self.queue_meta_raw = list(meta_raw_items)
+        self.queue_media_extra = list(media_extra_items)
         self.queue_statuses = ["pending"] * len(files)
+        self.merge_groups = {}
 
         self._syncing_listbox_sel = True
         try:
           self.queue_listbox.delete(0, "end")
+          self._lb_rows = []
+          self._file_to_lb_rows = []
+          self._merge_to_lb_rows = {}
           _, name_fg, info_fg = QUEUE_STATUS_STYLE["pending"]
           for idx, (name, info) in enumerate(
               zip(self.queue_display_names, self.queue_info_texts)
           ):
-            row_name = idx * 2
+            row_name = len(self._lb_rows)
             row_info = row_name + 1
             bg = QUEUE_ROW_BG[idx % 2]
             self.queue_listbox.insert("end", name)
             self.queue_listbox.insert("end", f"  {info}")
             self.queue_listbox.itemconfig(row_name, fg=name_fg, bg=bg)
             self.queue_listbox.itemconfig(row_info, fg=info_fg, bg=bg)
+            self._lb_rows.append(("file_name", idx))
+            self._lb_rows.append(("file_info", idx))
+            self._file_to_lb_rows.append((row_name, row_info))
           self._prev_lb_sel = set()
           self._selection_anchor_file_idx = None
         finally:
@@ -5954,6 +11953,7 @@ class WebPConverterApp:
 
         self._update_queue_header()
         self._update_queue_toolbar_states()
+        self._redraw_merge_brackets()
       except tk.TclError:
         pass
 
@@ -5999,7 +11999,9 @@ class WebPConverterApp:
       return bar
 
     bar = InlineQueueProgressBar(
-        self.queue_listbox, font_family=self.ui_font_family
+        self.queue_listbox,
+        font_family=self.ui_font_family,
+        init_text=self.t("prog_initializing"),
     )
     bar.bind(
         "<Button-1>",
@@ -6056,8 +12058,42 @@ class WebPConverterApp:
       self._item_live_progress.pop(item_id, None)
       self._dirty_progress_ids.discard(item_id)
 
+  def _cancel_inline_anim_timer(self):
+    if self._inline_anim_after_id is not None:
+      try:
+        self.root.after_cancel(self._inline_anim_after_id)
+      except tk.TclError:
+        pass
+      self._inline_anim_after_id = None
+
+  def _ensure_inline_anim_timer(self):
+    if self._inline_anim_after_id is not None:
+      return
+    try:
+      self._inline_anim_after_id = self.root.after(80, self._tick_inline_anim)
+    except tk.TclError:
+      self._inline_anim_after_id = None
+
+  def _tick_inline_anim(self):
+    self._inline_anim_after_id = None
+    any_init = False
+    for bar in list(self._inline_progress_bars.values()):
+      try:
+        if bar.advance_init_animation():
+          any_init = True
+      except tk.TclError:
+        pass
+    if any_init and self.is_running:
+      try:
+        self._inline_anim_after_id = self.root.after(
+            80, self._tick_inline_anim
+        )
+      except tk.TclError:
+        self._inline_anim_after_id = None
+
   def _clear_all_inline_progress_bars(self):
     """主執行緒限定：移除所有清單內嵌進度條"""
+    self._cancel_inline_anim_timer()
     for bar in list(self._inline_progress_bars.values()):
       try:
         bar.destroy()
@@ -6089,7 +12125,11 @@ class WebPConverterApp:
           stale_ids.append(item_id)
           continue
 
-        row_info = idx * 2 + 1
+        f_rows = self._get_file_lb_rows(idx)
+        if f_rows is None:
+          bar.place_forget()
+          continue
+        row_info = f_rows[1]
         if row_info >= total_rows or lb_w <= 24 or lb_h <= 10:
           bar.place_forget()
           continue
@@ -6099,15 +12139,22 @@ class WebPConverterApp:
           bar.place_forget()
           continue
 
+        ix0, _iy0, ix1, _iy1, iw, _ = self._get_listbox_inner_rect()
         bar_h = max(13, bbox[3] - 2)
-        bar_w = max(48, lb_w - 8)
-        bar.place(x=4, y=bbox[1] + 1, width=bar_w, height=bar_h)
+        right_pad = 12 if self.merge_groups else 6
+        bar_w = max(48, iw - right_pad)
+        bar.place(
+            x=ix0 + 2,
+            y=bbox[1] + 1,
+            width=bar_w,
+            height=bar_h,
+            bordermode="outside",
+        )
 
       for iid in stale_ids:
         self._remove_inline_progress_bar(iid)
 
-      if self._drag_active:
-        self._drop_indicator.lift()
+      self._raise_all_merge_overlays()
     except tk.TclError:
       pass
 
@@ -6126,9 +12173,10 @@ class WebPConverterApp:
       self._hide_queue_hover_tip()
     self._last_queue_yscroll = cur_yscroll
     self._sync_inline_progress_overlays()
+    self._redraw_merge_brackets()
 
   def _get_batch_active_elapsed_locked(self, now: float) -> float:
-    """呼叫端須持有 _batch_lock：計算扣除暫停時間後的實際轉檔經過秒數"""
+    """呼叫端須持有 _batch_lock：計算扣除暫停時間後的實際編碼經過秒數（供 ETA 速率估算）"""
     if self._batch_start_ts is None:
       return 0.0
     paused = self._batch_paused_total_sec
@@ -6136,14 +12184,23 @@ class WebPConverterApp:
       paused += max(0.0, now - max(self._batch_start_ts, self._batch_pause_started_ts))
     return max(0.0, (now - self._batch_start_ts) - paused)
 
+  def _get_batch_wall_elapsed_locked(self, now: float) -> float:
+    """呼叫端須持有 _batch_lock：計算自點擊開始起扣除暫停時間後的整批實際總耗時"""
+    if self._batch_wall_start_ts is None:
+      return 0.0
+    paused = self._batch_wall_paused_sec
+    if self._batch_pause_started_ts is not None:
+      paused += max(
+          0.0, now - max(self._batch_wall_start_ts, self._batch_pause_started_ts)
+      )
+    return max(0.0, (now - self._batch_wall_start_ts) - paused)
+
   def _set_item_actual_work(self, item_id: int, actual_work: float):
     """背景工作執行緒呼叫：開啟檔案得知實際解析度與總幀數後，校準該檔像素工作量權重"""
     actual_w = max(1.0, float(actual_work))
     with self._batch_lock:
       if not self._batch_active:
         return
-      if self._batch_start_ts is None:
-        self._batch_start_ts = time.monotonic()
       self._batch_item_weights[item_id] = actual_w
       self._batch_active_done_work.setdefault(item_id, 0.0)
 
@@ -6194,7 +12251,7 @@ class WebPConverterApp:
 
     if force_eta or (now - self._batch_last_eta_ts) >= 0.5:
       self._batch_last_eta_ts = now
-      if active_elapsed < 1.5 or done_work <= 0.0:
+      if active_elapsed < 1.0 or done_work <= 0.0:
         self._batch_last_eta_sec = None
       else:
         cum_rate = done_work / active_elapsed
@@ -6226,20 +12283,43 @@ class WebPConverterApp:
     self._overall_progress_active = bool(active)
     try:
       if active:
-        disp_pct = min(99, int(self._overall_progress_pct))
-        lbl = self.t("prog_eta_fmt", pct=disp_pct, eta=format_eta(eta_sec))
+        if self._overall_progress_pct <= 0.0:
+          lbl = self.t("prog_initializing")
+        else:
+          if self._overall_progress_pct < 1.0:
+            pct_str = f"{max(0.1, self._overall_progress_pct):.1f}"
+          else:
+            pct_str = str(min(99, int(self._overall_progress_pct)))
+          lbl = self.t("prog_eta_fmt", pct=pct_str, eta=format_eta(eta_sec))
         self.progress.set_progress(self._overall_progress_pct, lbl)
       else:
         self.progress.set_progress(self._overall_progress_pct, None)
     except tk.TclError:
       pass
 
-  def _finish_overall_progress_ui(self, completed: bool):
-    """主執行緒限定：批次結束或中斷時停止定時更新並收斂整體進度條顯示"""
+  def _finish_overall_progress_ui(
+      self, completed: bool, elapsed_sec: float | None = None
+  ):
+    """主執行緒限定：批次結束或中斷時停止定時更新並收斂整體進度條顯示（完成時附帶總耗時）"""
     self._cancel_eta_tick()
     if completed:
-      self._apply_overall_progress_ui(100.0, None, active=False)
+      self._overall_progress_pct = 100.0
+      self._overall_progress_active = False
+      if elapsed_sec is not None:
+        self._batch_last_elapsed_sec = max(0.0, float(elapsed_sec))
+        lbl = self.t(
+            "prog_done_elapsed_fmt",
+            elapsed=format_elapsed(self._batch_last_elapsed_sec),
+        )
+        try:
+          self.progress.set_progress(100.0, lbl)
+        except tk.TclError:
+          pass
+      else:
+        self._batch_last_elapsed_sec = None
+        self._apply_overall_progress_ui(100.0, None, active=False)
     else:
+      self._batch_last_elapsed_sec = None
       self._apply_overall_progress_ui(
           self._overall_progress_pct, None, active=False
       )
@@ -6275,7 +12355,7 @@ class WebPConverterApp:
   def _report_item_progress(
       self,
       item_id: int,
-      percent: int | None = None,
+      percent: float | int | None = None,
       fps_val: float | None = None,
       completed_work: float | None = None,
   ):
@@ -6287,12 +12367,18 @@ class WebPConverterApp:
         clamped_w = max(
             0.0, min(self._batch_item_weights[item_id], float(completed_work))
         )
+        if clamped_w > 0.0 and self._batch_start_ts is None:
+          self._batch_start_ts = time.monotonic()
         if clamped_w != self._batch_active_done_work.get(item_id):
           self._batch_active_done_work[item_id] = clamped_w
           work_changed = True
 
-      cur_pct, cur_fps = self._item_live_progress.get(item_id, (0, None))
-      new_pct = cur_pct if percent is None else max(0, min(100, int(percent)))
+      cur_pct, cur_fps = self._item_live_progress.get(item_id, (-1.0, None))
+      new_pct = (
+          cur_pct
+          if percent is None
+          else max(-1.0, min(100.0, float(percent)))
+      )
       new_fps = cur_fps if fps_val is None else float(fps_val)
       if (
           not work_changed
@@ -6307,9 +12393,7 @@ class WebPConverterApp:
         schedule = True
 
     if schedule:
-      try:
-        self.root.after(50, self._flush_queue_progress_ui)
-      except tk.TclError:
+      if self._safe_ui_after(50, self._flush_queue_progress_ui) is None:
         with self._batch_lock:
           self._progress_flush_scheduled = False
 
@@ -6359,8 +12443,10 @@ class WebPConverterApp:
     try:
       if not (0 <= idx < len(self.queue_files)):
         return
-      row_name = idx * 2
-      row_info = row_name + 1
+      f_rows = self._get_file_lb_rows(idx)
+      if f_rows is None:
+        return
+      row_name, row_info = f_rows
       if row_info >= self.queue_listbox.size():
         return
 
@@ -6409,9 +12495,13 @@ class WebPConverterApp:
 
       if status == "processing":
         with self._batch_lock:
-          pct, fps_val = self._item_live_progress.setdefault(item_id, (0, None))
+          pct, fps_val = self._item_live_progress.setdefault(
+              item_id, (-1.0, None)
+          )
         bar = self._ensure_inline_progress_bar(item_id)
-        bar.set_progress(pct, fps_val)
+        bar.set_progress(pct, fps_val, init_text=self.t("prog_initializing"))
+        if pct < 0.0:
+          self._ensure_inline_anim_timer()
       else:
         self._remove_inline_progress_bar(item_id)
 
@@ -6419,6 +12509,8 @@ class WebPConverterApp:
       self._update_queue_header()
       self._update_remove_btn_state()
       self._update_clear_done_btn_state()
+      if self.merge_groups:
+        self._redraw_merge_brackets()
     except tk.TclError:
       pass
 
@@ -6430,7 +12522,7 @@ class WebPConverterApp:
       if idx is not None:
         self._apply_queue_item_status(idx, status, scroll_to)
 
-    self.root.after(0, _apply)
+    self._safe_ui_after(0, _apply)
 
   # ================= 即時單幀預覽控制（單槽覆寫、專用背景縮放執行緒） =================
   def _set_preview_info(self, text: str):
@@ -6533,14 +12625,6 @@ class WebPConverterApp:
           exact_target,
       )
       self._preview_prep_cond.notify()
-
-  def _push_conversion_fps(self, fps_val: float):
-    """背景執行緒呼叫：更新轉檔中即時處理速度標籤（多檔並行時顯示總合處理張數/秒）"""
-    with self.preview_lock:
-      if self._preview_mode != "conversion" and self._preview_owner_item_id is None:
-        return
-      self._latest_conv_fps_val = fps_val
-      self._latest_conv_fps_label = format_proc_fps(fps_val, self.language)
 
   def _try_claim_preview(
       self, item_id: int, filename: str, output_size: tuple[int, int]
@@ -6775,13 +12859,21 @@ class WebPConverterApp:
         ) = self.current_frame_entry
         exact = self.exact_preview_size
         upscale = self.upscale_preview
+        eff_exact_target = (
+            self.preview_target_size
+            if (
+                self._preview_mode == "selection"
+                and self.preview_target_size is not None
+            )
+            else exact_target
+        )
         tw, th = compute_preview_display_size(
             src_size[0],
             src_size[1],
             w,
             h,
             exact,
-            exact_target,
+            eff_exact_target,
             upscale,
         )
 
@@ -6810,7 +12902,7 @@ class WebPConverterApp:
               src_size[0],
               src_size[1],
               exact=exact,
-              exact_target=exact_target,
+              exact_target=eff_exact_target,
               upscale=upscale,
               fast=fast,
           )
@@ -6987,6 +13079,7 @@ class WebPConverterApp:
     with self._sel_preview_lock:
       self._sel_preview_playlist = []
       self._sel_preview_current_id = None
+      self._sel_preview_cond.notify_all()
 
     with self.preview_lock:
       self._preview_session_id += 1
@@ -7021,7 +13114,7 @@ class WebPConverterApp:
       self._redraw_canvas(force=True)
       self._tick_preview()
 
-    self.root.after(0, _init)
+    self._safe_ui_after(0, _init)
     return session_id
 
   def stop_preview(self):
@@ -7052,7 +13145,7 @@ class WebPConverterApp:
       self._set_preview_status("preview_idle")
       self._redraw_canvas(force=True)
 
-    self.root.after(0, _clear)
+    self._safe_ui_after(0, _clear)
 
   def _stop_selection_preview(self, clear_canvas: bool = True):
     """主執行緒呼叫：結束清單選取項目的待機動畫預覽"""
@@ -7061,6 +13154,7 @@ class WebPConverterApp:
     with self._sel_preview_lock:
       self._sel_preview_playlist = []
       self._sel_preview_current_id = None
+      self._sel_preview_cond.notify_all()
 
     if self._preview_mode != "selection":
       return
@@ -7082,6 +13176,7 @@ class WebPConverterApp:
     self._last_display_img_size = None
     self.preview_filename = ""
     self.preview_target_size = None
+    self._sel_preview_src_size = None
     self.last_resized_size = None
     self._set_preview_status("preview_idle")
     if clear_canvas:
@@ -7105,12 +13200,8 @@ class WebPConverterApp:
     ):
       return
 
-    try:
-      fallback_fps = int(self.fps_var.get().strip())
-      if fallback_fps <= 0:
-        fallback_fps = int(self.saved_fps)
-    except ValueError:
-      fallback_fps = int(self.saved_fps)
+    fallback_fps = self._get_effective_output_fps()
+    auto_fps = bool(self.auto_fps_var.get())
 
     playlist: list[tuple[int, Path, str, list[int], float | None]] = [
         (
@@ -7130,8 +13221,16 @@ class WebPConverterApp:
       with self._sel_preview_lock:
         cur_id = self._sel_preview_current_id
         if cur_id is not None and cur_id in playlist_ids:
+          speed_changed = (
+              fallback_fps != self._sel_preview_fallback_fps
+              or auto_fps != self._sel_preview_auto_fps
+          )
           self._sel_preview_playlist = playlist
           self._sel_preview_fallback_fps = fallback_fps
+          self._sel_preview_auto_fps = auto_fps
+          if speed_changed:
+            self._sel_preview_speed_ver += 1
+            self._sel_preview_cond.notify_all()
           pos = playlist_ids.index(cur_id) + 1
           cur_disp = playlist[pos - 1][2]
           new_title = (
@@ -7157,6 +13256,8 @@ class WebPConverterApp:
       self._sel_preview_playlist = playlist
       self._sel_preview_current_id = playlist[0][0]
       self._sel_preview_fallback_fps = fallback_fps
+      self._sel_preview_auto_fps = auto_fps
+      self._sel_preview_cond.notify_all()
 
     with self.preview_lock:
       self._preview_session_id += 1
@@ -7178,7 +13279,9 @@ class WebPConverterApp:
     self.preview_fps_label = self.t("preview_short")
     self._preview_fps_is_static = False
     self._preview_fps_is_loading_short = True
+    self._preview_fps_spec = None
     self.preview_target_size = None
+    self._sel_preview_src_size = None
     self.current_frame_entry = None
     self.current_photo = None
     self._displayed_frame_id = None
@@ -7197,24 +13300,33 @@ class WebPConverterApp:
     ).start()
 
   def _sleep_selection_preview(
-      self, seconds: float, token: int
+      self,
+      seconds: float,
+      token: int,
+      expected_speed_ver: int | None = None,
   ) -> bool:
-    """可快速中斷的預覽等待；回傳 True 代表仍有效，False 代表已被取消"""
+    """可即時喚醒的待機預覽等待；回傳 True 代表仍有效（含速度設定異動喚醒），False 代表已取消"""
     deadline = time.monotonic() + seconds
-    while True:
-      if token != self._sel_preview_token or self.is_running:
-        return False
-      rem = deadline - time.monotonic()
-      if rem <= 0:
-        return True
-      time.sleep(min(0.025, rem))
+    with self._sel_preview_lock:
+      while True:
+        if token != self._sel_preview_token or self.is_running:
+          return False
+        if (
+            expected_speed_ver is not None
+            and self._sel_preview_speed_ver != expected_speed_ver
+        ):
+          return True
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+          return True
+        self._sel_preview_cond.wait(timeout=min(0.025, rem))
 
   def _selection_preview_worker(
       self,
       token: int,
       session_id: int,
   ):
-    """背景依序播放清單中單選或多選的 WebP 動畫（支援播放中熱增減選取不重置當前播放）"""
+    """背景依序播放清單中單選或多選的 WebP 動畫（依輸出 FPS / 和來源一樣即時同步，上限 PREVIEW_MAX_FPS）"""
     last_played_id: int | None = None
     consecutive_failures = 0
 
@@ -7222,6 +13334,8 @@ class WebPConverterApp:
       with self._sel_preview_lock:
         pl = list(self._sel_preview_playlist)
         fallback_fps = self._sel_preview_fallback_fps
+        auto_fps = self._sel_preview_auto_fps
+        speed_ver = self._sel_preview_speed_ver
         if not pl:
           self._sel_preview_current_id = None
           return
@@ -7239,7 +13353,6 @@ class WebPConverterApp:
         self._sel_preview_current_id = iid
 
       last_played_id = iid
-      fallback_ms = max(16, int(round(1000.0 / max(1, fallback_fps))))
 
       while not self.enable_preview:
         if not self._sleep_selection_preview(0.05, token):
@@ -7259,56 +13372,34 @@ class WebPConverterApp:
             self.current_frame_entry = None
             self._redraw_canvas(force=True)
 
-          self.root.after(0, _show_missing)
+          self._safe_ui_after(0, _show_missing)
           return
         continue
 
       try:
-        with Image.open(webp_path) as img:
-          n_frames = max(1, getattr(img, "n_frames", 1))
-          out_w = (img.width // 2) * 2
-          out_h = (img.height // 2) * 2
-          if self.scale_pct != 100:
-            sf = self.scale_pct / 100.0
-            out_w = max(2, (int(round(out_w * sf)) // 2) * 2)
-            out_h = max(2, (int(round(out_h * sf)) // 2) * 2)
-
-          # 直接依據預讀入的資訊決定每幀播放延遲與標籤
-          frame_delays_ms: list[int] = []
-          default_ms = fallback_ms
-          is_static_item = n_frames <= 1
-          if is_static_item:
-            fps_label = self.t("meta_static")
-          elif pre_durs:
-            analysis = analyze_vfr_durations(
-                pre_durs, total_frames=n_frames
-            )
-            if analysis["use_vfr"]:
-              frame_delays_ms = analysis["durations"]
-              default_ms = analysis["avg_ms"]
-              avg_str = format_fps(analysis["avg_fps"])
-              fps_label = (
-                  f"VFR ~{avg_str} FPS"
-                  if analysis["is_variable"]
-                  else f"~{avg_str} FPS"
-              )
-            else:
-              default_ms = fallback_ms
-              fps_label = f"{fallback_fps} FPS"
-          elif pre_fps is not None and pre_fps > 0:
-            default_ms = max(10, int(round(1000.0 / pre_fps)))
-            fps_label = f"~{format_fps(pre_fps)} FPS"
+        def _apply_fps_label_ui(t_snap: dict):
+          if token != self._sel_preview_token or self.is_running:
+            return
+          is_st = t_snap["is_static"]
+          self._preview_fps_is_static = is_st
+          self._preview_fps_is_loading_short = False
+          if is_st:
+            self._preview_fps_spec = None
+            self.preview_fps_label = self.t("meta_static")
           else:
-            default_ms = fallback_ms
-            fps_label = f"{fallback_fps} FPS"
+            base_lbl = t_snap["base_fps_label"]
+            is_cap = t_snap["is_capped"]
+            cap_val = t_snap["cap_fps"]
+            self._preview_fps_spec = (base_lbl, is_cap, cap_val)
+            self.preview_fps_label = (
+                self.t("preview_fps_capped", fps=base_lbl, cap=cap_val)
+                if is_cap
+                else base_lbl
+            )
+          self._refresh_preview_info_label()
 
-          def _update_item_meta(
-              item_id=iid,
-              d_name=disp_name,
-              f_lbl=fps_label,
-              is_st=is_static_item,
-              sz=(out_w, out_h),
-          ):
+        def _post_item_meta(item_id, d_name, t_snap, src_sz):
+          def _update_item_meta():
             if token != self._sel_preview_token or self.is_running:
               return
             with self._sel_preview_lock:
@@ -7321,16 +13412,289 @@ class WebPConverterApp:
             self.preview_filename = (
                 f"[{pos_now}/{tot_now}] {d_name}" if tot_now > 1 else d_name
             )
-            self._preview_fps_is_static = is_st
-            self._preview_fps_is_loading_short = False
-            self.preview_fps_label = (
-                self.t("meta_static") if is_st else f_lbl
+            self._sel_preview_src_size = src_sz
+            self.preview_target_size = compute_output_dimensions(
+                src_sz[0],
+                src_sz[1],
+                scale_pct=self.scale_pct,
+                target_res=(self.saved_target_res if self.use_target_res else None),
+                keep_aspect=self.target_res_keep_aspect,
             )
-            self.preview_target_size = sz
             self._adjust_window_size_for_preview()
-            self._refresh_preview_info_label()
+            _apply_fps_label_ui(t_snap)
 
-          self.root.after(0, _update_item_meta)
+          self._safe_ui_after(0, _update_item_meta)
+
+        if is_video_media_path(webp_path):
+          with av.open(str(webp_path), mode="r") as v_in:
+            if not v_in.streams.video:
+              raise RuntimeError("No video stream")
+            vs = v_in.streams.video[0]
+            try:
+              vs.thread_type = "AUTO"
+            except Exception:
+              pass
+            vw = int(getattr(vs, "width", 0) or getattr(vs.codec_context, "width", 0) or 2)
+            vh = int(getattr(vs, "height", 0) or getattr(vs.codec_context, "height", 0) or 2)
+            out_w, out_h = compute_output_dimensions(
+                vw,
+                vh,
+                scale_pct=self.scale_pct,
+                target_res=(self.saved_target_res if self.use_target_res else None),
+                keep_aspect=self.target_res_keep_aspect,
+            )
+
+            v_rate = _extract_video_stream_rate(vs, container=v_in)
+            eff_pre_fps = float(v_rate) if v_rate is not None else pre_fps
+            dur_s = None
+            if getattr(vs, "duration", None) and getattr(vs, "time_base", None):
+              try:
+                dv = float(vs.duration * vs.time_base)
+                if dv > 0:
+                  dur_s = dv
+              except Exception:
+                pass
+            if dur_s is None and getattr(v_in, "duration", None):
+              try:
+                dv = float(v_in.duration) / 1_000_000.0
+                if dv > 0:
+                  dur_s = dv
+              except Exception:
+                pass
+            hdr_f = int(getattr(vs, "frames", 0) or 0)
+            if hdr_f > 0:
+              est_n = hdr_f
+            elif dur_s is not None and eff_pre_fps:
+              est_n = max(2, int(round(dur_s * eff_pre_fps)))
+            else:
+              est_n = 2
+
+            timing = resolve_standby_preview_timing(
+                n_frames=max(2, est_n),
+                auto_source_fps=auto_fps,
+                output_fps=fallback_fps,
+                pre_durs=[],
+                pre_fps=eff_pre_fps,
+                max_fps=PREVIEW_MAX_FPS,
+                lang=self.language,
+            )
+            _post_item_meta(iid, disp_name, timing, (vw, vh))
+
+            v_tb = vs.time_base or Fraction(1, 90000)
+            origin_pts_sec: float | None = None
+            last_rel_sec: float | None = None
+            play_origin_wall: float | None = None
+            play_origin_rel: float = 0.0
+            next_cfr_slot: int = 0
+            next_cap_slot: int = 0
+            last_pushed_wall: float = 0.0
+            pushed_any = False
+            pts_inferred_fps = False
+
+            def _sync_video_speed(cur_rel: float | None) -> bool:
+              nonlocal speed_ver, auto_fps, fallback_fps, timing
+              nonlocal play_origin_wall, play_origin_rel, next_cfr_slot, next_cap_slot
+              with self._sel_preview_lock:
+                cur_ver = self._sel_preview_speed_ver
+                if cur_ver == speed_ver:
+                  return False
+                speed_ver = cur_ver
+                auto_fps = self._sel_preview_auto_fps
+                fallback_fps = self._sel_preview_fallback_fps
+              timing = resolve_standby_preview_timing(
+                  n_frames=max(2, est_n),
+                  auto_source_fps=auto_fps,
+                  output_fps=fallback_fps,
+                  pre_durs=[],
+                  pre_fps=eff_pre_fps,
+                  max_fps=PREVIEW_MAX_FPS,
+                  lang=self.language,
+              )
+              self._safe_ui_after(0, lambda ts=timing: _apply_fps_label_ui(ts))
+              if cur_rel is not None and play_origin_wall is not None:
+                play_origin_wall = time.monotonic()
+                play_origin_rel = cur_rel
+                next_cfr_slot = int(
+                    (cur_rel + 1e-6) / max(1e-6, timing["default_delay_sec"])
+                )
+                next_cap_slot = int(
+                    (cur_rel + 1e-6) * float(PREVIEW_MAX_FPS)
+                )
+              return True
+
+            for frame_idx, vfrm in enumerate(v_in.decode(vs), start=1):
+              if token != self._sel_preview_token or self.is_running:
+                return
+              if not self.enable_preview:
+                while not self.enable_preview:
+                  if not self._sleep_selection_preview(0.05, token):
+                    return
+                play_origin_wall = None
+
+              ftb = getattr(vfrm, "time_base", None) or v_tb
+              raw_sec = (
+                  float(vfrm.pts * ftb)
+                  if (getattr(vfrm, "pts", None) is not None and ftb is not None)
+                  else None
+              )
+              if raw_sec is not None:
+                if origin_pts_sec is None:
+                  origin_pts_sec = raw_sec
+                rel_sec = max(0.0, raw_sec - origin_pts_sec)
+                # 若容器標頭缺少原生 FPS，依實際影格 PTS 間隔推算來源 FPS（避免誤落回輸入框 FPS）
+                if (
+                    eff_pre_fps is None
+                    and not pts_inferred_fps
+                    and last_rel_sec is not None
+                    and (rel_sec - last_rel_sec) > 0.001
+                ):
+                  inferred = 1.0 / (rel_sec - last_rel_sec)
+                  if 0.1 <= inferred <= 240.0:
+                    eff_pre_fps = float(fps_to_rate(inferred))
+                    pts_inferred_fps = True
+                    if dur_s is not None and hdr_f <= 0:
+                      est_n = max(est_n, int(round(dur_s * eff_pre_fps)))
+                    timing = resolve_standby_preview_timing(
+                        n_frames=max(2, est_n),
+                        auto_source_fps=auto_fps,
+                        output_fps=fallback_fps,
+                        pre_durs=[],
+                        pre_fps=eff_pre_fps,
+                        max_fps=PREVIEW_MAX_FPS,
+                        lang=self.language,
+                    )
+                    self._safe_ui_after(0, lambda ts=timing: _apply_fps_label_ui(ts))
+                last_rel_sec = rel_sec
+              else:
+                if last_rel_sec is None:
+                  rel_sec = 0.0
+                else:
+                  step_fb = (
+                      (1.0 / eff_pre_fps)
+                      if (eff_pre_fps is not None and eff_pre_fps > 0)
+                      else timing["default_delay_sec"]
+                  )
+                  rel_sec = last_rel_sec + step_fb
+                last_rel_sec = rel_sec
+
+              _sync_video_speed(rel_sec)
+
+              # 依「和來源一樣」或「指定輸出 FPS」決定是否顯示此影格及目標播放時間軸位置
+              if auto_fps:
+                if timing["is_capped"]:
+                  cap_step = 1.0 / float(PREVIEW_MAX_FPS)
+                  cap_slot = int((rel_sec + 1e-6) / cap_step)
+                  if pushed_any and cap_slot < next_cap_slot:
+                    continue
+                  next_cap_slot = cap_slot + 1
+                target_rel = rel_sec
+              else:
+                # 指定輸出 FPS 模式：比照實際影片轉檔時間軸抽幀／保速播放（不變速、不拖慢）
+                cfr_step = max(1e-6, timing["default_delay_sec"])
+                slot_idx = int((rel_sec + 1e-6) / cfr_step)
+                if pushed_any and slot_idx < next_cfr_slot:
+                  continue
+                target_rel = slot_idx * cfr_step
+                next_cfr_slot = slot_idx + 1
+
+              # 以連續牆鐘對齊目標時間（自動扣除解碼耗時，避免每幀疊加延遲）
+              if play_origin_wall is None:
+                play_origin_wall = time.monotonic()
+                play_origin_rel = target_rel
+              else:
+                while True:
+                  if token != self._sel_preview_token or self.is_running:
+                    return
+                  if _sync_video_speed(rel_sec):
+                    target_rel = rel_sec
+                    if not auto_fps:
+                      cfr_step = max(1e-6, timing["default_delay_sec"])
+                      next_cfr_slot = int((rel_sec + 1e-6) / cfr_step) + 1
+                    break
+                  now_m = time.monotonic()
+                  target_wall = play_origin_wall + (target_rel - play_origin_rel)
+                  rem = target_wall - now_m
+                  if rem <= 0.0:
+                    break
+                  if not self._sleep_selection_preview(
+                      min(rem, 0.25), token, expected_speed_ver=speed_ver
+                  ):
+                    return
+
+                # 若高解析度解碼落後牆鐘逾 50ms，跳過中間影格的 RGB 轉換以維持實時節奏
+                now_after = time.monotonic()
+                lag = now_after - (
+                    play_origin_wall + (target_rel - play_origin_rel)
+                )
+                if pushed_any and lag > 0.05:
+                  if (now_after - last_pushed_wall) < 0.10:
+                    continue
+                  play_origin_wall = now_after
+                  play_origin_rel = target_rel
+
+              if vfrm.width > PREVIEW_MAX_CACHE[0] or vfrm.height > PREVIEW_MAX_CACHE[1]:
+                sc = min(
+                    PREVIEW_MAX_CACHE[0] / vfrm.width,
+                    PREVIEW_MAX_CACHE[1] / vfrm.height,
+                )
+                pw = max(2, int(round(vfrm.width * sc)))
+                ph = max(2, int(round(vfrm.height * sc)))
+                rgb_frame = vfrm.reformat(
+                    width=pw, height=ph, format="rgb24"
+                ).to_image()
+              else:
+                rgb_frame = vfrm.to_image()
+              cur_out = compute_output_dimensions(
+                  vw,
+                  vh,
+                  scale_pct=self.scale_pct,
+                  target_res=(
+                      self.saved_target_res if self.use_target_res else None
+                  ),
+                  keep_aspect=self.target_res_keep_aspect,
+              )
+              self._push_preview_frame(
+                  rgb_frame,
+                  frame_idx,
+                  max(est_n, frame_idx),
+                  session_id,
+                  exact_target=cur_out,
+              )
+              last_pushed_wall = time.monotonic()
+              pushed_any = True
+              consecutive_failures = 0
+
+            # 尾幀停留一幀時間後再重播或切換至下一個檔案，避免尾幀瞬間閃過
+            if pushed_any and token == self._sel_preview_token and not self.is_running:
+              tail_dur = min(1.0, max(0.016, timing["default_delay_sec"]))
+              if not self._sleep_selection_preview(
+                  tail_dur, token, expected_speed_ver=speed_ver
+              ):
+                return
+          continue
+
+        with Image.open(webp_path) as img:
+          n_frames = max(1, getattr(img, "n_frames", 1))
+          out_w, out_h = compute_output_dimensions(
+              img.width,
+              img.height,
+              scale_pct=self.scale_pct,
+              target_res=(self.saved_target_res if self.use_target_res else None),
+              keep_aspect=self.target_res_keep_aspect,
+          )
+
+          timing = resolve_standby_preview_timing(
+              n_frames=n_frames,
+              auto_source_fps=auto_fps,
+              output_fps=fallback_fps,
+              pre_durs=pre_durs,
+              pre_fps=pre_fps,
+              max_fps=PREVIEW_MAX_FPS,
+              lang=self.language,
+          )
+          is_static_item = timing["is_static"]
+          src_img_sz = (img.width, img.height)
+          _post_item_meta(iid, disp_name, timing, src_img_sz)
           img.seek(0)
 
           for frame_idx, frame in enumerate(
@@ -7344,19 +13708,26 @@ class WebPConverterApp:
                 return
 
             t0 = time.monotonic()
-            rgb_frame = (
-                frame.copy() if frame.mode == "RGB" else frame.convert("RGB")
+            rgb_frame = _pil_frame_to_rgb(frame)
+            cur_out = compute_output_dimensions(
+                src_img_sz[0],
+                src_img_sz[1],
+                scale_pct=self.scale_pct,
+                target_res=(
+                    self.saved_target_res if self.use_target_res else None
+                ),
+                keep_aspect=self.target_res_keep_aspect,
             )
             self._push_preview_frame(
                 rgb_frame,
                 frame_idx,
                 n_frames,
                 session_id,
-                exact_target=(out_w, out_h),
+                exact_target=cur_out,
             )
             consecutive_failures = 0
 
-            if n_frames <= 1:
+            if is_static_item:
               # 靜態圖：單選時維持靜止不耗 CPU；若中途新增多選則依停留時間自動切往下一檔
               shown_at = time.monotonic()
               while token == self._sel_preview_token and not self.is_running:
@@ -7372,16 +13743,41 @@ class WebPConverterApp:
                   if not self._sleep_selection_preview(min(0.05, rem), token):
                     return
             else:
-              dur_ms = (
-                  frame_delays_ms[frame_idx - 1]
-                  if frame_idx - 1 < len(frame_delays_ms)
-                  else default_ms
-              )
-              dur_ms = max(10, int(dur_ms))
-              elapsed = time.monotonic() - t0
-              rem = (dur_ms / 1000.0) - elapsed
-              if rem > 0 and not self._sleep_selection_preview(rem, token):
-                return
+              while True:
+                if token != self._sel_preview_token or self.is_running:
+                  return
+                with self._sel_preview_lock:
+                  cur_ver = self._sel_preview_speed_ver
+                  if cur_ver != speed_ver:
+                    speed_ver = cur_ver
+                    auto_fps = self._sel_preview_auto_fps
+                    fallback_fps = self._sel_preview_fallback_fps
+                    timing = resolve_standby_preview_timing(
+                        n_frames=n_frames,
+                        auto_source_fps=auto_fps,
+                        output_fps=fallback_fps,
+                        pre_durs=pre_durs,
+                        pre_fps=pre_fps,
+                        max_fps=PREVIEW_MAX_FPS,
+                        lang=self.language,
+                    )
+                    self._safe_ui_after(
+                        0, lambda ts=timing: _apply_fps_label_ui(ts)
+                    )
+
+                delays_sec = timing["frame_delays_sec"]
+                dur_sec = (
+                    delays_sec[frame_idx - 1]
+                    if frame_idx - 1 < len(delays_sec)
+                    else timing["default_delay_sec"]
+                )
+                rem = dur_sec - (time.monotonic() - t0)
+                if rem <= 0:
+                  break
+                if not self._sleep_selection_preview(
+                    rem, token, expected_speed_ver=speed_ver
+                ):
+                  return
       except Exception:
         consecutive_failures += 1
         if consecutive_failures >= len(pl):
@@ -7396,7 +13792,7 @@ class WebPConverterApp:
             self.current_frame_entry = None
             self._redraw_canvas(force=True)
 
-          self.root.after(0, _show_error)
+          self._safe_ui_after(0, _show_error)
           return
         continue
 
@@ -7417,12 +13813,11 @@ class WebPConverterApp:
       self.preview_after_id = self.root.after(100, self._tick_preview)
       return
 
-    max_fps = (
-        CONV_PREVIEW_MAX_FPS
-        if self._preview_mode == "conversion"
-        else PREVIEW_MAX_FPS
-    )
-    interval_ms = max(16, int(round(1000.0 / max_fps)))
+    if self._preview_mode == "conversion":
+      interval_ms = max(16, int(round(1000.0 / CONV_PREVIEW_MAX_FPS)))
+    else:
+      # 待機預覽以略高於上限的頻率檢查新影格（無新幀時零重繪），避免 60 FPS 畫面節拍抖動
+      interval_ms = max(8, int(round(1000.0 / (PREVIEW_MAX_FPS * 1.5))))
 
     if self._preview_mode == "selection" or self.resume_event.is_set():
       latest_entry = None
@@ -7440,12 +13835,186 @@ class WebPConverterApp:
     self.preview_after_id = self.root.after(interval_ms, self._tick_preview)
 
   # ================= 基本控制 =================
+  def _refresh_selection_preview_output_size(self):
+    """待機預覽中切換比例或目標解析度時即時更新預覽目標輸出尺寸（不中斷播放）"""
+    if (
+        self.is_running
+        or not self.preview_active
+        or self._preview_mode != "selection"
+    ):
+      return
+    src_sz = self._sel_preview_src_size
+    if src_sz is None and self.current_frame_entry is not None:
+      src_sz = self.current_frame_entry[4]
+    if src_sz is None:
+      return
+    new_target = compute_output_dimensions(
+        src_sz[0],
+        src_sz[1],
+        scale_pct=self.scale_pct,
+        target_res=(self.saved_target_res if self.use_target_res else None),
+        keep_aspect=self.target_res_keep_aspect,
+    )
+    if new_target == self.preview_target_size:
+      return
+    self.preview_target_size = new_target
+    if self.current_frame_entry is not None:
+      e = self.current_frame_entry
+      self.current_frame_entry = (
+          e[0],
+          e[1],
+          e[2],
+          e[3],
+          e[4],
+          e[5],
+          e[6],
+          new_target,
+      )
+    if self.exact_preview_size and self.enable_preview:
+      self._cancel_resize_timers()
+      self._adjust_window_size_for_preview()
+      self._redraw_canvas(force=True)
+      if self._gdi_enabled and self._gdi_surface is not None:
+        self._gdi_surface.request_hq_repaint()
+
   def _on_scale_change(self, val: str):
     stepped = int(round(float(val) / 10)) * 10
     stepped = max(10, min(200, stepped))
     self.scale_pct = stepped
     if hasattr(self, "scale_label_var"):
       self.scale_label_var.set(f"{stepped}%")
+    self._update_merge_btn_state()
+    self._refresh_selection_preview_output_size()
+
+  def _update_size_controls_state(self):
+    """依轉檔狀態與單選模式同步切換比例滑桿與「維持原檔比例」的啟用／反灰狀態"""
+    if not hasattr(self, "rb_scale"):
+      return
+    try:
+      if self.is_running:
+        self.rb_scale.configure(state="disabled")
+        self.scale_slider.configure(state="disabled", fg="#9e9e9e")
+        self.lbl_scale_pct.configure(state="disabled")
+        for rb in self.target_res_radios.values():
+          rb.configure(state="disabled")
+        self.chk_keep_aspect.configure(state="disabled")
+        return
+
+      self.rb_scale.configure(state="normal")
+      for rb in self.target_res_radios.values():
+        rb.configure(state="normal")
+
+      use_res = self.size_mode_var.get() in TARGET_RESOLUTION_SPECS
+      if use_res:
+        self.scale_slider.configure(state="disabled", fg="#9e9e9e")
+        self.lbl_scale_pct.configure(state="disabled")
+        self.chk_keep_aspect.configure(state="normal")
+      else:
+        self.scale_slider.configure(
+            state="normal", fg=self._scale_default_fg
+        )
+        self.lbl_scale_pct.configure(state="normal")
+        self.chk_keep_aspect.configure(state="disabled")
+    except tk.TclError:
+      pass
+
+  def on_select_size_mode(self):
+    mode = self.size_mode_var.get()
+    if mode in TARGET_RESOLUTION_SPECS:
+      self.use_target_res = True
+      self.saved_target_res = mode
+    else:
+      self.use_target_res = False
+    self._update_size_controls_state()
+    self._update_merge_btn_state()
+    self._refresh_selection_preview_output_size()
+
+  def on_toggle_keep_aspect(self):
+    self.target_res_keep_aspect = bool(self.keep_aspect_var.get())
+    self._update_merge_btn_state()
+    self._refresh_selection_preview_output_size()
+
+  def _ensure_res_option_tip(self) -> tuple[tk.Toplevel, tk.Label]:
+    if self._res_tip_window is None or self._res_tip_label is None:
+      tip = tk.Toplevel(self.root)
+      tip.withdraw()
+      tip.overrideredirect(True)
+      try:
+        tip.wm_attributes("-topmost", True)
+      except tk.TclError:
+        pass
+      lbl = tk.Label(
+          tip,
+          text="",
+          bg="#ffffe1",
+          fg="#1a1a1a",
+          relief="solid",
+          bd=1,
+          padx=6,
+          pady=2,
+          font=self.ui_font,
+          justify="left",
+      )
+      lbl.pack()
+      self._res_tip_window = tip
+      self._res_tip_label = lbl
+    return self._res_tip_window, self._res_tip_label
+
+  def _position_res_option_tip(self, x_root: int, y_root: int):
+    tip = self._res_tip_window
+    if tip is None:
+      return
+    try:
+      tip_w, tip_h = self._res_tip_size
+      if tip_w <= 0 or tip_h <= 0:
+        tip_w = tip.winfo_reqwidth()
+        tip_h = tip.winfo_reqheight()
+      screen_w = self.root.winfo_screenwidth()
+      screen_h = self.root.winfo_screenheight()
+      tx, ty = compute_hover_tip_position(
+          x_root, y_root, tip_w, tip_h, screen_w, screen_h
+      )
+      tip.geometry(f"+{tx}+{ty}")
+    except tk.TclError:
+      pass
+
+  def _show_res_option_tip(self, text: str, event):
+    try:
+      tip, lbl = self._ensure_res_option_tip()
+      lbl.configure(text=text, font=self.ui_font)
+      tip.update_idletasks()
+      self._res_tip_size = (tip.winfo_reqwidth(), tip.winfo_reqheight())
+      self._position_res_option_tip(int(event.x_root), int(event.y_root))
+      tip.deiconify()
+      tip.lift()
+      self._res_tip_visible = True
+    except tk.TclError:
+      self._hide_res_option_tip()
+
+  def _move_res_option_tip(self, text: str, event):
+    if not self._res_tip_visible:
+      self._show_res_option_tip(text, event)
+      return
+    self._position_res_option_tip(int(event.x_root), int(event.y_root))
+
+  def _hide_res_option_tip(self):
+    if self._res_tip_visible:
+      self._res_tip_visible = False
+      if self._res_tip_window is not None:
+        try:
+          self._res_tip_window.withdraw()
+        except tk.TclError:
+          pass
+
+  def _destroy_res_option_tip(self):
+    self._hide_res_option_tip()
+    if self._res_tip_window is not None:
+      try:
+        self._res_tip_window.destroy()
+      except tk.TclError:
+        pass
+      self._res_tip_window = None
+      self._res_tip_label = None
 
   def browse_folder(self):
     initial = self.dir_var.get().strip()
@@ -7455,8 +14024,111 @@ class WebPConverterApp:
       self._set_dir_real_text(folder)
       self.scan_target_dir()
 
+  def _get_effective_output_fps(self) -> int:
+    try:
+      val = int(self.fps_var.get().strip())
+      if val > 0:
+        return val
+    except (ValueError, tk.TclError):
+      pass
+    try:
+      fallback = int(self.saved_fps)
+      if fallback > 0:
+        return fallback
+    except (TypeError, ValueError):
+      pass
+    return 30
+
+  def _notify_selection_preview_speed_changed(self):
+    """主執行緒呼叫：即時同步待機預覽的「輸出 FPS / 和來源一樣」設定並立即喚醒播放執行緒"""
+    auto_fps = bool(self.auto_fps_var.get())
+    out_fps = self._get_effective_output_fps()
+    with self._sel_preview_lock:
+      changed = (
+          auto_fps != self._sel_preview_auto_fps
+          or out_fps != self._sel_preview_fallback_fps
+      )
+      self._sel_preview_auto_fps = auto_fps
+      self._sel_preview_fallback_fps = out_fps
+      if changed:
+        self._sel_preview_speed_ver += 1
+        self._sel_preview_cond.notify_all()
+
+  def _on_fps_var_change(self, *_args):
+    if self.is_running:
+      return
+    try:
+      val = int(self.fps_var.get().strip())
+      if val > 0:
+        self.saved_fps = str(val)
+        self._notify_selection_preview_speed_changed()
+    except (ValueError, tk.TclError):
+      pass
+
   def on_toggle_auto_fps(self):
-    self.auto_source_fps = self.auto_fps_var.get()
+    self.auto_source_fps = bool(self.auto_fps_var.get())
+    self._notify_selection_preview_speed_changed()
+
+  def _start_hw_encoder_probe(self):
+    """於視窗進入後背景偵測系統可用硬體編碼器並更新介面可選狀態"""
+    self._hw_probe_after_id = None
+    if self.is_running:
+      try:
+        self._hw_probe_after_id = self.root.after(
+            500, self._start_hw_encoder_probe
+        )
+      except tk.TclError:
+        pass
+      return
+
+    def _worker():
+      detected = probe_hardware_encoders(ENCODER_KEYS)
+      self._safe_ui_after(
+          0, lambda d=detected: self._apply_hw_probe_result(d)
+      )
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+  def _apply_hw_probe_result(self, detected: dict[str, dict[str, object]]):
+    """主執行緒限定：套用硬體編碼偵測結果，啟用可用項目並維持不可用項目反灰"""
+    self._available_hw_encoders = dict(detected)
+    self._hw_probe_done = True
+    if not self.is_running and not self._user_picked_encoder:
+      if (
+          self.saved_encoder == "cpu"
+          or self.saved_encoder in self._available_hw_encoders
+      ):
+        self.encoder_var.set(self.saved_encoder)
+      else:
+        self.encoder_var.set(DEFAULT_ENCODER)
+    elif (
+        self.encoder_var.get() != "cpu"
+        and self.encoder_var.get() not in self._available_hw_encoders
+    ):
+      self.encoder_var.set(DEFAULT_ENCODER)
+    self._update_encoder_radios_state()
+
+  def _update_encoder_radios_state(self):
+    """主執行緒限定：同步編碼器單選鈕啟用／反灰狀態"""
+    try:
+      for key, rb in self.encoder_radios.items():
+        if self.is_running:
+          state = "disabled"
+        elif key == "cpu":
+          state = "normal"
+        else:
+          state = "normal" if (key in self._available_hw_encoders) else "disabled"
+        rb.configure(state=state)
+    except tk.TclError:
+      pass
+
+  def on_select_encoder(self):
+    self._user_picked_encoder = True
+    chosen = self.encoder_var.get()
+    if chosen != "cpu" and chosen not in self._available_hw_encoders:
+      self.encoder_var.set(DEFAULT_ENCODER)
+      chosen = DEFAULT_ENCODER
+    self.saved_encoder = chosen
 
   def on_toggle_avg_bitrate(self):
     self.use_avg_bitrate = bool(self.use_avg_bitrate_var.get())
@@ -7516,8 +14188,11 @@ class WebPConverterApp:
       self.log(self.t("log_toggle_exact", status=status))
 
     if self.preview_active and self.enable_preview:
+      self._cancel_resize_timers()
       self._adjust_window_size_for_preview()
       self._redraw_canvas(force=True)
+      if self._gdi_enabled and self._gdi_surface is not None:
+        self._gdi_surface.request_hq_repaint()
 
   def on_toggle_upscale_preview(self):
     if self._preview_forced_off:
@@ -7532,16 +14207,22 @@ class WebPConverterApp:
       self.log(self.t("log_toggle_upscale", status=status))
 
     if self.preview_active and self.enable_preview:
+      self._cancel_resize_timers()
       self._redraw_canvas(force=True)
+      if self._gdi_enabled and self._gdi_surface is not None:
+        self._gdi_surface.request_hq_repaint()
 
   def log(self, message: str):
     def _append():
-      self.log_box.configure(state="normal")
-      self.log_box.insert("end", message + "\n")
-      self.log_box.see("end")
-      self.log_box.configure(state="disabled")
+      try:
+        self.log_box.configure(state="normal")
+        self.log_box.insert("end", message + "\n")
+        self.log_box.see("end")
+        self.log_box.configure(state="disabled")
+      except tk.TclError:
+        pass
 
-    self.root.after(0, _append)
+    self._safe_ui_after(0, _append)
 
   def set_controls_state(self, running: bool):
     input_state = "disabled" if running else "normal"
@@ -7554,6 +14235,7 @@ class WebPConverterApp:
       self.btn_browse.configure(state=input_state)
       self.entry_fps.configure(state=fps_state)
       self.chk_auto_fps.configure(state=input_state)
+      self._update_encoder_radios_state()
       self.combo_preset.configure(state=combo_state)
       self.combo_concurrency.configure(state=combo_state)
       self.chk_avg_bitrate.configure(state=input_state)
@@ -7564,8 +14246,9 @@ class WebPConverterApp:
               else ("normal" if self.use_avg_bitrate_var.get() else "disabled")
           )
       )
+      self._update_audio_controls_state()
       self.combo_conflict.configure(state=combo_state)
-      self.scale_slider.configure(state=input_state)
+      self._update_size_controls_state()
       if running:
         pause_text = self.t(
             "btn_pause" if self.resume_event.is_set() else "btn_resume"
@@ -7603,7 +14286,7 @@ class WebPConverterApp:
     if threading.current_thread() is threading.main_thread():
       _update()
     else:
-      self.root.after(0, _update)
+      self._safe_ui_after(0, _update)
 
   def on_start_pause_click(self):
     """合併後的單一按鈕：待機時啟動轉檔，轉檔中切換暫停／繼續"""
@@ -7621,6 +14304,11 @@ class WebPConverterApp:
         if self._batch_pause_started_ts is None:
           self._batch_pause_started_ts = now
       self.resume_event.clear()
+      if self._mp_resume_event is not None:
+        try:
+          self._mp_resume_event.clear()
+        except Exception:
+          pass
       self.btn_start_pause.configure(text=self.t("btn_resume"))
       self.log(self.t("log_paused"))
     else:
@@ -7630,8 +14318,18 @@ class WebPConverterApp:
             self._batch_paused_total_sec += max(
                 0.0, now - max(self._batch_start_ts, self._batch_pause_started_ts)
             )
+          if self._batch_wall_start_ts is not None:
+            self._batch_wall_paused_sec += max(
+                0.0,
+                now - max(self._batch_wall_start_ts, self._batch_pause_started_ts),
+            )
           self._batch_pause_started_ts = None
       self.resume_event.set()
+      if self._mp_resume_event is not None:
+        try:
+          self._mp_resume_event.set()
+        except Exception:
+          pass
       self.btn_start_pause.configure(text=self.t("btn_pause"))
       self.log(self.t("log_resumed"))
 
@@ -7640,8 +14338,29 @@ class WebPConverterApp:
       return
     self.stop_event.set()
     self.resume_event.set()
+    if self._mp_stop_event is not None:
+      try:
+        self._mp_stop_event.set()
+      except Exception:
+        pass
+    if self._mp_resume_event is not None:
+      try:
+        self._mp_resume_event.set()
+      except Exception:
+        pass
+    now = time.monotonic()
     with self._batch_lock:
-      self._batch_pause_started_ts = None
+      if self._batch_pause_started_ts is not None:
+        if self._batch_start_ts is not None:
+          self._batch_paused_total_sec += max(
+              0.0, now - max(self._batch_start_ts, self._batch_pause_started_ts)
+          )
+        if self._batch_wall_start_ts is not None:
+          self._batch_wall_paused_sec += max(
+              0.0,
+              now - max(self._batch_wall_start_ts, self._batch_pause_started_ts),
+          )
+        self._batch_pause_started_ts = None
       self._batch_cond.notify_all()
     self.btn_start_pause.configure(state="disabled")
     self.btn_stop.configure(state="disabled")
@@ -7666,9 +14385,81 @@ class WebPConverterApp:
           self.t("dlg_title_info"), self.t("msg_all_done_reconvert")
       ):
         return
-      for i in range(len(self.queue_files)):
-        self._apply_queue_item_status(i, "pending")
+      sel_ids_reconvert = {
+          self.queue_item_ids[i] for i in self._get_selected_file_indices()
+      }
+      self.queue_statuses = ["pending"] * len(self.queue_files)
+      for grp in self.merge_groups.values():
+        grp["status"] = "pending"
+      self._rebuild_queue_listbox(select_item_ids=sel_ids_reconvert)
       selected_indices_for_batch = list(range(len(self.queue_files)))
+
+    # 確保合併群組中若有缺少實體 .mp4 的已完成項目，會一併排入重新轉檔
+    id_to_idx_start = {iid: i for i, iid in enumerate(self.queue_item_ids)}
+    selected_idx_set = set(selected_indices_for_batch)
+    batch_merge_groups: dict[int, dict] = {}
+    batch_item_to_merge: dict[int, int] = {}
+    requeued_missing_indices: list[int] = []
+
+    for gid, grp in self.merge_groups.items():
+      grp_item_ids = [iid for iid in grp["item_ids"] if iid in id_to_idx_start]
+      if len(grp_item_ids) < 2:
+        continue
+      part_paths: dict[int, Path] = {}
+      need_run_group = False
+      for iid in grp_item_ids:
+        q_idx = id_to_idx_start[iid]
+        if q_idx in selected_idx_set:
+          need_run_group = True
+        else:
+          existing_mp4 = get_default_output_mp4_path(self.queue_files[q_idx])
+          if (
+              not existing_mp4.is_file()
+              and self.queue_files[q_idx].suffix.lower() == ".mp4"
+              and self.queue_files[q_idx].is_file()
+          ):
+            existing_mp4 = self.queue_files[q_idx]
+          if existing_mp4.is_file():
+            part_paths[iid] = existing_mp4
+          else:
+            requeued_missing_indices.append(q_idx)
+            selected_indices_for_batch.append(q_idx)
+            selected_idx_set.add(q_idx)
+            need_run_group = True
+      if need_run_group or grp.get("status") != "done":
+        grp["status"] = "pending"
+        batch_merge_groups[gid] = {
+            "id": gid,
+            "item_ids": grp_item_ids,
+            "source_paths": [self.queue_files[id_to_idx_start[iid]] for iid in grp_item_ids],
+            "source_path_by_id": {
+                iid: self.queue_files[id_to_idx_start[iid]]
+                for iid in grp_item_ids
+            },
+            "replaced_source_ids": set(),
+            "output_dir": Path(grp["output_dir"]),
+            "output_name": str(grp["output_name"]),
+            "delete_parts": bool(grp.get("delete_parts", False)),
+            "part_paths": part_paths,
+            "failed_ids": set(),
+            "aborted_ids": set(),
+            "triggered": False,
+        }
+        for iid in grp_item_ids:
+          batch_item_to_merge[iid] = gid
+
+    if requeued_missing_indices:
+      if len(requeued_missing_indices) == 1:
+        self._apply_queue_item_status(requeued_missing_indices[0], "pending")
+      else:
+        sel_ids_req = {
+            self.queue_item_ids[i] for i in self._get_selected_file_indices()
+        }
+        for q_idx in requeued_missing_indices:
+          self.queue_statuses[q_idx] = "pending"
+        self._rebuild_queue_listbox(select_item_ids=sel_ids_req)
+    selected_indices_for_batch.sort()
+    self._redraw_merge_brackets()
 
     tasks = [
         (
@@ -7704,6 +14495,39 @@ class WebPConverterApp:
         )
         return
 
+    audio_mode = self._audio_label_to_code.get(
+        self.audio_mode_var.get(), DEFAULT_AUDIO_MODE
+    )
+    self.saved_audio_mode = audio_mode
+    audio_bitrate_kbps = DEFAULT_AUDIO_BITRATE_KBPS
+    if audio_mode == "aac" and self._has_audio_in_queue():
+      try:
+        parsed_abr = int(self.audio_bitrate_var.get().strip())
+        if not (MIN_AUDIO_BITRATE_KBPS <= parsed_abr <= MAX_AUDIO_BITRATE_KBPS):
+          raise ValueError
+        audio_bitrate_kbps = parsed_abr
+        self.saved_audio_bitrate_kbps = str(parsed_abr)
+      except ValueError:
+        messagebox.showerror(
+            self.t("dlg_title_error"), self.t("msg_invalid_audio_bitrate")
+        )
+        return
+    else:
+      try:
+        parsed_abr = int(self.audio_bitrate_var.get().strip())
+        if MIN_AUDIO_BITRATE_KBPS <= parsed_abr <= MAX_AUDIO_BITRATE_KBPS:
+          audio_bitrate_kbps = parsed_abr
+        else:
+          audio_bitrate_kbps = int(self.saved_audio_bitrate_kbps)
+      except ValueError:
+        audio_bitrate_kbps = int(self.saved_audio_bitrate_kbps)
+
+    encoder_key = self.encoder_var.get()
+    if encoder_key != "cpu" and encoder_key not in self._available_hw_encoders:
+      encoder_key = DEFAULT_ENCODER
+      self.encoder_var.set(DEFAULT_ENCODER)
+    hw_caps_snapshot = dict(self._available_hw_encoders)
+
     preset_code = self._preset_label_to_code.get(
         self.preset_var.get(), DEFAULT_PRESET
     )
@@ -7714,6 +14538,35 @@ class WebPConverterApp:
       concurrency = max(1, min(4, int(self.concurrency_var.get().strip())))
     except ValueError:
       concurrency = DEFAULT_CONCURRENCY
+
+    # MP4 僅選擇「覆蓋」且未勾選「完成後刪除原檔」時，於開始前提示輸出規則與原檔保護
+    mp4_tasks = [p for _, p, _, _ in tasks if p.suffix.lower() == ".mp4"]
+    mp4_task_count = len(mp4_tasks)
+    if (
+        mp4_task_count > 0
+        and conflict_policy == "overwrite"
+        and not bool(self.delete_var.get())
+    ):
+      mp4_already_h265_count = sum(
+          1 for p in mp4_tasks if is_h265_suffixed_mp4_stem(p.stem)
+      )
+      h265_note = (
+          self.t(
+              "msg_mp4_overwrite_already_h265_note",
+              h265_count=mp4_already_h265_count,
+          )
+          if mp4_already_h265_count > 0
+          else ""
+      )
+      if not messagebox.askokcancel(
+          self.t("dlg_title_info"),
+          self.t(
+              "msg_mp4_overwrite_h265_notice",
+              count=mp4_task_count,
+              h265_note=h265_note,
+          ),
+      ):
+        return
 
     self.log_box.configure(state="normal")
     self.log_box.delete("1.0", "end")
@@ -7727,6 +14580,13 @@ class WebPConverterApp:
     self._user_enable_preview = bool(self.preview_var.get())
     self.exact_preview_size = bool(self.exact_preview_var.get())
     scale_pct = self.scale_pct
+    size_mode = self.size_mode_var.get()
+    self.use_target_res = size_mode in TARGET_RESOLUTION_SPECS
+    if self.use_target_res:
+      self.saved_target_res = size_mode
+    target_res = size_mode if self.use_target_res else None
+    keep_aspect = bool(self.keep_aspect_var.get())
+    self.target_res_keep_aspect = keep_aspect
     self.stop_event.clear()
     self.resume_event.set()
 
@@ -7774,6 +14634,13 @@ class WebPConverterApp:
           self.queue_frame_durations[i],
           info_text=self.queue_info_texts[i],
           scale_pct=scale_pct,
+          media_extra=(
+              self.queue_media_extra[i]
+              if i < len(self.queue_media_extra)
+              else None
+          ),
+          target_res=target_res,
+          keep_aspect=keep_aspect,
       )
       raw_weights.append((self.queue_item_ids[i], w_est))
       if w_est is not None:
@@ -7796,8 +14663,15 @@ class WebPConverterApp:
       self._batch_processed = 0
       self._batch_success_count = 0
       self._batch_skipped_count = 0
+      self._batch_merged_count = 0
+      self._batch_deleted_parts_count = 0
       self._reserved_output_paths.clear()
+      self._batch_source_paths = {_norm_path_key(p) for _, p, _, _ in tasks}
+      self._batch_merge_groups = batch_merge_groups
+      self._batch_item_to_merge = batch_item_to_merge
       self._batch_scale_pct = scale_pct
+      self._batch_target_res = target_res
+      self._batch_keep_aspect = keep_aspect
       self._batch_default_item_work = default_item_work
       self._batch_item_weights = {
           iid: (w if w is not None else default_item_work)
@@ -7806,8 +14680,11 @@ class WebPConverterApp:
       self._batch_active_done_work.clear()
       self._batch_encoded_work = 0.0
       self._batch_start_ts = None
+      self._batch_wall_start_ts = time.monotonic()
       self._batch_pause_started_ts = None
       self._batch_paused_total_sec = 0.0
+      self._batch_wall_paused_sec = 0.0
+      self._batch_last_elapsed_sec = None
       self._batch_work_samples.clear()
       self._batch_ema_rate = None
       self._batch_last_eta_ts = 0.0
@@ -7829,39 +14706,208 @@ class WebPConverterApp:
             concurrency,
             conflict_policy,
             avg_bitrate_kbps,
+            encoder_key,
+            hw_caps_snapshot,
+            audio_mode,
+            audio_bitrate_kbps,
+            target_res,
+            keep_aspect,
         ),
         daemon=True,
     )
     thread.start()
 
-  # ================= 純 CPU 轉檔核心 (雙執行緒管線 + libswscale + 原生 VFR/CFR + 原子寫入) =================
-  def _mux_vfr_packet(
-      self,
-      container,
-      packet,
-      ms_tb: Fraction,
-      pts_to_duration: dict[int, int],
-      last_mux_dts: int | None,
-  ) -> int | None:
-    """於 VFR 模式下補齊精確影格停留時間 (duration) 並保護 DTS 單調遞增後寫入封裝"""
-    if packet.time_base is None:
-      packet.time_base = ms_tb
+  # ================= 多行程並行子行程池與單檔轉檔橋接 =================
+  def _shutdown_mp_pool(self, timeout: float = 2.0):
+    """安全關閉並清理所有常駐多行程轉檔子行程"""
+    with self._mp_pool_lock:
+      pool = list(self._mp_pool)
+      self._mp_pool.clear()
+    for _proc, conn in pool:
+      if conn is None:
+        continue
+      try:
+        conn.send(("shutdown", None))
+      except Exception:
+        pass
+      try:
+        conn.close()
+      except Exception:
+        pass
+    deadline = time.monotonic() + max(0.2, float(timeout))
+    for proc, _conn in pool:
+      if proc is None:
+        continue
+      try:
+        rem = max(0.05, deadline - time.monotonic())
+        proc.join(timeout=rem)
+        if proc.is_alive():
+          proc.terminate()
+          proc.join(timeout=0.5)
+      except Exception:
+        pass
 
-    if packet.pts is not None and packet.time_base == ms_tb:
-      # 使用 pop 釋放已封裝影格紀錄，讓超長動畫記憶體維持常數
-      dur = pts_to_duration.pop(packet.pts, None)
-      if dur is not None:
-        packet.duration = dur
+  def _prepare_mp_pool(self, target_count: int) -> bool:
+    """建立或重用多檔並行常駐子行程池，於批次起跑前以微錯峰預先並發啟動"""
+    if target_count <= 1:
+      self._shutdown_mp_pool(timeout=1.0)
+      return False
 
-    if packet.dts is not None:
-      if last_mux_dts is not None and packet.dts <= last_mux_dts:
-        packet.dts = last_mux_dts + 1
-        if packet.pts is not None and packet.pts < packet.dts:
-          packet.pts = packet.dts
-      last_mux_dts = packet.dts
+    with self._mp_pool_lock:
+      try:
+        if self._mp_ctx is None:
+          self._mp_ctx = multiprocessing.get_context("spawn")
+          self._mp_resume_event = self._mp_ctx.Event()
+          self._mp_stop_event = self._mp_ctx.Event()
+          self._mp_hw_init_lock = self._mp_ctx.Lock()
+          self._mp_hw_last_init = self._mp_ctx.Value("d", 0.0)
+      except Exception:
+        self._mp_ctx = None
+        return False
 
-    container.mux(packet)
-    return last_mux_dts
+      # 清理已結束或已回收為 None 的舊子行程
+      alive_pool: list[tuple] = []
+      for proc, conn in self._mp_pool:
+        if proc is not None and conn is not None and proc.is_alive():
+          alive_pool.append((proc, conn))
+        elif conn is not None:
+          try:
+            conn.close()
+          except Exception:
+            pass
+      self._mp_pool = alive_pool
+
+      # 若並行數調降，關閉多餘子行程
+      excess: list[tuple] = []
+      while len(self._mp_pool) > target_count:
+        excess.append(self._mp_pool.pop())
+      for proc, conn in excess:
+        if conn is not None:
+          try:
+            conn.send(("shutdown", None))
+          except Exception:
+            pass
+          try:
+            conn.close()
+          except Exception:
+            pass
+        if proc is not None:
+          try:
+            proc.join(timeout=1.5)
+            if proc.is_alive():
+              proc.terminate()
+              proc.join(timeout=0.5)
+          except Exception:
+            pass
+
+      if self.resume_event.is_set():
+        self._mp_resume_event.set()
+      else:
+        self._mp_resume_event.clear()
+      if self.stop_event.is_set():
+        self._mp_stop_event.set()
+      else:
+        self._mp_stop_event.clear()
+
+      try:
+        self._mp_hw_last_init.value = 0.0
+      except Exception:
+        pass
+
+      spawned_any = False
+      while len(self._mp_pool) < target_count:
+        if self.stop_event.is_set():
+          break
+        if spawned_any:
+          time.sleep(WORKER_SPAWN_STAGGER_SEC)
+        try:
+          p_conn, c_conn = self._mp_ctx.Pipe(duplex=True)
+          proc = self._mp_ctx.Process(
+              target=_mp_conversion_worker_main,
+              args=(
+                  c_conn,
+                  self._mp_resume_event,
+                  self._mp_stop_event,
+                  self._mp_hw_init_lock,
+                  self._mp_hw_last_init,
+              ),
+              daemon=True,
+          )
+          proc.start()
+          c_conn.close()
+          self._mp_pool.append((proc, p_conn))
+          spawned_any = True
+        except Exception:
+          break
+
+      return len(self._mp_pool) > 0
+
+  def _acquire_mp_worker(self, slot_idx: int) -> tuple | None:
+    """依槽位取得常駐子行程；若意外終止則自動重建"""
+    with self._mp_pool_lock:
+      if self._mp_ctx is None or self.stop_event.is_set():
+        return None
+      if slot_idx < len(self._mp_pool):
+        proc, conn = self._mp_pool[slot_idx]
+        if proc is not None and conn is not None and proc.is_alive():
+          return proc, conn
+        if conn is not None:
+          try:
+            conn.close()
+          except Exception:
+            pass
+        self._mp_pool[slot_idx] = (None, None)
+
+      try:
+        p_conn, c_conn = self._mp_ctx.Pipe(duplex=True)
+        proc = self._mp_ctx.Process(
+            target=_mp_conversion_worker_main,
+            args=(
+                c_conn,
+                self._mp_resume_event,
+                self._mp_stop_event,
+                self._mp_hw_init_lock,
+                self._mp_hw_last_init,
+            ),
+            daemon=True,
+        )
+        proc.start()
+        c_conn.close()
+        if slot_idx < len(self._mp_pool):
+          self._mp_pool[slot_idx] = (proc, p_conn)
+        else:
+          self._mp_pool.append((proc, p_conn))
+        return proc, p_conn
+      except Exception:
+        return None
+
+  def _discard_mp_worker(self, slot_idx: int):
+    """關閉並移除異常中斷的指定槽位子行程"""
+    entry = None
+    with self._mp_pool_lock:
+      if slot_idx < len(self._mp_pool):
+        entry = self._mp_pool[slot_idx]
+        self._mp_pool[slot_idx] = (None, None)
+    if entry is None:
+      return
+    proc, conn = entry
+    if conn is not None:
+      try:
+        conn.send(("shutdown", None))
+      except Exception:
+        pass
+      try:
+        conn.close()
+      except Exception:
+        pass
+    if proc is not None:
+      try:
+        proc.join(timeout=1.5)
+        if proc.is_alive():
+          proc.terminate()
+          proc.join(timeout=0.5)
+      except Exception:
+        pass
 
   def _convert_single_webp(
       self,
@@ -7876,354 +14922,77 @@ class WebPConverterApp:
       allow_preview: bool = True,
       avg_bitrate_kbps: int | None = None,
       worker_count: int = DEFAULT_CONCURRENCY,
+      encoder_key: str = DEFAULT_ENCODER,
+      hw_caps: dict[str, dict[str, object]] | None = None,
+      hw_init_lock=None,
+      hw_last_init=None,
+      audio_mode: str = DEFAULT_AUDIO_MODE,
+      audio_bitrate_kbps: int = DEFAULT_AUDIO_BITRATE_KBPS,
+      target_res: str | None = None,
+      keep_aspect: bool = True,
   ) -> bool:
-    aborted = False
-    temp_mp4 = output_mp4.with_name(f"{output_mp4.name}.tmp")
-    session_id: int | None = None
-
-    try:
-      with Image.open(webp_path) as img:
-        total_frames = max(1, getattr(img, "n_frames", 1))
-        base_width = (img.width // 2) * 2
-        base_height = (img.height // 2) * 2
-
-        if scale_pct == 100:
-          width = base_width
-          height = base_height
-        else:
-          scale_factor = scale_pct / 100.0
-          width = max(2, (int(round(base_width * scale_factor)) // 2) * 2)
-          height = max(2, (int(round(base_height * scale_factor)) // 2) * 2)
-
-        use_vfr = False
-        vfr_durations: list[int] = []
-        vfr_default_ms = max(1, int(round(1000.0 / max(1, fallback_fps))))
-        cfr_rate = Fraction(fallback_fps, 1)
-
-        if auto_source_fps:
-          if cached_durations and len(cached_durations) == total_frames:
-            raw_durs = cached_durations
-          else:
-            raw_durs = extract_webp_frame_durations(webp_path, opened_img=img)
-          analysis = analyze_vfr_durations(raw_durs, total_frames=total_frames)
-          if analysis["use_vfr"]:
-            use_vfr = True
-            vfr_durations = analysis["durations"]
-            vfr_default_ms = analysis["avg_ms"]
-            nominal_rate = fps_to_rate(analysis["avg_fps"])
-            avg_fps_str = format_fps(analysis["avg_fps"])
-            if analysis["zero_count"] > 0:
-              mode_desc = self.t(
-                  "mode_vfr_fixed",
-                  fps=avg_fps_str,
-                  avg_ms=analysis["avg_ms"],
-                  zero=analysis["zero_count"],
-              )
-            else:
-              mode_desc = self.t("mode_vfr", fps=avg_fps_str)
-          elif analysis["reason"] == "too_many_zero":
-            nominal_rate = cfr_rate
-            mode_desc = self.t(
-                "mode_cfr_zero",
-                fps=fallback_fps,
-                zero=analysis["zero_count"],
-                total=total_frames,
-            )
-          else:
-            nominal_rate = cfr_rate
-            mode_desc = self.t("mode_cfr_static", fps=fallback_fps)
-        else:
-          nominal_rate = cfr_rate
-          mode_desc = self.t("mode_cfr", fps=fallback_fps)
-
-        self.log(
-            self.t(
-                "log_file_spec",
-                src_w=img.width,
-                src_h=img.height,
-                dst_w=width,
-                dst_h=height,
-                scale=scale_pct,
-                mode=mode_desc,
-            )
-        )
-        if allow_preview:
-          session_id = self._try_claim_preview(
-              item_id, webp_path.name, (width, height)
-          )
-        frame_pixels = float(max(1, width * height))
-        actual_item_work = frame_pixels * float(total_frames)
-        self._set_item_actual_work(item_id, actual_item_work)
-        self._report_item_progress(
-            item_id, percent=0, fps_val=None, completed_work=0.0
-        )
-
-        # 生產者－消費者雙執行緒管線：解碼與 libswscale 縮放／轉 YUV420P 與 libx265 編碼並行
-        frame_queue: queue.Queue = queue.Queue(maxsize=DECODE_QUEUE_MAXSIZE)
-        producer_stop = threading.Event()
-        min_preview_interval = 1.0 / CONV_PREVIEW_MAX_FPS
-        need_swscale_resize = scale_pct != 100
-        img.seek(0)
-
-        def _decode_producer():
-          last_prev_ts = 0.0
-          try:
-            for frame_idx, frame in enumerate(
-                ImageSequence.Iterator(img), start=1
-            ):
-              while not self.resume_event.is_set():
-                if self.stop_event.is_set() or producer_stop.is_set():
-                  return
-                time.sleep(0.05)
-              if self.stop_event.is_set() or producer_stop.is_set():
-                return
-
-              # 100% 且為奇數解析度時直接裁切 1px（同時解耦 Pillow 緩衝）；來源已為 RGB 則免 convert
-              if not need_swscale_resize and frame.size != (width, height):
-                cropped = frame.crop((0, 0, width, height))
-                rgb_frame = (
-                    cropped if cropped.mode == "RGB" else cropped.convert("RGB")
-                )
-              else:
-                rgb_frame = (
-                    frame.copy()
-                    if frame.mode == "RGB"
-                    else frame.convert("RGB")
-                )
-
-              # 透過具 AVX2 SIMD 加速的 libswscale 一次完成縮放與 RGB -> YUV420P 轉換
-              av_frame = av.VideoFrame.from_image(rgb_frame)
-              if need_swscale_resize and (
-                  av_frame.width != width or av_frame.height != height
-              ):
-                yuv_frame = av_frame.reformat(
-                    width=width, height=height, format="yuv420p"
-                )
-              else:
-                yuv_frame = av_frame.reformat(format="yuv420p")
-
-              # 僅在單檔預覽允許且開啟並符合 12 Hz 節流條件時保留預覽影像，其餘立即釋放 RGB 記憶體
-              preview_img = None
-              if allow_preview and self.enable_preview:
-                now_dec = time.monotonic()
-                if (
-                    frame_idx == 1
-                    or frame_idx == total_frames
-                    or (now_dec - last_prev_ts) >= min_preview_interval
-                ):
-                  last_prev_ts = now_dec
-                  preview_img = rgb_frame
-
-              item = ("frame", frame_idx, yuv_frame, preview_img)
-              while True:
-                if self.stop_event.is_set() or producer_stop.is_set():
-                  return
-                try:
-                  frame_queue.put(item, timeout=0.1)
-                  break
-                except queue.Full:
-                  continue
-
-            while True:
-              if self.stop_event.is_set() or producer_stop.is_set():
-                return
-              try:
-                frame_queue.put(("eof", None, None, None), timeout=0.1)
-                break
-              except queue.Full:
-                continue
-          except Exception as exc:
-            while not producer_stop.is_set():
-              try:
-                frame_queue.put(("error", exc, None, None), timeout=0.1)
-                break
-              except queue.Full:
-                try:
-                  frame_queue.get_nowait()
-                except queue.Empty:
-                  pass
-
-        decode_thread = threading.Thread(target=_decode_producer, daemon=True)
-        decode_thread.start()
-
-        last_pct = -1
-        ms_tb = Fraction(1, 1000)
-        pts_ms = 0
-        pts_to_duration: dict[int, int] = {}
-        last_mux_dts: int | None = None
-
-        try:
-          # 先寫入 .mp4.tmp 暫存檔並明確指定 format="mp4"，完成後再原子取代目標檔
-          with av.open(str(temp_mp4), mode="w", format="mp4") as container:
-            stream = container.add_stream("libx265", rate=nominal_rate)
-            stream.width = width
-            stream.height = height
-            stream.pix_fmt = "yuv420p"
-            bitrate_bps, stream_opts = build_libx265_rate_control(
-                preset_key, avg_bitrate_kbps, worker_count=worker_count
-            )
-            if bitrate_bps is not None:
-              stream.bit_rate = bitrate_bps
-            stream.options = stream_opts
-
-            if use_vfr:
-              # 同時設定 muxer 與 codec_context 時間基準為 1/1000s（毫秒級 VFR）
-              stream.time_base = ms_tb
-              stream.codec_context.time_base = ms_tb
-
-            # 轉檔即時處理速度統計（最近 1 秒滑動視窗，自動扣除暫停時間）
-            encode_start_ts = time.monotonic()
-            paused_total_sec = 0.0
-            fps_samples: deque[tuple[float, int]] = deque([(0.0, 0)])
-            last_fps_push_ts = 0.0
-            fps_push_interval = 0.25
-
-            while True:
-              if not self.resume_event.is_set():
-                pause_started = time.monotonic()
-                while not self.resume_event.is_set():
-                  if self.stop_event.is_set():
-                    aborted = True
-                    break
-                  time.sleep(0.05)
-                paused_total_sec += time.monotonic() - pause_started
-
-              if self.stop_event.is_set():
-                aborted = True
-                break
-
-              try:
-                kind, payload_a, yuv_frame, preview_img = frame_queue.get(
-                    timeout=0.1
-                )
-              except queue.Empty:
-                continue
-
-              if kind == "eof":
-                break
-              if kind == "error":
-                raise payload_a
-
-              frame_idx = payload_a
-              if use_vfr:
-                dur_ms = (
-                    vfr_durations[frame_idx - 1]
-                    if frame_idx - 1 < len(vfr_durations)
-                    else vfr_default_ms
-                )
-                dur_ms = max(1, int(dur_ms))
-                yuv_frame.pts = pts_ms
-                yuv_frame.time_base = ms_tb
-                pts_to_duration[pts_ms] = dur_ms
-                pts_ms += dur_ms
-
-              for packet in stream.encode(yuv_frame):
-                if use_vfr:
-                  last_mux_dts = self._mux_vfr_packet(
-                      container, packet, ms_tb, pts_to_duration, last_mux_dts
-                  )
-                else:
-                  container.mux(packet)
-
-              now = time.monotonic()
-              active_elapsed = max(
-                  0.0, (now - encode_start_ts) - paused_total_sec
-              )
-              fps_samples.append((active_elapsed, frame_idx))
-              while (
-                  len(fps_samples) > 2
-                  and (active_elapsed - fps_samples[1][0]) >= 1.0
-              ):
-                fps_samples.popleft()
-
-              fps_update: float | None = None
-              if (
-                  frame_idx == 1
-                  or frame_idx == total_frames
-                  or (now - last_fps_push_ts) >= fps_push_interval
-              ):
-                win_dt = active_elapsed - fps_samples[0][0]
-                win_df = frame_idx - fps_samples[0][1]
-                if win_dt >= 0.001 and win_df > 0:
-                  last_fps_push_ts = now
-                  fps_update = win_df / win_dt
-
-              pct = min(99, int(frame_idx * 100 / total_frames))
-              pct_update: int | None = None
-              if pct != last_pct:
-                last_pct = pct
-                pct_update = pct
-
-              if pct_update is not None or fps_update is not None:
-                self._report_item_progress(
-                    item_id,
-                    percent=pct_update,
-                    fps_val=fps_update,
-                    completed_work=min(
-                        actual_item_work, float(frame_idx) * frame_pixels
-                    ),
-                )
-
-              if (
-                  allow_preview
-                  and session_id is not None
-                  and self.enable_preview
-                  and preview_img is not None
-              ):
-                self._push_preview_frame(
-                    preview_img,
-                    frame_idx,
-                    total_frames,
-                    session_id,
-                    exact_target=(width, height),
-                )
-
-            if not aborted:
-              for packet in stream.encode():
-                if use_vfr:
-                  last_mux_dts = self._mux_vfr_packet(
-                      container, packet, ms_tb, pts_to_duration, last_mux_dts
-                  )
-                else:
-                  container.mux(packet)
-              self._report_item_progress(
-                  item_id, percent=100, completed_work=actual_item_work
-              )
-        finally:
-          # 務必在 Image.open 上下文關閉前結束解碼執行緒，避免跨執行緒操作已關閉的 PIL Image
-          producer_stop.set()
-          while True:
-            try:
-              frame_queue.get_nowait()
-            except queue.Empty:
-              break
-          decode_thread.join(timeout=5.0)
-    except Exception:
-      temp_mp4.unlink(missing_ok=True)
-      raise
-    finally:
-      self._release_preview_owner(item_id)
-
-    if aborted:
-      temp_mp4.unlink(missing_ok=True)
-      return False
-
-    # 編碼與封裝完全成功後才原子取代目標檔案，避免中斷或錯誤時誤刪既有同名 .mp4
-    os.replace(temp_mp4, output_mp4)
-    return True
+    return _convert_single_webp_core(
+        webp_path=webp_path,
+        output_mp4=output_mp4,
+        fallback_fps=fallback_fps,
+        auto_source_fps=auto_source_fps,
+        scale_pct=scale_pct,
+        preset_key=preset_key,
+        cached_durations=cached_durations,
+        allow_preview=allow_preview,
+        avg_bitrate_kbps=avg_bitrate_kbps,
+        worker_count=worker_count,
+        encoder_key=encoder_key,
+        hw_caps=hw_caps,
+        lang=self.language,
+        resume_event=self.resume_event,
+        stop_event=self.stop_event,
+        on_log=self.log,
+        on_actual_work=lambda w: self._set_item_actual_work(item_id, w),
+        on_progress=lambda pct, fps, work: self._report_item_progress(
+            item_id, percent=pct, fps_val=fps, completed_work=work
+        ),
+        is_preview_enabled=lambda: self.enable_preview,
+        on_claim_preview=lambda name, sz: self._try_claim_preview(
+            item_id, name, sz
+        ),
+        on_push_preview=lambda img_rgb, f_idx, tot, sid, sz: (
+            self._push_preview_frame(img_rgb, f_idx, tot, sid, exact_target=sz)
+        ),
+        on_release_preview=lambda: self._release_preview_owner(item_id),
+        hw_init_lock=hw_init_lock,
+        hw_last_init=hw_last_init,
+        audio_mode=audio_mode,
+        audio_bitrate_kbps=audio_bitrate_kbps,
+        target_res=target_res,
+        keep_aspect=keep_aspect,
+    )
 
   def _reserve_output_path(
-      self, webp_path: Path, conflict_policy: str
+      self,
+      webp_path: Path,
+      conflict_policy: str,
+      replace_original_mp4: bool = False,
   ) -> tuple[Path | None, Path | None, bool]:
-    """依目標檔衝突策略決定並預留輸出路徑，避免多檔並行同時搶佔相同檔名"""
-    base_mp4 = webp_path.with_suffix(".mp4")
+    """依目標檔衝突策略決定並預留輸出路徑（以保護原始檔為原則）：
+    - 來源為 .mp4 時：預設輸出加上 _h265（原檔名已含 _h265 則加 _re）
+    - 僅選覆蓋時：初次轉檔輸出 _h265（或 _re）；若已存在該輸出檔仍直接覆蓋該輸出檔，絕不覆蓋原檔或同批次其他來源檔
+    - 勾選刪除原檔+覆蓋時：若 _h265（或 _re）已存在則先寫入獨立暫存名，刪原檔後再更名為原檔名
+    """
+    base_mp4 = get_default_output_mp4_path(webp_path)
     try:
       base_key = base_mp4.resolve()
     except OSError:
       base_key = base_mp4
+    src_norm = _norm_path_key(webp_path)
+    base_norm = _norm_path_key(base_mp4)
 
     with self._batch_lock:
-      base_exists = base_mp4.exists() or (base_key in self._reserved_output_paths)
+      base_is_protected_src = (
+          base_norm == src_norm or base_norm in self._batch_source_paths
+      )
+      base_reserved = base_key in self._reserved_output_paths
+      base_exists = base_mp4.exists() or base_reserved or base_is_protected_src
 
       if conflict_policy == "skip":
         if base_exists:
@@ -8245,6 +15014,99 @@ class WebPConverterApp:
             cand_key = candidate.resolve()
           except OSError:
             cand_key = candidate
+          cand_norm = _norm_path_key(candidate)
+          if (
+              not candidate.exists()
+              and cand_key not in self._reserved_output_paths
+              and cand_norm not in self._batch_source_paths
+              and cand_norm != src_norm
+          ):
+            self._reserved_output_paths.add(cand_key)
+            return candidate, cand_key, True
+          num += 1
+
+      # 覆蓋策略：MP4 若預計刪除原檔並更名為原檔名，且預設輸出檔已存在或為同批次來源，先寫入不衝突暫存檔再更名回原檔名
+      if replace_original_mp4 and base_exists:
+        stem = webp_path.stem
+        parent = webp_path.parent
+        num = 1
+        while True:
+          candidate = parent / f".{stem}.replacing_{num}.mp4"
+          try:
+            cand_key = candidate.resolve()
+          except OSError:
+            cand_key = candidate
+          cand_norm = _norm_path_key(candidate)
+          if (
+              not candidate.exists()
+              and cand_key not in self._reserved_output_paths
+              and cand_norm not in self._batch_source_paths
+          ):
+            self._reserved_output_paths.add(cand_key)
+            return candidate, cand_key, False
+          num += 1
+
+      # 覆蓋策略（保護原始檔與並發安全）：若目標檔恰好為同批次其他來源檔或正被並行任務寫入，改名遞增避免破壞來源檔
+      if not replace_original_mp4 and (base_is_protected_src or base_reserved):
+        stem = base_mp4.stem
+        suffix = base_mp4.suffix
+        parent = base_mp4.parent
+        num = 1
+        while True:
+          candidate = parent / f"{stem}({num}){suffix}"
+          try:
+            cand_key = candidate.resolve()
+          except OSError:
+            cand_key = candidate
+          cand_norm = _norm_path_key(candidate)
+          if (
+              not candidate.exists()
+              and cand_key not in self._reserved_output_paths
+              and cand_norm not in self._batch_source_paths
+              and cand_norm != src_norm
+          ):
+            self._reserved_output_paths.add(cand_key)
+            return candidate, cand_key, True
+          num += 1
+
+      # 既有 _h265 / _re 輸出檔（非本批次來源檔）於覆蓋模式下直接覆蓋，同時保留原始檔
+      self._reserved_output_paths.add(base_key)
+      return base_mp4, base_key, False
+
+  def _reserve_merge_output_path(
+      self, desired_mp4: Path, conflict_policy: str
+  ) -> tuple[Path | None, Path | None, bool]:
+    """依目標檔衝突策略決定並預留合併輸出檔路徑，避免覆蓋衝突或並行搶佔"""
+    try:
+      base_key = desired_mp4.resolve()
+    except OSError:
+      base_key = desired_mp4
+
+    with self._batch_lock:
+      base_exists = desired_mp4.exists() or (
+          base_key in self._reserved_output_paths
+      )
+
+      if conflict_policy == "skip":
+        if base_exists:
+          return None, None, False
+        self._reserved_output_paths.add(base_key)
+        return desired_mp4, base_key, False
+
+      if conflict_policy == "rename":
+        if not base_exists:
+          self._reserved_output_paths.add(base_key)
+          return desired_mp4, base_key, False
+        stem = desired_mp4.stem
+        suffix = desired_mp4.suffix or ".mp4"
+        parent = desired_mp4.parent
+        num = 1
+        while True:
+          candidate = parent / f"{stem}({num}){suffix}"
+          try:
+            cand_key = candidate.resolve()
+          except OSError:
+            cand_key = candidate
           if (
               not candidate.exists()
               and cand_key not in self._reserved_output_paths
@@ -8255,7 +15117,201 @@ class WebPConverterApp:
 
       # 預設策略：覆蓋
       self._reserved_output_paths.add(base_key)
-      return base_mp4, base_key, False
+      return desired_mp4, base_key, False
+
+  def _execute_merge_group(
+      self,
+      group_snap: dict,
+      fallback_fps: int,
+      preset_key: str,
+      conflict_policy: str,
+      avg_bitrate_kbps: int | None,
+      worker_count: int,
+      encoder_key: str,
+      hw_caps: dict[str, dict[str, object]] | None,
+      audio_mode: str = DEFAULT_AUDIO_MODE,
+      audio_bitrate_kbps: int = DEFAULT_AUDIO_BITRATE_KBPS,
+  ):
+    """背景工作執行緒呼叫：在群組內所有檔案完成轉檔後依序合併為單一 MP4"""
+    gid = group_snap["id"]
+    out_dir = Path(group_snap["output_dir"])
+    out_name = str(group_snap["output_name"])
+    desired_mp4 = out_dir / out_name
+    item_ids: list[int] = list(group_snap["item_ids"])
+    part_paths_map: dict[int, Path] = dict(group_snap["part_paths"])
+    failed_ids: set[int] = set(group_snap["failed_ids"])
+    aborted_ids: set[int] = set(group_snap["aborted_ids"])
+
+    if self.stop_event.is_set() or aborted_ids:
+      self._set_merge_group_status(gid, "pending")
+      return
+
+    if failed_ids or any(iid not in part_paths_map for iid in item_ids):
+      self._set_merge_group_status(gid, "failed")
+      self.log(self.t("log_merge_skipped_failed", name=out_name))
+      return
+
+    ordered_mp4s = [part_paths_map[iid] for iid in item_ids]
+    if any(not p.is_file() for p in ordered_mp4s):
+      self._set_merge_group_status(gid, "failed")
+      self.log(self.t("log_merge_skipped_failed", name=out_name))
+      return
+
+    target_mp4, reserved_key, was_renamed = self._reserve_merge_output_path(
+        desired_mp4, conflict_policy
+    )
+    if target_mp4 is None:
+      self._set_merge_group_status(gid, "skipped")
+      self.log(self.t("log_merge_skipped_exists", name=out_name))
+      return
+
+    try:
+      self._set_merge_group_status(gid, "merging")
+      self.log(
+          self.t(
+              "log_merge_start",
+              count=len(ordered_mp4s),
+              name=target_mp4.name,
+          )
+      )
+      if was_renamed:
+        self.log(self.t("log_merge_renamed_output", name=target_mp4.name))
+
+      ok = merge_mp4_files_core(
+          mp4_paths=ordered_mp4s,
+          output_mp4=target_mp4,
+          fallback_fps=fallback_fps,
+          preset_key=preset_key,
+          avg_bitrate_kbps=avg_bitrate_kbps,
+          worker_count=worker_count,
+          encoder_key=encoder_key,
+          hw_caps=hw_caps,
+          lang=self.language,
+          stop_event=self.stop_event,
+          on_log=self.log,
+          audio_mode=audio_mode,
+          audio_bitrate_kbps=audio_bitrate_kbps,
+      )
+      if not ok:
+        self._set_merge_group_status(gid, "pending")
+        return
+
+      self._set_merge_group_status(gid, "done")
+      with self._batch_lock:
+        self._batch_merged_count += 1
+      self.log(self.t("log_merge_done", path=target_mp4))
+
+      if group_snap.get("delete_parts"):
+        protected_norms: set[str] = set()
+        try:
+          protected_norms.add(os.path.normcase(str(target_mp4.resolve())))
+        except OSError:
+          protected_norms.add(os.path.normcase(str(target_mp4)))
+        replaced_ids = set(group_snap.get("replaced_source_ids", set()))
+        src_by_id = group_snap.get("source_path_by_id")
+        if isinstance(src_by_id, dict):
+          for sid, sp in src_by_id.items():
+            if sid in replaced_ids:
+              continue
+            try:
+              protected_norms.add(os.path.normcase(str(Path(sp).resolve())))
+            except OSError:
+              protected_norms.add(os.path.normcase(str(sp)))
+        else:
+          for prot_p in group_snap.get("source_paths", []):
+            try:
+              protected_norms.add(os.path.normcase(str(Path(prot_p).resolve())))
+            except OSError:
+              protected_norms.add(os.path.normcase(str(prot_p)))
+        del_cnt = 0
+        for part_p in ordered_mp4s:
+          try:
+            part_norm = os.path.normcase(str(part_p.resolve()))
+          except OSError:
+            part_norm = os.path.normcase(str(part_p))
+          if part_norm in protected_norms:
+            continue
+          try:
+            part_p.unlink()
+            del_cnt += 1
+          except OSError:
+            pass
+        if del_cnt > 0:
+          with self._batch_lock:
+            self._batch_deleted_parts_count += del_cnt
+          self.log(self.t("log_merge_deleted_parts", count=del_cnt))
+    except Exception as exc:
+      self._set_merge_group_status(gid, "failed")
+      self.log(self.t("log_merge_failed", name=target_mp4.name, err=exc))
+    finally:
+      if reserved_key is not None:
+        with self._batch_lock:
+          self._reserved_output_paths.discard(reserved_key)
+
+  def _format_batch_completion_texts(
+      self,
+      success_count: int,
+      skipped_count: int,
+      final_total: int,
+      elapsed_str: str,
+      merged_count: int = 0,
+      deleted_parts_count: int = 0,
+  ) -> tuple[str, str]:
+    """組裝批次完成紀錄與對話框訊息（若合併後有刪除來源單檔 MP4，附加此批次產出檔案數統計）"""
+    if skipped_count > 0:
+      log_text = self.t(
+          "log_batch_finished_skip",
+          success=success_count,
+          skipped=skipped_count,
+          total=final_total,
+          elapsed=elapsed_str,
+      )
+      msg_text = self.t(
+          "msg_batch_done_skip",
+          success=success_count,
+          skipped=skipped_count,
+          total=final_total,
+          elapsed=elapsed_str,
+      )
+    else:
+      log_text = self.t(
+          "log_batch_finished",
+          success=success_count,
+          total=final_total,
+          elapsed=elapsed_str,
+      )
+      msg_text = self.t(
+          "msg_batch_done",
+          success=success_count,
+          total=final_total,
+          elapsed=elapsed_str,
+      )
+
+    if deleted_parts_count > 0:
+      output_count = max(0, success_count - deleted_parts_count + merged_count)
+      log_extra = self.t(
+          "log_batch_output_summary",
+          output=output_count,
+          success=success_count,
+          deleted=deleted_parts_count,
+          merged=merged_count,
+      )
+      msg_extra = self.t(
+          "msg_batch_output_summary",
+          output=output_count,
+          success=success_count,
+          deleted=deleted_parts_count,
+          merged=merged_count,
+      )
+      log_text = f"{log_text}\n{log_extra}"
+      msg_lines = msg_text.splitlines()
+      if len(msg_lines) >= 2:
+        msg_lines.insert(-1, msg_extra)
+        msg_text = "\n".join(msg_lines)
+      else:
+        msg_text = f"{msg_text}\n{msg_extra}"
+
+    return log_text, msg_text
 
   def _run_batch(
       self,
@@ -8266,6 +15322,12 @@ class WebPConverterApp:
       concurrency: int = DEFAULT_CONCURRENCY,
       conflict_policy: str = DEFAULT_CONFLICT_POLICY,
       avg_bitrate_kbps: int | None = None,
+      encoder_key: str = DEFAULT_ENCODER,
+      hw_caps: dict[str, dict[str, object]] | None = None,
+      audio_mode: str = DEFAULT_AUDIO_MODE,
+      audio_bitrate_kbps: int = DEFAULT_AUDIO_BITRATE_KBPS,
+      target_res: str | None = None,
+      keep_aspect: bool = True,
   ):
     try:
       with self._batch_lock:
@@ -8286,175 +15348,476 @@ class WebPConverterApp:
           if auto_source_fps
           else self.t("fps_desc_cfr", fps=fallback_fps)
       )
+      enc_label = str(
+          ENCODER_SPECS.get(encoder_key, ENCODER_SPECS[DEFAULT_ENCODER])[
+              "label"
+          ]
+      )
+      batch_size_desc = format_output_size_spec(
+          scale_pct, target_res, keep_aspect, lang=self.language, for_batch=True
+      )
       self.log(
           self.t(
               "log_batch_start",
               total=init_total,
+              encoder=enc_label,
               preset=preset_key,
               workers=worker_count,
               fps_desc=fps_desc,
-              scale=scale_pct,
+              size_desc=batch_size_desc,
               del_status=del_status,
               prev_status=prev_status,
           )
       )
 
-      def _batch_worker():
-        while True:
-          with self._batch_lock:
-            while not self.stop_event.is_set() and not self._batch_tasks:
-              if self._active_worker_count > 0:
-                self._batch_cond.wait(timeout=0.2)
-              else:
-                break
+      # 多檔並行時預先建立／重用獨立常駐子行程池，徹底隔離 GIL 並減少重複啟動開銷
+      effective_workers = min(worker_count, init_total)
+      use_mp_workers = worker_count > 1 and self._prepare_mp_pool(
+          effective_workers
+      )
+      if worker_count <= 1:
+        self._shutdown_mp_pool(timeout=1.0)
 
-            if self.stop_event.is_set() or not self._batch_tasks:
-              if self._active_worker_count == 0:
-                self._batch_active = False
-                self._batch_cond.notify_all()
-              return
+      thread_hw_init_lock = threading.Lock() if (not use_mp_workers and worker_count > 1) else None
+      thread_hw_last_init = (
+          types.SimpleNamespace(value=0.0)
+          if thread_hw_init_lock is not None
+          else None
+      )
 
-            item_id, webp_path, _detected_fps, cached_durs = (
-                self._batch_tasks.popleft()
-            )
-            self._batch_current_item_ids.add(item_id)
-            self._active_worker_count += 1
-            self._batch_started += 1
-            run_idx = self._batch_started
-            cur_total = self._batch_total
+      def _batch_worker(slot_idx: int):
+        first_task = True
+        try:
+          while True:
+            with self._batch_lock:
+              while not self.stop_event.is_set() and not self._batch_tasks:
+                if self._active_worker_count > 0:
+                  self._batch_cond.wait(timeout=0.2)
+                else:
+                  break
 
-          reserved_key: Path | None = None
-          item_completed = False
-          try:
-            if not webp_path.exists():
-              self._set_queue_item_status_by_id(item_id, "failed")
-              self.log(
-                  self.t(
-                      "log_processing_file",
-                      idx=run_idx,
-                      total=cur_total,
-                      name=webp_path.name,
-                  )
+              if self.stop_event.is_set() or not self._batch_tasks:
+                if self._active_worker_count == 0:
+                  self._batch_active = False
+                  self._batch_cond.notify_all()
+                return
+
+              item_id, webp_path, _detected_fps, cached_durs = (
+                  self._batch_tasks.popleft()
               )
-              self.log(self.t("log_missing_source", path=webp_path))
-              continue
+              self._batch_current_item_ids.add(item_id)
+              self._active_worker_count += 1
+              self._batch_started += 1
+              run_idx = self._batch_started
+              cur_total = self._batch_total
 
-            output_mp4, reserved_key, was_renamed = self._reserve_output_path(
-                webp_path, conflict_policy
-            )
-            if output_mp4 is None:
-              self._set_queue_item_status_by_id(item_id, "skipped")
-              self.log(
-                  self.t(
-                      "log_processing_file",
-                      idx=run_idx,
-                      total=cur_total,
-                      name=webp_path.name,
-                  )
-              )
-              self.log(
-                  self.t(
-                      "log_skipped_exists",
-                      name=webp_path.with_suffix(".mp4").name,
-                  )
-              )
-              with self._batch_lock:
-                self._batch_skipped_count += 1
-              continue
-
-            self._set_queue_item_status_by_id(item_id, "processing")
-            self.log(
-                self.t(
-                    "log_processing_file",
-                    idx=run_idx,
-                    total=cur_total,
-                    name=webp_path.name,
-                )
-            )
-            if was_renamed:
-              self.log(self.t("log_renamed_output", name=output_mp4.name))
-
+            reserved_key: Path | None = None
+            item_completed = False
+            item_skipped_existing: Path | None = None
+            item_output_mp4: Path | None = None
+            item_replaced_source = False
+            item_aborted = False
             try:
-              completed = self._convert_single_webp(
-                  item_id,
-                  webp_path,
-                  output_mp4,
-                  fallback_fps,
-                  auto_source_fps,
-                  scale_pct,
-                  preset_key,
-                  cached_durations=cached_durs,
-                  allow_preview=allow_preview,
-                  avg_bitrate_kbps=avg_bitrate_kbps,
-                  worker_count=worker_count,
-              )
-              if not completed:
-                self._set_queue_item_status_by_id(item_id, "pending")
-                self.log(self.t("log_aborted_file", name=output_mp4.name))
+              if not webp_path.exists():
+                self._set_queue_item_status_by_id(item_id, "failed")
+                self.log(
+                    self.t(
+                        "log_processing_file",
+                        idx=run_idx,
+                        total=cur_total,
+                        name=webp_path.name,
+                    )
+                )
+                self.log(self.t("log_missing_source", path=webp_path))
                 continue
 
-              item_completed = True
-              self._set_queue_item_status_by_id(item_id, "done")
-              self.log(self.t("log_done_file", path=output_mp4))
-              with self._batch_lock:
-                self._batch_success_count += 1
-
-              if self.delete_after_convert:
-                try:
-                  webp_path.unlink()
-                  self.log(self.t("log_deleted_source", name=webp_path.name))
-                except OSError as e:
-                  self.log(
-                      self.t("log_delete_warn", name=webp_path.name, err=e)
-                  )
-            except Exception as e:
-              self._set_queue_item_status_by_id(item_id, "failed")
-              self.log(self.t("log_convert_err", err=e))
-          finally:
-            overall_snap: tuple[float, float | None] | None = None
-            with self._batch_lock:
-              if reserved_key is not None:
-                self._reserved_output_paths.discard(reserved_key)
-              item_weight = self._batch_item_weights.pop(item_id, 0.0)
-              active_done = self._batch_active_done_work.pop(item_id, 0.0)
-              if item_completed:
-                self._batch_encoded_work += item_weight
-              elif active_done > 0.0:
-                self._batch_encoded_work += active_done
-              self._batch_current_item_ids.discard(item_id)
-              self._item_live_progress.pop(item_id, None)
-              self._dirty_progress_ids.discard(item_id)
-              self._active_worker_count = max(0, self._active_worker_count - 1)
-              if not self.stop_event.is_set():
-                self._batch_processed += 1
-                overall_snap = self._compute_overall_progress_locked()
-              self._batch_cond.notify_all()
-            if overall_snap is not None:
-              self.root.after(
-                  0,
-                  lambda p=overall_snap[0], e=overall_snap[1]: (
-                      self._apply_overall_progress_ui(p, e, active=True)
-                  ),
+              replace_mp4_mode = (
+                  webp_path.suffix.lower() == ".mp4"
+                  and conflict_policy == "overwrite"
+                  and bool(self.delete_after_convert)
               )
+              output_mp4, reserved_key, was_renamed = self._reserve_output_path(
+                  webp_path,
+                  conflict_policy,
+                  replace_original_mp4=replace_mp4_mode,
+              )
+              if output_mp4 is None:
+                self._set_queue_item_status_by_id(item_id, "skipped")
+                self.log(
+                    self.t(
+                        "log_processing_file",
+                        idx=run_idx,
+                        total=cur_total,
+                        name=webp_path.name,
+                    )
+                )
+                existing_base = get_default_output_mp4_path(webp_path)
+                self.log(
+                    self.t(
+                        "log_skipped_exists",
+                        name=existing_base.name,
+                    )
+                )
+                if existing_base.is_file():
+                  item_skipped_existing = existing_base
+                with self._batch_lock:
+                  self._batch_skipped_count += 1
+                continue
+
+              self._set_queue_item_status_by_id(item_id, "processing")
+              self.log(
+                  self.t(
+                      "log_processing_file",
+                      idx=run_idx,
+                      total=cur_total,
+                      name=webp_path.name,
+                  )
+              )
+              if was_renamed:
+                self.log(self.t("log_renamed_output", name=output_mp4.name))
+              elif (
+                  webp_path.suffix.lower() == ".mp4"
+                  and conflict_policy == "overwrite"
+                  and not replace_mp4_mode
+                  and output_mp4.exists()
+              ):
+                self.log(
+                    self.t("log_overwrite_mp4_target", name=output_mp4.name)
+                )
+
+              try:
+                # 多檔首批開工微幅錯峰，降低多路同時讀檔與硬體初始化尖峰
+                if first_task and slot_idx > 0 and worker_count > 1:
+                  stagger = slot_idx * (0.06 if encoder_key != "cpu" else 0.04)
+                  deadline = time.monotonic() + stagger
+                  while not self.stop_event.is_set():
+                    rem = deadline - time.monotonic()
+                    if rem <= 0.0:
+                      break
+                    time.sleep(min(0.02, rem))
+                first_task = False
+
+                child = (
+                    self._acquire_mp_worker(slot_idx) if use_mp_workers else None
+                )
+                if child is not None:
+                  worker_proc, parent_conn = child
+                  task_payload = {
+                      "webp_path": str(webp_path),
+                      "output_mp4": str(output_mp4),
+                      "fallback_fps": fallback_fps,
+                      "auto_source_fps": auto_source_fps,
+                      "scale_pct": scale_pct,
+                      "preset_key": preset_key,
+                      "cached_durations": cached_durs,
+                      "avg_bitrate_kbps": avg_bitrate_kbps,
+                      "worker_count": worker_count,
+                      "encoder_key": encoder_key,
+                      "hw_caps": hw_caps,
+                      "lang": self.language,
+                      "audio_mode": audio_mode,
+                      "audio_bitrate_kbps": audio_bitrate_kbps,
+                      "target_res": target_res,
+                      "keep_aspect": keep_aspect,
+                  }
+                  parent_conn.send(("task", task_payload))
+                  completed = False
+                  worker_err: str | None = None
+                  while True:
+                    if parent_conn.poll(0.1):
+                      try:
+                        evt = parent_conn.recv()
+                      except (EOFError, OSError, BrokenPipeError) as pipe_err:
+                        worker_err = str(pipe_err)
+                        self._discard_mp_worker(slot_idx)
+                        break
+                      kind = evt[0]
+                      if kind == "log":
+                        self.log(evt[1])
+                      elif kind == "actual_work":
+                        self._set_item_actual_work(item_id, evt[1])
+                      elif kind == "progress":
+                        self._report_item_progress(
+                            item_id,
+                            percent=evt[1],
+                            fps_val=evt[2],
+                            completed_work=evt[3],
+                        )
+                      elif kind == "result":
+                        completed = bool(evt[1])
+                        worker_err = evt[2]
+                        break
+                    elif worker_proc is None or not worker_proc.is_alive():
+                      if not self.stop_event.is_set():
+                        worker_err = "Worker process exited unexpectedly"
+                      self._discard_mp_worker(slot_idx)
+                      break
+                  if worker_err is not None:
+                    raise RuntimeError(worker_err)
+                else:
+                  completed = self._convert_single_webp(
+                      item_id,
+                      webp_path,
+                      output_mp4,
+                      fallback_fps,
+                      auto_source_fps,
+                      scale_pct,
+                      preset_key,
+                      cached_durations=cached_durs,
+                      allow_preview=allow_preview,
+                      avg_bitrate_kbps=avg_bitrate_kbps,
+                      worker_count=worker_count,
+                      encoder_key=encoder_key,
+                      hw_caps=hw_caps,
+                      hw_init_lock=thread_hw_init_lock,
+                      hw_last_init=thread_hw_last_init,
+                      audio_mode=audio_mode,
+                      audio_bitrate_kbps=audio_bitrate_kbps,
+                      target_res=target_res,
+                      keep_aspect=keep_aspect,
+                  )
+                if not completed:
+                  item_aborted = True
+                  self._set_queue_item_status_by_id(item_id, "pending")
+                  self.log(self.t("log_aborted_file", name=output_mp4.name))
+                  continue
+
+                item_completed = True
+                item_output_mp4 = output_mp4
+                is_mp4_src = webp_path.suffix.lower() == ".mp4"
+                default_out_mp4 = get_default_output_mp4_path(webp_path)
+                used_staging = replace_mp4_mode and not _is_same_file_path(
+                    output_mp4, default_out_mp4
+                )
+
+                self._set_queue_item_status_by_id(item_id, "done")
+                with self._batch_lock:
+                  self._batch_success_count += 1
+
+                if self.delete_after_convert:
+                  if _is_same_file_path(webp_path, output_mp4):
+                    self.log(self.t("log_done_file", path=output_mp4))
+                    self.log(
+                        self.t(
+                            "log_delete_skip_same_file", name=webp_path.name
+                        )
+                    )
+                  else:
+                    if not used_staging:
+                      self.log(self.t("log_done_file", path=output_mp4))
+                    deleted_ok = False
+                    try:
+                      webp_path.unlink()
+                      deleted_ok = True
+                      self.log(
+                          self.t("log_deleted_source", name=webp_path.name)
+                      )
+                    except OSError as e:
+                      self.log(
+                          self.t(
+                              "log_delete_warn", name=webp_path.name, err=e
+                          )
+                      )
+
+                    if deleted_ok and is_mp4_src and conflict_policy == "overwrite":
+                      try:
+                        os.replace(output_mp4, webp_path)
+                        item_output_mp4 = webp_path
+                        item_replaced_source = True
+                        self.log(
+                            self.t("log_renamed_back_source", path=webp_path)
+                        )
+                      except OSError as e:
+                        self.log(
+                            self.t(
+                                "log_rename_back_warn",
+                                name=webp_path.name,
+                                err=e,
+                            )
+                        )
+                        if used_staging:
+                          self.log(self.t("log_done_file", path=output_mp4))
+                    elif used_staging:
+                      self.log(self.t("log_done_file", path=output_mp4))
+                else:
+                  if used_staging:
+                    with self._batch_lock:
+                      default_is_src = (
+                          _norm_path_key(default_out_mp4)
+                          in self._batch_source_paths
+                      )
+                    if not default_is_src:
+                      try:
+                        os.replace(output_mp4, default_out_mp4)
+                        item_output_mp4 = default_out_mp4
+                      except OSError:
+                        pass
+                  self.log(self.t("log_done_file", path=item_output_mp4))
+              except Exception as e:
+                self._set_queue_item_status_by_id(item_id, "failed")
+                self.log(self.t("log_convert_err", err=e))
+            finally:
+              overall_snap: tuple[float, float | None] | None = None
+              ready_merge_snap: dict | None = None
+              with self._batch_lock:
+                if reserved_key is not None:
+                  self._reserved_output_paths.discard(reserved_key)
+                item_weight = self._batch_item_weights.pop(item_id, 0.0)
+                active_done = self._batch_active_done_work.pop(item_id, 0.0)
+                if item_completed:
+                  self._batch_encoded_work += item_weight
+                elif active_done > 0.0:
+                  self._batch_encoded_work += active_done
+                self._batch_current_item_ids.discard(item_id)
+                self._item_live_progress.pop(item_id, None)
+                self._dirty_progress_ids.discard(item_id)
+
+                # 回報合併群組內此檔案結果；若整組最後一檔剛完成，於此工作執行緒立即接續合併
+                mg_id = self._batch_item_to_merge.get(item_id)
+                if mg_id is not None and mg_id in self._batch_merge_groups:
+                  mg = self._batch_merge_groups[mg_id]
+                  if item_completed and item_output_mp4 is not None:
+                    mg["part_paths"][item_id] = item_output_mp4
+                    if item_replaced_source:
+                      mg.setdefault("replaced_source_ids", set()).add(item_id)
+                  elif item_skipped_existing is not None:
+                    mg["part_paths"][item_id] = item_skipped_existing
+                  elif item_aborted or self.stop_event.is_set():
+                    mg["aborted_ids"].add(item_id)
+                  else:
+                    mg["failed_ids"].add(item_id)
+
+                  done_ids = (
+                      set(mg["part_paths"].keys())
+                      | mg["failed_ids"]
+                      | mg["aborted_ids"]
+                  )
+                  if (
+                      not mg["triggered"]
+                      and all(iid in done_ids for iid in mg["item_ids"])
+                  ):
+                    mg["triggered"] = True
+                    ready_merge_snap = {
+                        "id": mg["id"],
+                        "item_ids": list(mg["item_ids"]),
+                        "source_paths": list(mg.get("source_paths", [])),
+                        "source_path_by_id": dict(
+                            mg.get("source_path_by_id", {})
+                        ),
+                        "replaced_source_ids": set(
+                            mg.get("replaced_source_ids", set())
+                        ),
+                        "output_dir": mg["output_dir"],
+                        "output_name": mg["output_name"],
+                        "delete_parts": mg["delete_parts"],
+                        "part_paths": dict(mg["part_paths"]),
+                        "failed_ids": set(mg["failed_ids"]),
+                        "aborted_ids": set(mg["aborted_ids"]),
+                    }
+
+                if not self.stop_event.is_set():
+                  self._batch_processed += 1
+                  overall_snap = self._compute_overall_progress_locked()
+
+                if ready_merge_snap is None:
+                  self._active_worker_count = max(0, self._active_worker_count - 1)
+                  self._batch_cond.notify_all()
+
+              if overall_snap is not None:
+                self._safe_ui_after(
+                    0,
+                    lambda p=overall_snap[0], e=overall_snap[1]: (
+                        self._apply_overall_progress_ui(p, e, active=True)
+                    ),
+                )
+
+              if ready_merge_snap is not None:
+                try:
+                  self._execute_merge_group(
+                      ready_merge_snap,
+                      fallback_fps=fallback_fps,
+                      preset_key=preset_key,
+                      conflict_policy=conflict_policy,
+                      avg_bitrate_kbps=avg_bitrate_kbps,
+                      worker_count=worker_count,
+                      encoder_key=encoder_key,
+                      hw_caps=hw_caps,
+                      audio_mode=audio_mode,
+                      audio_bitrate_kbps=audio_bitrate_kbps,
+                  )
+                finally:
+                  with self._batch_lock:
+                    self._active_worker_count = max(
+                        0, self._active_worker_count - 1
+                    )
+                    self._batch_cond.notify_all()
+        finally:
+          pass
 
       workers = [
-          threading.Thread(target=_batch_worker, daemon=True)
-          for _ in range(worker_count)
+          threading.Thread(target=_batch_worker, args=(idx,), daemon=True)
+          for idx in range(worker_count)
       ]
       for w in workers:
         w.start()
       for w in workers:
         w.join()
 
+      # 保底處理所有成員已事前完成而尚未觸發的合併群組
+      if not self.stop_event.is_set():
+        leftover_snaps: list[dict] = []
+        with self._batch_lock:
+          for mg in self._batch_merge_groups.values():
+            if not mg["triggered"]:
+              mg["triggered"] = True
+              leftover_snaps.append({
+                  "id": mg["id"],
+                  "item_ids": list(mg["item_ids"]),
+                  "source_paths": list(mg.get("source_paths", [])),
+                  "source_path_by_id": dict(mg.get("source_path_by_id", {})),
+                  "replaced_source_ids": set(
+                      mg.get("replaced_source_ids", set())
+                  ),
+                  "output_dir": mg["output_dir"],
+                  "output_name": mg["output_name"],
+                  "delete_parts": mg["delete_parts"],
+                  "part_paths": dict(mg["part_paths"]),
+                  "failed_ids": set(mg["failed_ids"]),
+                  "aborted_ids": set(mg["aborted_ids"]),
+              })
+        for snap in leftover_snaps:
+          if self.stop_event.is_set():
+            break
+          self._execute_merge_group(
+              snap,
+              fallback_fps=fallback_fps,
+              preset_key=preset_key,
+              conflict_policy=conflict_policy,
+              avg_bitrate_kbps=avg_bitrate_kbps,
+              worker_count=worker_count,
+              encoder_key=encoder_key,
+              hw_caps=hw_caps,
+              audio_mode=audio_mode,
+              audio_bitrate_kbps=audio_bitrate_kbps,
+          )
+
+      now_done = time.monotonic()
       with self._batch_lock:
         self._batch_active = False
         success_count = self._batch_success_count
         skipped_count = self._batch_skipped_count
+        merged_count = self._batch_merged_count
+        deleted_parts_count = self._batch_deleted_parts_count
         final_total = self._batch_total
+        total_elapsed_sec = self._get_batch_wall_elapsed_locked(now_done)
 
       aborted_batch = self.stop_event.is_set()
-      self.root.after(
-          0, lambda done=not aborted_batch: self._finish_overall_progress_ui(done)
+      elapsed_str = format_elapsed(total_elapsed_sec)
+      self._safe_ui_after(
+          0,
+          lambda done=not aborted_batch, el=(
+              None if aborted_batch else total_elapsed_sec
+          ): self._finish_overall_progress_ui(done, elapsed_sec=el),
       )
 
       if aborted_batch:
@@ -8474,42 +15837,21 @@ class WebPConverterApp:
               )
           )
       else:
-        if skipped_count > 0:
-          self.log(
-              self.t(
-                  "log_batch_finished_skip",
-                  success=success_count,
-                  skipped=skipped_count,
-                  total=final_total,
-              )
-          )
-          self.root.after(
-              0,
-              lambda sc=success_count, sk=skipped_count, ft=final_total: (
-                  messagebox.showinfo(
-                      self.t("dlg_title_done"),
-                      self.t(
-                          "msg_batch_done_skip",
-                          success=sc,
-                          skipped=sk,
-                          total=ft,
-                      ),
-                  )
-              ),
-          )
-        else:
-          self.log(
-              self.t(
-                  "log_batch_finished", success=success_count, total=final_total
-              )
-          )
-          self.root.after(
-              0,
-              lambda sc=success_count, ft=final_total: messagebox.showinfo(
-                  self.t("dlg_title_done"),
-                  self.t("msg_batch_done", success=sc, total=ft),
-              ),
-          )
+        log_done_text, msg_done_text = self._format_batch_completion_texts(
+            success_count=success_count,
+            skipped_count=skipped_count,
+            final_total=final_total,
+            elapsed_str=elapsed_str,
+            merged_count=merged_count,
+            deleted_parts_count=deleted_parts_count,
+        )
+        self.log(log_done_text)
+        self._safe_ui_after(
+            0,
+            lambda title=self.t("dlg_title_done"), body=msg_done_text: (
+                messagebox.showinfo(title, body)
+            ),
+        )
 
     finally:
       self._priority_guard.leave_conversion()
@@ -8517,6 +15859,9 @@ class WebPConverterApp:
         self._batch_active = False
         self._batch_current_item_ids.clear()
         self._reserved_output_paths.clear()
+        self._batch_source_paths.clear()
+        self._batch_merge_groups.clear()
+        self._batch_item_to_merge.clear()
         self._active_worker_count = 0
         self._item_live_progress.clear()
         self._dirty_progress_ids.clear()
@@ -8524,13 +15869,16 @@ class WebPConverterApp:
         self._batch_active_done_work.clear()
         self._batch_pause_started_ts = None
         self._batch_cond.notify_all()
-      self.root.after(0, self._cancel_eta_tick)
-      self.root.after(0, self._clear_all_inline_progress_bars)
+      if self.stop_event.is_set():
+        self._shutdown_mp_pool(timeout=2.0)
+      self._safe_ui_after(0, self._cancel_eta_tick)
+      self._safe_ui_after(0, self._clear_all_inline_progress_bars)
       self.stop_preview()
       self.set_controls_state(running=False)
 
 
 if __name__ == "__main__":
+  multiprocessing.freeze_support()
   enable_windows_dpi_awareness()
   root = tk.Tk()
   app = WebPConverterApp(root)
