@@ -8,6 +8,7 @@ from fractions import Fraction
 import io
 import json
 import locale
+import math
 import multiprocessing
 import os
 from pathlib import Path
@@ -20,7 +21,7 @@ import threading
 import time
 import types
 import av
-from PIL import Image, ImageSequence
+from PIL import Image, ImageChops, ImageSequence
 
 _IS_WORKER_PROCESS = multiprocessing.current_process().name != "MainProcess"
 if not _IS_WORKER_PROCESS:
@@ -28,6 +29,7 @@ if not _IS_WORKER_PROCESS:
   from tkinter import filedialog, font as tkfont, messagebox, scrolledtext, ttk
   from PIL import ImageTk
   _TK_CANVAS_BASE = tk.Canvas
+  _TK_FRAME_BASE = ttk.Frame
 else:
   tk = None  # type: ignore[assignment]
   filedialog = None  # type: ignore[assignment]
@@ -37,13 +39,21 @@ else:
   ttk = None  # type: ignore[assignment]
   ImageTk = None  # type: ignore[assignment]
   _TK_CANVAS_BASE = object
+  _TK_FRAME_BASE = object
 
-APP_VERSION = "v1.1"
+APP_VERSION = "v1.1.1"
 
 PREVIEW_MAX_CACHE = (3840, 2160)
 PREVIEW_MAX_FPS = 60  # 待機動畫預覽播放與畫面更新上限（60 FPS）
 CONV_PREVIEW_MAX_FPS = 12  # 轉檔中預覽推送上限（12 Hz，降低對編碼效能的影響）
 DECODE_QUEUE_MAXSIZE = 4  # 單檔解碼/編碼雙執行緒管線緩衝上限
+SCALE_INTERPOLATION = "LANCZOS"  # 轉檔縮放與色度轉換插值演算法（Lanczos 保留邊緣銳利度）
+AUTO_CROP_PIXEL_THRESHOLD = 18  # 自動裁剪：RGB 最大通道值超過此值視為有效畫面像素（抗壓縮雜訊）
+AUTO_CROP_MEAN_THRESHOLD = 12  # 自動裁剪：單列／單行平均亮度低於此值且有效像素比例不足時判定為黑框
+AUTO_CROP_ACTIVE_BYTE_TH = 3  # 自動裁剪：BOX 降採樣有效像素遮罩門檻（3/255 ≈ 1.2%）
+AUTO_CROP_MIN_BAR_PX = 4  # 自動裁剪：單邊黑框小於此像素數時忽略，避免邊緣微幅誤裁
+AUTO_CROP_SAMPLE_COUNT = 8  # 自動裁剪：多時間點抽樣影格數上限
+_AUTO_CROP_MASK_LUT = [255 if i > AUTO_CROP_PIXEL_THRESHOLD else 0 for i in range(256)]
 SCAN_MAX_WORKERS = min(8, max(2, os.cpu_count() or 4))
 HW_INIT_STAGGER_SEC = 0.15  # 多檔硬體編碼初始化錯峰間隔（秒）
 WORKER_SPAWN_STAGGER_SEC = 0.035  # 子行程並發啟動錯峰間隔（秒）
@@ -88,6 +98,26 @@ ENCODER_KEYS = (
 )
 DEFAULT_ENCODER = "cpu"
 
+# Intel QSV (hevc_qsv) 內定高畫質編碼參數
+QSV_DEFAULT_OPTS: dict[str, str] = {
+    "preset": "veryslow",
+    "low_power": "1",
+    "global_quality": "5",
+    "look_ahead": "1",
+    "look_ahead_depth": "40",
+    "max_qp_i": "16",
+    "max_qp_p": "18",
+    "max_qp_b": "21",
+    "extbrc": "1",
+    "mbbrc": "1",
+    "adaptive_i": "1",
+    "adaptive_b": "1",
+    "b_strategy": "1",
+    "colorspace": "bt709",
+    "color_primaries": "bt709",
+    "color_trc": "bt709",
+}
+
 PRESET_KEYS = ("ultrafast", "veryfast", "fast", "medium", "slow")
 DEFAULT_PRESET = "fast"
 CONCURRENCY_OPTIONS = ("1", "2", "3", "4")
@@ -96,6 +126,8 @@ CONFLICT_KEYS = ("overwrite", "rename", "skip")
 DEFAULT_CONFLICT_POLICY = "overwrite"
 DEFAULT_AVG_BITRATE_KBPS = 2000
 MAX_AVG_BITRATE_KBPS = 1000000
+AVG_BITRATE_MAXRATE_RATIO = 1.8
+AVG_BITRATE_BUFSIZE_RATIO = 3.6
 AUDIO_MODE_KEYS = ("copy", "aac", "mute")
 DEFAULT_AUDIO_MODE = "copy"
 DEFAULT_AUDIO_BITRATE_KBPS = 128
@@ -135,7 +167,7 @@ LANG_FONT_CANDIDATES = {
 
 TRANSLATIONS: dict[str, dict[str, str]] = {
     "zh_TW": {
-        "app_title": "動圖 / 影片批次轉 MP4 {version} (H.265)",
+        "app_title": "WebP2MP4 {version}",
         "preset_ultrafast": "最快 (ultrafast)",
         "preset_veryfast": "極快 (veryfast)",
         "preset_fast": "快速 (fast)",
@@ -152,6 +184,8 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "btn_browse": "瀏覽...",
         "lbl_output_fps": "輸出 FPS:",
         "chk_same_fps": "和來源一樣",
+        "chk_auto_crop": "自動裁剪",
+        "tip_auto_crop": "自動偵測 MP4 / WebM 影片上下左右黑框並裁切去除（僅套用於影片檔案）",
         "btn_start": "開始",
         "btn_pause": "暫停",
         "btn_resume": "繼續",
@@ -314,7 +348,12 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "mode_cfr": "CFR {fps} FPS",
         "mode_video_src": "沿用來源 ({fps} FPS)",
         "log_file_spec": "  -> 解析度: {src_w}x{src_h} -> {dst_w}x{dst_h} ({size_desc}) | 輸出模式: {mode}",
+        "log_auto_crop_detected": "  -> 自動裁剪: {src_w}x{src_h} -> {crop_w}x{crop_h} (上:{top} 下:{bottom} 左:{left} 右:{right})",
+        "log_auto_crop_none": "  -> 自動裁剪: 未偵測到黑框, 維持原畫面",
         "log_audio_transcode_compat": "  [提示] 來源音訊 ({codec}) 與 MP4 不相容, 自動轉碼為 AAC {kbps} kbps.",
+        "log_skipped_corrupt_packets": "  [提示] 已略過來源損壞封包 ({detail}), 其餘內容正常完成轉檔.",
+        "corrupt_pkt_video": "視訊 {count} 個",
+        "corrupt_pkt_audio": "音訊 {count} 個",
         "log_delete_skip_same_file": "  -> 目標檔已覆蓋原檔, 略過刪除原檔: {name}",
         "log_renamed_back_source": "  -> 完成檔已更名為原檔名: {path}",
         "log_rename_back_warn": "  [警告] 無法將完成檔更名為原檔名 ({name}): {err}",
@@ -322,12 +361,15 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "fps_desc_vfr": "自動沿用原檔延遲 VFR (備援 {fps} FPS)",
         "fps_desc_cfr": "{fps} FPS (CFR)",
         "log_hw_fallback": "  [提示] {encoder} 無法編碼此檔案 ({err}), 自動改用 CPU 編碼.",
+        "log_encoder_effective": "  -> 實際編碼參數: {codec} | {params}",
         "log_batch_start": "共 {total} 個檔案, 編碼器 {encoder} / preset={preset} / 同時轉檔 {workers} / {fps_desc} / {size_desc} 開始轉檔 (刪原檔: {del_status} / 預覽: {prev_status}; 轉檔中可隨時拖放新增檔案)...\n",
         "log_processing_file": "[{idx}/{total}] 處理中: {name}",
         "log_missing_source": "  [錯誤] 找不到來源檔案 (可能已被移動或刪除): {path}",
         "log_aborted_file": "  -> 已中斷並清除未完成檔案: {name}",
         "log_done_file": "  -> 完成: {path}",
         "log_deleted_source": "  -> 已刪除原檔: {name}",
+        "log_deleted_source_recycle": "  -> 已將原檔移至資源回收筒: {name}",
+        "log_deleted_source_virtual": "  -> 原檔位於虛擬磁碟 ({reason}), 已永久刪除原檔: {name}",
         "log_delete_warn": "  [警告] 無法刪除原檔 ({name}): {err}",
         "log_convert_err": "  [錯誤] 轉檔失敗: {err}",
         "log_skipped_exists": "  -> 已略過 (目標檔已存在): {name}",
@@ -355,7 +397,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "log_merge_drag_incompatible": "  [提示] 無法加入合併群組: 所選檔案解析度與群組 ({w}x{h}) 不一致或無法辨識.",
     },
     "zh_CN": {
-        "app_title": "动图 / 视频批量转 MP4 {version} (H.265)",
+        "app_title": "WebP2MP4 {version}",
         "preset_ultrafast": "最快 (ultrafast)",
         "preset_veryfast": "极快 (veryfast)",
         "preset_fast": "快速 (fast)",
@@ -372,6 +414,8 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "btn_browse": "浏览...",
         "lbl_output_fps": "输出 FPS:",
         "chk_same_fps": "与源一致",
+        "chk_auto_crop": "自动裁剪",
+        "tip_auto_crop": "自动检测 MP4 / WebM 视频上下左右黑边并裁剪去除（仅适用于视频文件）",
         "btn_start": "开始",
         "btn_pause": "暂停",
         "btn_resume": "继续",
@@ -534,7 +578,12 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "mode_cfr": "CFR {fps} FPS",
         "mode_video_src": "沿用源帧率 ({fps} FPS)",
         "log_file_spec": "  -> 分辨率: {src_w}x{src_h} -> {dst_w}x{dst_h} ({size_desc}) | 输出模式: {mode}",
+        "log_auto_crop_detected": "  -> 自动裁剪: {src_w}x{src_h} -> {crop_w}x{crop_h} (上:{top} 下:{bottom} 左:{left} 右:{right})",
+        "log_auto_crop_none": "  -> 自动裁剪: 未检测到黑边, 保持原画面",
         "log_audio_transcode_compat": "  [提示] 源音频 ({codec}) 与 MP4 不兼容, 自动转码为 AAC {kbps} kbps.",
+        "log_skipped_corrupt_packets": "  [提示] 已跳过源损坏数据包 ({detail}), 其余内容正常完成转码.",
+        "corrupt_pkt_video": "视频 {count} 个",
+        "corrupt_pkt_audio": "音频 {count} 个",
         "log_delete_skip_same_file": "  -> 目标文件已覆盖原文件, 跳过删除原文件: {name}",
         "log_renamed_back_source": "  -> 完成文件已更名为原文件名: {path}",
         "log_rename_back_warn": "  [警告] 无法将完成文件更名为原文件名 ({name}): {err}",
@@ -542,12 +591,15 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "fps_desc_vfr": "自动沿用原文件延迟 VFR (备用 {fps} FPS)",
         "fps_desc_cfr": "{fps} FPS (CFR)",
         "log_hw_fallback": "  [提示] {encoder} 无法编码此文件 ({err}), 自动改用 CPU 编码.",
+        "log_encoder_effective": "  -> 实际编码参数: {codec} | {params}",
         "log_batch_start": "共 {total} 个文件, 编码器 {encoder} / preset={preset} / 同时转码 {workers} / {fps_desc} / {size_desc} 开始转码 (删原文件: {del_status} / 预览: {prev_status}; 转码中可随时拖放新增文件)...\n",
         "log_processing_file": "[{idx}/{total}] 处理中: {name}",
         "log_missing_source": "  [错误] 找不到源文件 (可能已被移动或删除): {path}",
         "log_aborted_file": "  -> 已中断并清除未完成文件: {name}",
         "log_done_file": "  -> 完成: {path}",
         "log_deleted_source": "  -> 已删除原文件: {name}",
+        "log_deleted_source_recycle": "  -> 已将原文件移至回收站: {name}",
+        "log_deleted_source_virtual": "  -> 原文件位于虚拟磁盘 ({reason}), 已永久删除原文件: {name}",
         "log_delete_warn": "  [警告] 无法删除原文件 ({name}): {err}",
         "log_convert_err": "  [错误] 转码失败: {err}",
         "log_skipped_exists": "  -> 已跳过 (目标文件已存在): {name}",
@@ -575,7 +627,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "log_merge_drag_incompatible": "  [提示] 无法加入合并分组: 所选文件分辨率与分组 ({w}x{h}) 不一致或无法识别.",
     },
     "en": {
-        "app_title": "Anim / Video to MP4 Batch Converter {version} (H.265)",
+        "app_title": "WebP2MP4 {version}",
         "preset_ultrafast": "Ultra Fast (ultrafast)",
         "preset_veryfast": "Very Fast (veryfast)",
         "preset_fast": "Fast (fast)",
@@ -592,6 +644,8 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "btn_browse": "Browse...",
         "lbl_output_fps": "Output FPS:",
         "chk_same_fps": "Same as source",
+        "chk_auto_crop": "Auto Crop",
+        "tip_auto_crop": "Automatically detect and crop top/bottom/left/right black bars on MP4 & WebM videos",
         "btn_start": "Start",
         "btn_pause": "Pause",
         "btn_resume": "Resume",
@@ -754,7 +808,12 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "mode_cfr": "CFR {fps} FPS",
         "mode_video_src": "Source ({fps} FPS)",
         "log_file_spec": "  -> Resolution: {src_w}x{src_h} -> {dst_w}x{dst_h} ({size_desc}) | Mode: {mode}",
+        "log_auto_crop_detected": "  -> Auto Crop: {src_w}x{src_h} -> {crop_w}x{crop_h} (T:{top} B:{bottom} L:{left} R:{right})",
+        "log_auto_crop_none": "  -> Auto Crop: No black bars detected, keeping full frame",
         "log_audio_transcode_compat": "  [Info] Source audio ({codec}) is not MP4-compatible; transcoding to AAC {kbps} kbps.",
+        "log_skipped_corrupt_packets": "  [Info] Skipped corrupt source packet(s) ({detail}) and completed conversion.",
+        "corrupt_pkt_video": "video: {count}",
+        "corrupt_pkt_audio": "audio: {count}",
         "log_delete_skip_same_file": "  -> Output replaced source file; skipping source deletion: {name}",
         "log_renamed_back_source": "  -> Renamed output file to original name: {path}",
         "log_rename_back_warn": "  [Warning] Could not rename output to original name ({name}): {err}",
@@ -762,12 +821,15 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "fps_desc_vfr": "Source VFR (fallback {fps} FPS)",
         "fps_desc_cfr": "{fps} FPS (CFR)",
         "log_hw_fallback": "  [Info] {encoder} failed for this file ({err}), falling back to CPU.",
+        "log_encoder_effective": "  -> Effective encoder args: {codec} | {params}",
         "log_batch_start": "Starting conversion of {total} file(s), encoder={encoder} / preset={preset} / parallel {workers} / {fps_desc} / {size_desc} (delete source: {del_status} / preview: {prev_status}; drop files anytime to append)...\n",
         "log_processing_file": "[{idx}/{total}] Processing: {name}",
         "log_missing_source": "  [Error] Source file not found (moved or deleted): {path}",
         "log_aborted_file": "  -> Aborted and removed incomplete file: {name}",
         "log_done_file": "  -> Done: {path}",
         "log_deleted_source": "  -> Deleted source: {name}",
+        "log_deleted_source_recycle": "  -> Moved source to Recycle Bin: {name}",
+        "log_deleted_source_virtual": "  -> Source on virtual drive ({reason}), permanently deleted: {name}",
         "log_delete_warn": "  [Warning] Could not delete source ({name}): {err}",
         "log_convert_err": "  [Error] Conversion failed: {err}",
         "log_skipped_exists": "  -> Skipped (target already exists): {name}",
@@ -795,7 +857,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "log_merge_drag_incompatible": "  [Info] Cannot add to merge group: resolution does not match group ({w}x{h}).",
     },
     "ja": {
-        "app_title": "動画像 / 動画 一括 MP4 変換 {version} (H.265)",
+        "app_title": "WebP2MP4 {version}",
         "preset_ultrafast": "最速 (ultrafast)",
         "preset_veryfast": "超高速 (veryfast)",
         "preset_fast": "高速 (fast)",
@@ -812,6 +874,8 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "btn_browse": "参照...",
         "lbl_output_fps": "出力 FPS:",
         "chk_same_fps": "元と同じ",
+        "chk_auto_crop": "自動トリミング",
+        "tip_auto_crop": "MP4 / WebM 動画の上下左右の黒帯を自動検出してトリミングします（動画ファイルのみ）",
         "btn_start": "開始",
         "btn_pause": "一時停止",
         "btn_resume": "再開",
@@ -974,7 +1038,12 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "mode_cfr": "CFR {fps} FPS",
         "mode_video_src": "元フレームレート維持 ({fps} FPS)",
         "log_file_spec": "  -> 解像度: {src_w}x{src_h} -> {dst_w}x{dst_h} ({size_desc}) | 出力モード: {mode}",
+        "log_auto_crop_detected": "  -> 自動トリミング: {src_w}x{src_h} -> {crop_w}x{crop_h} (上:{top} 下:{bottom} 左:{left} 右:{right})",
+        "log_auto_crop_none": "  -> 自動トリミング: 黒帯なし、元のサイズを維持",
         "log_audio_transcode_compat": "  [情報] 元の音声 ({codec}) は MP4 非互換のため AAC {kbps} kbps で再エンコードします.",
+        "log_skipped_corrupt_packets": "  [情報] ソースの破損パケット ({detail}) をスキップして変換を完了しました.",
+        "corrupt_pkt_video": "映像 {count} 件",
+        "corrupt_pkt_audio": "音声 {count} 件",
         "log_delete_skip_same_file": "  -> 元ファイルを上書きしたため削除をスキップしました: {name}",
         "log_renamed_back_source": "  -> 変換後ファイルを元のファイル名に変更しました: {path}",
         "log_rename_back_warn": "  [警告] 変換後ファイルを元のファイル名に変更できませんでした ({name}): {err}",
@@ -982,12 +1051,15 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "fps_desc_vfr": "元フレーム遅延 VFR (予備 {fps} FPS)",
         "fps_desc_cfr": "{fps} FPS (CFR)",
         "log_hw_fallback": "  [情報] {encoder} でこのファイルをエンコードできませんでした ({err}), CPU に切り替えます.",
+        "log_encoder_effective": "  -> 実際のエンコード引数: {codec} | {params}",
         "log_batch_start": "計 {total} 件のファイルを変換開始, エンコーダ={encoder} / preset={preset} / 同時変換 {workers} / {fps_desc} / {size_desc} (元削除: {del_status} / プレビュー: {prev_status}; 変換中もファイル追加可能)...\n",
         "log_processing_file": "[{idx}/{total}] 処理中: {name}",
         "log_missing_source": "  [エラー] 元ファイルが見つかりません (移動または削除済みの可能性): {path}",
         "log_aborted_file": "  -> 中止して未完了ファイルを削除しました: {name}",
         "log_done_file": "  -> 完了: {path}",
         "log_deleted_source": "  -> 元ファイルを削除しました: {name}",
+        "log_deleted_source_recycle": "  -> 元ファイルをゴミ箱へ移動しました: {name}",
+        "log_deleted_source_virtual": "  -> 仮想ドライブ上の元ファイル ({reason}) を完全に削除しました: {name}",
         "log_delete_warn": "  [警告] 元ファイルを削除できませんでした ({name}): {err}",
         "log_convert_err": "  [エラー] 変換失敗: {err}",
         "log_skipped_exists": "  -> スキップ (出力先が既に存在): {name}",
@@ -1125,6 +1197,32 @@ BELOW_NORMAL_PRIORITY_CLASS = 0x00004000
 THREAD_PRIORITY_NORMAL = 0
 THREAD_PRIORITY_ABOVE_NORMAL = 1
 THREAD_PRIORITY_ERROR_RETURN = 0x7FFFFFFF
+
+# Windows 虛擬磁碟偵測與資源回收筒常數
+DRIVE_REMOTE = 4
+DRIVE_CDROM = 5
+DRIVE_RAMDISK = 6
+IOCTL_STORAGE_QUERY_PROPERTY = 0x002D1400
+BUS_TYPE_VIRTUAL = 14
+BUS_TYPE_FILE_BACKED_VIRTUAL = 15
+_PHYSICAL_LOCAL_FS_NAMES = frozenset({"ntfs", "fat32", "fat", "exfat", "refs", "udf"})
+_RAMDISK_VENDOR_PRODUCT_HINTS = (
+    "ramdisk",
+    "ram disk",
+    "imdisk",
+    "softperfect",
+    "primo ramdisk",
+    "dataram",
+    "radeon ramdisk",
+    "arsenal ramdisk",
+    "romex",
+)
+FO_DELETE = 0x0003
+FOF_SILENT = 0x0004
+FOF_NOCONFIRMATION = 0x0010
+FOF_ALLOWUNDO = 0x0040
+FOF_NOERRORUI = 0x0400
+COINIT_APARTMENTTHREADED = 0x2
 
 
 def get_config_path() -> Path:
@@ -1498,11 +1596,39 @@ def compute_drag_autoscroll(
   return direction * 16, 20
 
 
-def format_fps(fps: float | int) -> str:
-  """將 FPS 格式化為簡潔字串（整數不帶小數點，其餘保留 1 位小數）"""
+_NTSC_FPS_SPECS: tuple[tuple[Fraction, str], ...] = (
+    (Fraction(12000, 1001), "11.988"),
+    (Fraction(15000, 1001), "14.985"),
+    (Fraction(24000, 1001), "23.976"),
+    (Fraction(30000, 1001), "29.97"),
+    (Fraction(48000, 1001), "47.952"),
+    (Fraction(60000, 1001), "59.94"),
+    (Fraction(120000, 1001), "119.88"),
+)
+
+
+def _match_ntsc_fps(val: float) -> tuple[Fraction, str] | None:
+  """辨識標準 NTSC 分數幀率（23.976 / 29.97 / 59.94 等），避免被誤吸附為整數"""
+  for frac, label in _NTSC_FPS_SPECS:
+    target = float(frac)
+    tol = max(0.004, target * 0.0002)
+    if abs(val - target) <= tol:
+      return frac, label
+  return None
+
+
+def format_fps(fps: float | int | Fraction) -> str:
+  """將 FPS 格式化為精確簡潔字串（正確顯示 23.976 / 29.97 / 59.94 等 NTSC 小數，不誤四捨五入成整數）"""
   val = float(fps)
-  if abs(val - round(val)) < 0.05 and round(val) >= 1:
+  ntsc = _match_ntsc_fps(val)
+  if ntsc is not None:
+    return ntsc[1]
+  if abs(val - round(val)) < 0.005 and round(val) >= 1:
     return str(int(round(val)))
+  if abs(val - round(val)) < 0.055:
+    if abs(val - round(val, 2)) < 0.002:
+      return f"{val:.2f}".rstrip("0").rstrip(".")
+    return f"{val:.3f}".rstrip("0").rstrip(".")
   return f"{val:.1f}"
 
 
@@ -1533,6 +1659,27 @@ def format_elapsed(seconds: float | None) -> str:
   if val < 0.95:
     return f"{val:.1f}s"
   return format_eta(val)
+
+
+def format_timeline_time(cur_sec: float, dur_sec: float) -> str:
+  """格式化影片預覽時間軸之目前時間／總長度（<60s 顯示 0.1s 精度，其餘顯示 MM:SS 或 HH:MM:SS）"""
+  d = max(0.0, float(dur_sec))
+  c = max(0.0, min(d, float(cur_sec)))
+  if d < 60.0:
+    d_tenths = int(round(d * 10.0))
+    c_tenths = min(d_tenths, int(round(c * 10.0)))
+    cm, cs_t = divmod(c_tenths, 600)
+    dm, ds_t = divmod(d_tenths, 600)
+    return f"{cm:02d}:{cs_t / 10.0:04.1f} / {dm:02d}:{ds_t / 10.0:04.1f}"
+  di = int(round(d))
+  ci = min(di, int(round(c)))
+  if di < 3600:
+    return f"{ci // 60:02d}:{ci % 60:02d} / {di // 60:02d}:{di % 60:02d}"
+  ch, crem = divmod(ci, 3600)
+  cm, cs = divmod(crem, 60)
+  dh, drem = divmod(di, 3600)
+  dm, ds = divmod(drem, 60)
+  return f"{ch:02d}:{cm:02d}:{cs:02d} / {dh:02d}:{dm:02d}:{ds:02d}"
 
 
 def is_video_media_path(path: Path) -> bool:
@@ -1631,6 +1778,357 @@ def _is_same_file_path(p1: Path, p2: Path) -> bool:
   return _norm_path_key(p1) == _norm_path_key(p2)
 
 
+def _normalize_win32_path_str(file_path: Path) -> tuple[str, bool]:
+  """正規化 Windows 絕對路徑並判斷是否為 UNC 網路路徑"""
+  raw = os.path.abspath(str(file_path))
+  if raw.startswith("\\\\?\\UNC\\"):
+    return "\\\\" + raw[8:], True
+  if raw.startswith("\\\\?\\"):
+    return raw[4:], False
+  if raw.startswith("\\\\"):
+    return raw, True
+  return raw, False
+
+
+def _extract_cstr_from_descriptor(buf: bytes, offset: int, limit: int) -> str:
+  """從 STORAGE_DEVICE_DESCRIPTOR 偏移位置安全擷取 NUL 結尾 ASCII 字串"""
+  if offset <= 0 or offset >= limit or offset >= len(buf):
+    return ""
+  end = buf.find(b"\x00", offset, min(limit, len(buf)))
+  if end < 0:
+    end = min(limit, len(buf))
+  try:
+    return buf[offset:end].decode("ascii", errors="ignore").strip()
+  except Exception:
+    return ""
+
+
+def detect_virtual_drive(file_path: Path) -> tuple[bool, str]:
+  """免系統管理員權限偵測檔案是否位於虛擬磁碟（SUBST / RAMDisk / VHD(X) / 雲端 FUSE / 加密磁區 / 網路磁碟）"""
+  if sys.platform != "win32":
+    return False, ""
+
+  clean_path, is_unc = _normalize_win32_path_str(file_path)
+  if is_unc:
+    return True, "UNC"
+
+  try:
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.GetVolumePathNameW.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
+    k32.GetVolumePathNameW.restype = wintypes.BOOL
+    k32.GetDriveTypeW.argtypes = [wintypes.LPCWSTR]
+    k32.GetDriveTypeW.restype = wintypes.UINT
+    k32.QueryDosDeviceW.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
+    k32.QueryDosDeviceW.restype = wintypes.DWORD
+    k32.GetVolumeInformationW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.LPWSTR,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+        ctypes.POINTER(wintypes.DWORD),
+        ctypes.POINTER(wintypes.DWORD),
+        wintypes.LPWSTR,
+        wintypes.DWORD,
+    ]
+    k32.GetVolumeInformationW.restype = wintypes.BOOL
+    k32.GetVolumeNameForVolumeMountPointW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.LPWSTR,
+        wintypes.DWORD,
+    ]
+    k32.GetVolumeNameForVolumeMountPointW.restype = wintypes.BOOL
+    k32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
+    k32.CreateFileW.restype = wintypes.HANDLE
+    k32.DeviceIoControl.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+        ctypes.c_void_p,
+    ]
+    k32.DeviceIoControl.restype = wintypes.BOOL
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.CloseHandle.restype = wintypes.BOOL
+
+    # 1. 取得實際磁區掛載根目錄（相容磁碟代號與資料夾掛載點）
+    vol_root_buf = ctypes.create_unicode_buffer(1024)
+    if k32.GetVolumePathNameW(clean_path, vol_root_buf, len(vol_root_buf)):
+      vol_root = vol_root_buf.value
+    else:
+      drv, _ = os.path.splitdrive(clean_path)
+      if not drv:
+        return False, ""
+      vol_root = drv + "\\"
+
+    # 2. 檢查 DriveType（RAMDisk / 網路磁碟 / 光碟機）
+    dtype = int(k32.GetDriveTypeW(vol_root))
+    if dtype == DRIVE_RAMDISK:
+      return True, "RAMDisk"
+    if dtype == DRIVE_REMOTE:
+      return True, "NetworkDrive"
+    if dtype == DRIVE_CDROM:
+      return True, "CDROM"
+
+    # 3. 檢查 DOS 裝置名稱（偵測 SUBST、ImDisk、Direct-IO RAMDisk、VeraCrypt、Dokan、WinFsp 等）
+    drive_dos = vol_root.rstrip("\\")
+    if len(drive_dos) == 2 and drive_dos[1] == ":":
+      dev_buf = ctypes.create_unicode_buffer(1024)
+      if k32.QueryDosDeviceW(drive_dos, dev_buf, len(dev_buf)):
+        dev_name = dev_buf.value
+        if dev_name.startswith("\\??\\"):
+          return True, "SUBST"
+        if dev_name and not dev_name.lower().startswith("\\device\\harddiskvolume"):
+          short_dev = dev_name.rsplit("\\", 1)[-1] or dev_name
+          return True, f"VirtualDevice:{short_dev}"
+
+    # 4. 檢查檔案系統名稱（偵測雲端掛載 / FUSE / Dokan / WinFsp / VM 共享資料夾）
+    fs_buf = ctypes.create_unicode_buffer(260)
+    if k32.GetVolumeInformationW(
+        vol_root, None, 0, None, None, None, fs_buf, len(fs_buf)
+    ):
+      fs_name = fs_buf.value.strip()
+      if fs_name and fs_name.lower() not in _PHYSICAL_LOCAL_FS_NAMES:
+        return True, f"VirtualFS:{fs_name}"
+
+    # 5. 查詢底層儲存匯流排與裝置描述（偵測 VHD / VHDX 與 SCSI 模式 RAMDisk）
+    vol_dev = ""
+    if len(drive_dos) == 2 and drive_dos[1] == ":":
+      vol_dev = f"\\\\.\\{drive_dos}"
+    else:
+      guid_buf = ctypes.create_unicode_buffer(260)
+      if k32.GetVolumeNameForVolumeMountPointW(vol_root, guid_buf, len(guid_buf)):
+        vol_dev = guid_buf.value.rstrip("\\")
+
+    if vol_dev:
+      invalid_handle = ctypes.c_void_p(-1).value
+      handle = k32.CreateFileW(
+          vol_dev,
+          0,  # 零存取旗標，一般使用者權限即可查詢屬性
+          0x3,  # FILE_SHARE_READ | FILE_SHARE_WRITE
+          None,
+          3,  # OPEN_EXISTING
+          0,
+          None,
+      )
+      if handle and handle != invalid_handle:
+        try:
+          query = struct.pack("<II4B", 0, 0, 0, 0, 0, 0)
+          out_buf = ctypes.create_string_buffer(1024)
+          returned = wintypes.DWORD(0)
+          ok = k32.DeviceIoControl(
+              handle,
+              IOCTL_STORAGE_QUERY_PROPERTY,
+              query,
+              len(query),
+              out_buf,
+              len(out_buf),
+              ctypes.byref(returned),
+              None,
+          )
+          if ok and returned.value >= 32:
+            raw_desc = out_buf.raw
+            bus_type = struct.unpack_from("<I", raw_desc, 28)[0]
+            if bus_type in (BUS_TYPE_VIRTUAL, BUS_TYPE_FILE_BACKED_VIRTUAL):
+              return True, "VHD/VirtualDisk"
+            vendor_off = struct.unpack_from("<I", raw_desc, 12)[0]
+            product_off = struct.unpack_from("<I", raw_desc, 16)[0]
+            vendor_s = _extract_cstr_from_descriptor(raw_desc, vendor_off, returned.value)
+            product_s = _extract_cstr_from_descriptor(raw_desc, product_off, returned.value)
+            combined_l = f"{vendor_s} {product_s}".lower()
+            if any(h in combined_l for h in _RAMDISK_VENDOR_PRODUCT_HINTS):
+              return True, f"RAMDisk:{product_s or vendor_s}"
+        finally:
+          k32.CloseHandle(handle)
+  except Exception:
+    return False, ""
+
+  return False, ""
+
+
+if sys.maxsize > 2**32:
+  class _SHFILEOPSTRUCTW(ctypes.Structure):
+    _fields_ = [
+        ("hwnd", ctypes.c_void_p),
+        ("wFunc", ctypes.c_uint),
+        ("pFrom", ctypes.c_void_p),
+        ("pTo", ctypes.c_void_p),
+        ("fFlags", ctypes.c_uint16),
+        ("fAnyOperationsAborted", ctypes.c_int),
+        ("hNameMappings", ctypes.c_void_p),
+        ("lpszProgressTitle", ctypes.c_void_p),
+    ]
+else:
+  class _SHFILEOPSTRUCTW(ctypes.Structure):
+    _pack_ = 1
+    _fields_ = [
+        ("hwnd", ctypes.c_uint32),
+        ("wFunc", ctypes.c_uint32),
+        ("pFrom", ctypes.c_uint32),
+        ("pTo", ctypes.c_uint32),
+        ("fFlags", ctypes.c_uint16),
+        ("fAnyOperationsAborted", ctypes.c_int32),
+        ("hNameMappings", ctypes.c_uint32),
+        ("lpszProgressTitle", ctypes.c_uint32),
+    ]
+
+
+def _send_to_recycle_bin_win32(file_path: Path) -> None:
+  """透過 Windows 原生 SHFileOperationW 將檔案靜默移至資源回收筒（免額外套件、不彈窗提示）"""
+  abs_path, _ = _normalize_win32_path_str(file_path)
+  if len(abs_path) >= 255:
+    try:
+      k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+      k32.GetShortPathNameW.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
+      k32.GetShortPathNameW.restype = wintypes.DWORD
+      short_buf = ctypes.create_unicode_buffer(1024)
+      n_short = k32.GetShortPathNameW(abs_path, short_buf, len(short_buf))
+      if 0 < n_short < len(short_buf):
+        abs_path = short_buf.value
+    except Exception:
+      pass
+
+  ole32 = None
+  need_co_uninit = False
+  try:
+    ole32 = ctypes.WinDLL("ole32", use_last_error=True)
+    ole32.CoInitializeEx.argtypes = [ctypes.c_void_p, wintypes.DWORD]
+    ole32.CoInitializeEx.restype = ctypes.c_int32
+    ole32.CoUninitialize.argtypes = []
+    ole32.CoUninitialize.restype = None
+    hr = int(ole32.CoInitializeEx(None, COINIT_APARTMENTTHREADED))
+    need_co_uninit = hr in (0, 1)
+  except Exception:
+    need_co_uninit = False
+
+  try:
+    shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+    shell32.SHFileOperationW.argtypes = [ctypes.POINTER(_SHFILEOPSTRUCTW)]
+    shell32.SHFileOperationW.restype = ctypes.c_int
+
+    p_from_buf = ctypes.create_unicode_buffer(abs_path + "\0\0")
+    op = _SHFILEOPSTRUCTW()
+    op.hwnd = 0
+    op.wFunc = FO_DELETE
+    op.pFrom = ctypes.cast(p_from_buf, ctypes.c_void_p).value
+    op.pTo = 0
+    op.fFlags = (
+        FOF_ALLOWUNDO
+        | FOF_NOCONFIRMATION
+        | FOF_NOERRORUI
+        | FOF_SILENT
+    )
+    op.fAnyOperationsAborted = 0
+    op.hNameMappings = 0
+    op.lpszProgressTitle = 0
+
+    res = int(shell32.SHFileOperationW(ctypes.byref(op)))
+    if res != 0 or op.fAnyOperationsAborted:
+      raise OSError(f"SHFileOperationW failed (code={res})")
+    if file_path.exists():
+      raise OSError("Source file still exists after recycle bin operation")
+  finally:
+    if need_co_uninit and ole32 is not None:
+      try:
+        ole32.CoUninitialize()
+      except Exception:
+        pass
+
+
+def _send_to_trash_posix(file_path: Path) -> None:
+  """非 Windows 平台移至系統垃圾桶（同磁區原子搬移，無垃圾桶支援時回退直接移除）"""
+  if sys.platform == "darwin":
+    trash_dir = Path.home() / ".Trash"
+    if trash_dir.is_dir():
+      dest = trash_dir / file_path.name
+      idx = 1
+      while dest.exists():
+        dest = trash_dir / f"{file_path.stem} ({idx}){file_path.suffix}"
+        idx += 1
+      try:
+        os.replace(file_path, dest)
+        return
+      except OSError:
+        pass
+  else:
+    xdg_data = os.environ.get("XDG_DATA_HOME")
+    trash_base = (
+        Path(xdg_data) / "Trash"
+        if xdg_data
+        else (Path.home() / ".local" / "share" / "Trash")
+    )
+    files_dir = trash_base / "files"
+    info_dir = trash_base / "info"
+    try:
+      files_dir.mkdir(parents=True, exist_ok=True)
+      info_dir.mkdir(parents=True, exist_ok=True)
+      if os.stat(file_path).st_dev == os.stat(files_dir).st_dev:
+        dest = files_dir / file_path.name
+        idx = 1
+        while dest.exists():
+          dest = files_dir / f"{file_path.stem} ({idx}){file_path.suffix}"
+          idx += 1
+        info_file = info_dir / f"{dest.name}.trashinfo"
+        del_ts = time.strftime("%Y-%m-%dT%H:%M:%S")
+        info_file.write_text(
+            f"[Trash Info]\nPath={file_path.resolve()}\nDeletionDate={del_ts}\n",
+            encoding="utf-8",
+        )
+        os.replace(file_path, dest)
+        return
+    except OSError:
+      pass
+  file_path.unlink()
+
+
+def delete_source_file(file_path: Path) -> tuple[str, str]:
+  """刪除已轉檔原檔：
+  - 虛擬磁碟上的原檔：直接永久刪除（回傳 ('permanent', reason)）
+  - 實體磁碟上的原檔：無提示移至系統資源回收筒（回傳 ('recycle_bin', '')）
+  內含短暫重試以應對 Windows 剛釋放檔案控制代碼的瞬間鎖定。
+  """
+  is_virtual, reason = detect_virtual_drive(file_path)
+  retry_delays = (0.08, 0.15, 0.25, 0.40)
+  last_err: OSError | None = None
+
+  for attempt in range(len(retry_delays) + 1):
+    try:
+      if is_virtual:
+        file_path.unlink()
+        return "permanent", reason
+      if sys.platform == "win32":
+        _send_to_recycle_bin_win32(file_path)
+      else:
+        _send_to_trash_posix(file_path)
+      return "recycle_bin", ""
+    except FileNotFoundError:
+      if attempt > 0:
+        return ("permanent", reason) if is_virtual else ("recycle_bin", "")
+      raise
+    except OSError as exc:
+      last_err = exc
+      if not file_path.exists():
+        return ("permanent", reason) if is_virtual else ("recycle_bin", "")
+      if attempt < len(retry_delays):
+        time.sleep(retry_delays[attempt])
+        continue
+      raise
+
+  if last_err is not None:
+    raise last_err
+  return ("permanent", reason) if is_virtual else ("recycle_bin", "")
+
+
 def _pil_frame_to_rgb(
     frame: Image.Image, copy_rgb: bool = True
 ) -> Image.Image:
@@ -1655,8 +2153,9 @@ def compute_output_dimensions(
     keep_aspect: bool = True,
 ) -> tuple[int, int]:
   """依「輸出比例」或「目標解析度（可選維持原檔比例）」計算偶數輸出寬高：
-  - 啟用目標解析度且勾選「維持原檔比例」：以該選項之垂直解析度為目標高度，水平寬度依原檔寬高比取最近偶數。
-  - 啟用目標解析度且未勾選「維持原檔比例」：直接採用該選項之傳統解析度寬高。
+  - 啟用目標解析度時：
+    * 橫式／方形畫面 (src_w >= src_h)：以該選項之垂直解析度鎖定目標高度（維持原檔比例時依原寬高比計算偶數寬度；否則取傳統寬x高）。
+    * 直式畫面 (src_h > src_w)：改以該選項之短邊（垂直解析度數值）鎖定水平寬度（維持原檔比例時依原寬高比計算偶數高度；否則取高x寬，例如 720P 為 720x1280）。
   - 未啟用目標解析度：依原本輸出比例 (scale_pct) 計算偶數寬高。
   """
   if src_w <= 0 or src_h <= 0:
@@ -1664,13 +2163,21 @@ def compute_output_dimensions(
 
   if target_res and target_res in TARGET_RESOLUTION_SPECS:
     _, tw, th = TARGET_RESOLUTION_SPECS[target_res]
-    dst_h = max(2, (th // 2) * 2)
+    short_side = max(2, (th // 2) * 2)
+    long_side = max(2, (tw // 2) * 2)
+    if src_h > src_w:
+      dst_w = short_side
+      if keep_aspect:
+        raw_h = float(src_h) * (dst_w / float(src_w))
+        dst_h = max(2, int(round(raw_h / 2.0)) * 2)
+        return dst_w, dst_h
+      return dst_w, long_side
+    dst_h = short_side
     if keep_aspect:
       raw_w = float(src_w) * (dst_h / float(src_h))
       dst_w = max(2, int(round(raw_w / 2.0)) * 2)
       return dst_w, dst_h
-    dst_w = max(2, (tw // 2) * 2)
-    return dst_w, dst_h
+    return long_side, dst_h
 
   base_w = max(2, (src_w // 2) * 2)
   base_h = max(2, (src_h // 2) * 2)
@@ -1758,12 +2265,22 @@ def estimate_webp_pixel_work(
   return float(dst_w * dst_h * n_frames)
 
 
-def fps_to_rate(fps: float | int) -> Fraction:
-  """將 FPS 轉為 PyAV 編碼器相容的精確 Fraction（自動對齊相近整數並限制合理範圍）"""
+def fps_to_rate(fps: float | int | Fraction) -> Fraction:
+  """將 FPS 轉為 PyAV 編碼器相容的精確 Fraction（完整保留 24000/1001、30000/1001、60000/1001 等標準分數）"""
+  if isinstance(fps, Fraction):
+    fv = float(fps)
+    if 0.1 <= fv <= 240.0:
+      ntsc = _match_ntsc_fps(fv)
+      if ntsc is not None and (fps == ntsc[0] or fps.denominator > 1001):
+        return ntsc[0]
+      return fps
   val = max(0.1, min(240.0, float(fps)))
-  if abs(val - round(val)) < 0.05 and round(val) >= 1:
+  ntsc = _match_ntsc_fps(val)
+  if ntsc is not None:
+    return ntsc[0]
+  if abs(val - round(val)) < 0.005 and round(val) >= 1:
     return Fraction(int(round(val)), 1)
-  return Fraction(max(1, int(round(val * 10))), 10)
+  return Fraction(max(1, int(round(val * 1000))), 1000)
 
 
 def compute_libx265_thread_params(
@@ -1781,13 +2298,21 @@ def compute_libx265_thread_params(
   return pool_threads, frame_threads
 
 
+def compute_avg_bitrate_params(avg_bitrate_kbps: int) -> tuple[int, int, int]:
+  """依平均 bitrate (kbps) 計算內定 1 : 1.8 : 3.6 之 (b:v, maxrate, bufsize) bps 數值"""
+  base_bps = int(avg_bitrate_kbps) * 1000
+  maxrate_bps = int(round(base_bps * AVG_BITRATE_MAXRATE_RATIO))
+  bufsize_bps = int(round(base_bps * AVG_BITRATE_BUFSIZE_RATIO))
+  return base_bps, maxrate_bps, bufsize_bps
+
+
 def build_libx265_rate_control(
     preset_key: str,
     avg_bitrate_kbps: int | None,
     worker_count: int = 1,
     total_cores: int | None = None,
 ) -> tuple[int | None, dict[str, str]]:
-  """組裝 libx265 編碼選項；自動切分執行緒池並保留系統核心，啟用平均 bitrate 時套用 -b:v / -maxrate(=N) / -bufsize(=2N)"""
+  """組裝 libx265 編碼選項；自動切分執行緒池並保留系統核心，啟用平均 bitrate 時套用 1 : 1.8 : 3.6 (-b:v / -maxrate / -bufsize)"""
   pool_threads, frame_threads = compute_libx265_thread_params(
       worker_count=worker_count, total_cores=total_cores
   )
@@ -1796,9 +2321,11 @@ def build_libx265_rate_control(
       "x265-params": f"pools={pool_threads}:frame-threads={frame_threads}",
   }
   if avg_bitrate_kbps is not None and avg_bitrate_kbps > 0:
-    bitrate_bps = int(avg_bitrate_kbps) * 1000
-    opts["maxrate"] = str(bitrate_bps)
-    opts["bufsize"] = str(bitrate_bps * 2)
+    bitrate_bps, maxrate_bps, bufsize_bps = compute_avg_bitrate_params(
+        avg_bitrate_kbps
+    )
+    opts["maxrate"] = str(maxrate_bps)
+    opts["bufsize"] = str(bufsize_bps)
     return bitrate_bps, opts
   return None, opts
 
@@ -1811,7 +2338,7 @@ def build_encoder_config(
     total_cores: int | None = None,
     hw_caps: dict[str, dict[str, object]] | None = None,
 ) -> tuple[str, str, int | None, dict[str, str]]:
-  """組裝編碼器名稱、像素格式、目標碼率與編碼參數（支援 CPU 與各廠牌硬體加速）"""
+  """組裝編碼器名稱、像素格式、目標碼率與編碼參數（支援 CPU 與硬體加速）"""
   key = encoder_key if encoder_key in ENCODER_SPECS else DEFAULT_ENCODER
   spec = ENCODER_SPECS[key]
   codec_name = str(spec["codec"])
@@ -1826,70 +2353,133 @@ def build_encoder_config(
         worker_count=worker_count,
         total_cores=total_cores,
     )
-    return codec_name, pix_fmt, bitrate_bps, opts
+  else:
+    has_bitrate = avg_bitrate_kbps is not None and avg_bitrate_kbps > 0
+    if has_bitrate and avg_bitrate_kbps is not None:
+      bitrate_bps, maxrate_bps, bufsize_bps = compute_avg_bitrate_params(
+          avg_bitrate_kbps
+      )
+    else:
+      bitrate_bps = None
+      maxrate_bps = None
+      bufsize_bps = None
+    opts = {}
 
-  has_bitrate = avg_bitrate_kbps is not None and avg_bitrate_kbps > 0
-  bitrate_bps = (int(avg_bitrate_kbps) * 1000) if has_bitrate else None
-  opts: dict[str, str] = {}
-
-  if key == "nvenc":
-    if not minimal_opts:
-      nvenc_presets = {
-          "ultrafast": "p1",
-          "veryfast": "p2",
-          "fast": "p3",
-          "medium": "p4",
-          "slow": "p6",
-      }
-      opts["preset"] = nvenc_presets.get(preset_key, "p3")
-    if has_bitrate and bitrate_bps is not None:
+    if key == "nvenc":
       if not minimal_opts:
+        nvenc_presets = {
+            "ultrafast": "p1",
+            "veryfast": "p2",
+            "fast": "p3",
+            "medium": "p4",
+            "slow": "p6",
+        }
+        opts["preset"] = nvenc_presets.get(preset_key, "p3")
+      if has_bitrate and maxrate_bps is not None and bufsize_bps is not None:
+        if not minimal_opts:
+          opts["rc"] = "vbr"
+        opts["maxrate"] = str(maxrate_bps)
+        opts["bufsize"] = str(bufsize_bps)
+      elif not minimal_opts:
         opts["rc"] = "vbr"
-      opts["maxrate"] = str(bitrate_bps)
-      opts["bufsize"] = str(bitrate_bps * 2)
-    elif not minimal_opts:
-      opts["rc"] = "vbr"
-      opts["cq"] = "26"
-  elif key == "qsv":
-    if not minimal_opts:
-      qsv_presets = {
-          "ultrafast": "veryfast",
-          "veryfast": "veryfast",
-          "fast": "fast",
-          "medium": "medium",
-          "slow": "slow",
-      }
-      opts["preset"] = qsv_presets.get(preset_key, "fast")
-    if has_bitrate and bitrate_bps is not None:
-      opts["maxrate"] = str(bitrate_bps)
-      opts["bufsize"] = str(bitrate_bps * 2)
-    elif not minimal_opts:
-      opts["global_quality"] = "25"
-  elif key == "amf":
-    if not minimal_opts:
-      amf_qualities = {
-          "ultrafast": "speed",
-          "veryfast": "speed",
-          "fast": "balanced",
-          "medium": "balanced",
-          "slow": "quality",
-      }
-      opts["quality"] = amf_qualities.get(preset_key, "balanced")
-    if has_bitrate and bitrate_bps is not None:
+        opts["cq"] = "26"
+    elif key == "qsv":
       if not minimal_opts:
-        opts["rc"] = "vbr_peak"
-      opts["maxrate"] = str(bitrate_bps)
-      opts["bufsize"] = str(bitrate_bps * 2)
-    elif not minimal_opts:
-      opts["rc"] = "cqp"
-      opts["qp_i"] = "26"
-      opts["qp_p"] = "26"
-  elif key == "videotoolbox":
-    if has_bitrate and bitrate_bps is not None:
-      opts["maxrate"] = str(bitrate_bps)
-      opts["bufsize"] = str(bitrate_bps * 2)
+        opts.update(QSV_DEFAULT_OPTS)
+      if has_bitrate and maxrate_bps is not None and bufsize_bps is not None:
+        opts["maxrate"] = str(maxrate_bps)
+        opts["bufsize"] = str(bufsize_bps)
+    elif key == "amf":
+      if not minimal_opts:
+        amf_qualities = {
+            "ultrafast": "speed",
+            "veryfast": "speed",
+            "fast": "balanced",
+            "medium": "balanced",
+            "slow": "quality",
+        }
+        opts["quality"] = amf_qualities.get(preset_key, "balanced")
+      if has_bitrate and maxrate_bps is not None and bufsize_bps is not None:
+        if not minimal_opts:
+          opts["rc"] = "vbr_peak"
+        opts["maxrate"] = str(maxrate_bps)
+        opts["bufsize"] = str(bufsize_bps)
+      elif not minimal_opts:
+        opts["rc"] = "cqp"
+        opts["qp_i"] = "26"
+        opts["qp_p"] = "26"
+    elif key == "videotoolbox":
+      if has_bitrate and maxrate_bps is not None and bufsize_bps is not None:
+        opts["maxrate"] = str(maxrate_bps)
+        opts["bufsize"] = str(bufsize_bps)
 
   return codec_name, pix_fmt, bitrate_bps, opts
+
+
+def _add_configured_video_stream(
+    container,
+    codec_name: str,
+    rate,
+    width: int,
+    height: int,
+    pix_fmt: str,
+    bitrate_bps: int | None,
+    stream_opts: dict[str, str],
+):
+  """建立視訊輸出串流並相容新舊版 PyAV 完整套用編碼器參數（bitrate_bps 為 None 時完全不傳遞 -b:v）"""
+  opts_copy = dict(stream_opts) if stream_opts else {}
+  try:
+    stream = container.add_stream(codec_name, rate=rate, options=opts_copy)
+  except TypeError:
+    stream = container.add_stream(codec_name, rate=rate)
+  stream.width = width
+  stream.height = height
+  stream.pix_fmt = pix_fmt
+  if bitrate_bps is not None:
+    try:
+      stream.bit_rate = int(bitrate_bps)
+    except Exception:
+      pass
+  cc = getattr(stream, "codec_context", None)
+  if cc is not None and bitrate_bps is not None:
+    try:
+      cc.bit_rate = int(bitrate_bps)
+    except Exception:
+      pass
+  if opts_copy:
+    try:
+      stream.options = dict(opts_copy)
+    except Exception:
+      pass
+    if cc is not None:
+      try:
+        cc_opts = getattr(cc, "options", None)
+        if isinstance(cc_opts, dict):
+          cc_opts.update(opts_copy)
+        else:
+          cc.options = dict(opts_copy)
+      except Exception:
+        pass
+  return stream
+
+
+def _format_effective_encoder_log(
+    lang: str,
+    codec_name: str,
+    bitrate_bps: int | None,
+    stream_opts: dict[str, str],
+) -> str:
+  parts: list[str] = []
+  if bitrate_bps is not None:
+    parts.append(f"b:v={bitrate_bps}")
+  parts.extend(f"{k}={v}" for k, v in stream_opts.items())
+  params_text = ", ".join(parts) or "(none)"
+  return tr(
+      lang,
+      "log_encoder_effective",
+      codec=codec_name,
+      params=params_text,
+  )
 
 
 def _probe_single_hw_encoder(encoder_key: str) -> dict[str, object] | None:
@@ -1947,13 +2537,16 @@ def _probe_single_hw_encoder(encoder_key: str) -> dict[str, object] | None:
       )
       buf = io.BytesIO()
       with av.open(buf, mode="w", format="mp4") as container:
-        stream = container.add_stream(codec_name, rate=rate)
-        stream.width = 256
-        stream.height = 256
-        stream.pix_fmt = pix_fmt
-        if bitrate_bps is not None:
-          stream.bit_rate = bitrate_bps
-        stream.options = opts
+        stream = _add_configured_video_stream(
+            container,
+            codec_name,
+            rate=rate,
+            width=256,
+            height=256,
+            pix_fmt=pix_fmt,
+            bitrate_bps=bitrate_bps,
+            stream_opts=opts,
+        )
 
         pkts = []
         for pts in (0, 1):
@@ -2092,27 +2685,71 @@ def _normalize_resampled_frames(res) -> list:
   return [res]
 
 
+class _SourceDecodeError(RuntimeError):
+  """標記來源解碼／解封裝階段發生的錯誤，避免誤判為硬體編碼器失敗而無效回退 CPU"""
+
+
+def _is_corrupt_packet_error(exc: BaseException) -> bool:
+  """判斷 PyAV 例外是否屬於單一損壞封包／無效輸入資料（AVERROR_INVALIDDATA，可安全略過繼續解碼）"""
+  inv_cls = getattr(av, "InvalidDataError", None)
+  if inv_cls is None:
+    err_mod = getattr(av, "error", None)
+    if err_mod is not None:
+      inv_cls = getattr(err_mod, "InvalidDataError", None)
+  if isinstance(inv_cls, type) and isinstance(exc, inv_cls):
+    return True
+  if getattr(exc, "errno", None) == 1094995529:
+    return True
+  msg = str(exc).lower()
+  if "1094995529" in msg or "invalid data found when processing input" in msg:
+    return True
+  return False
+
+
+def _decode_packet_safe(pkt) -> tuple[list, bool]:
+  """容錯解碼單一封包：正常回傳 (frames, False)；遇損壞封包回傳 ([], True)"""
+  try:
+    return list(pkt.decode()), False
+  except Exception as exc:
+    if _is_corrupt_packet_error(exc):
+      return [], True
+    raise
+
+
+def _iter_decoded_frames_safe(container, stream, stop_event=None):
+  """以 demux + 單封包容錯解碼取代 container.decode()，遇損壞封包自動略過不中斷整支影片"""
+  for pkt in container.demux(stream):
+    if stop_event is not None and stop_event.is_set():
+      return
+    frames, _corrupt = _decode_packet_safe(pkt)
+    for frm in frames:
+      yield frm
+
+
 def _extract_video_stream_rate(vs, container=None) -> Fraction | None:
-  """從影片容器標頭讀取原生幀率（不掃描全檔影格；若標頭 rate 缺漏或為時基值，改以標頭總幀數/時長推算）"""
+  """從影片容器標頭讀取原生幀率（不掃描全檔影格；精確保留 24000/1001 等分數，標頭缺漏時由總幀數/時長推算）"""
+  def _normalize_rate(val) -> Fraction | None:
+    if val is None:
+      return None
+    try:
+      fv = float(val)
+      if not (0.1 <= fv <= 240.0):
+        return None
+      if isinstance(val, Fraction):
+        return fps_to_rate(val)
+      return fps_to_rate(fv)
+    except Exception:
+      return None
+
   for attr in ("average_rate", "base_rate", "guessed_rate"):
-    val = getattr(vs, attr, None)
-    if val is not None:
-      try:
-        fv = float(val)
-        if 0.1 <= fv <= 240.0:
-          return Fraction(val) if isinstance(val, Fraction) else fps_to_rate(fv)
-      except Exception:
-        pass
+    rate = _normalize_rate(getattr(vs, attr, None))
+    if rate is not None:
+      return rate
   cc = getattr(vs, "codec_context", None)
   if cc is not None:
-    val = getattr(cc, "framerate", None)
-    if val is not None:
-      try:
-        fv = float(val)
-        if 0.1 <= fv <= 240.0:
-          return Fraction(val) if isinstance(val, Fraction) else fps_to_rate(fv)
-      except Exception:
-        pass
+    rate = _normalize_rate(getattr(cc, "framerate", None))
+    if rate is not None:
+      return rate
   # 部分 VFR MP4 / WebM 的 base_rate 為時基 (如 1000 或 90000)，改由標頭 frames / duration 推算
   try:
     hdr_frames = int(getattr(vs, "frames", 0) or 0)
@@ -2133,6 +2770,335 @@ def _extract_video_stream_rate(vs, container=None) -> Fraction | None:
   except Exception:
     pass
   return None
+
+
+def _select_exact_video_timebase(
+    src_vtb: Fraction | None,
+    nominal_rate: Fraction | None,
+) -> Fraction:
+  """為「沿用來源幀率」選擇精確的 MP4 輸出視訊時基 (1/timescale)：
+  - 確保 23.976 (24000/1001 -> 1/24000)、29.97 (1/30000)、59.94 (1/60000) 等每幀間隔皆為精確整數 ticks，
+    避免 90 kHz 量化抖動造成 MediaInfo 誤判 VFR；同時維持 <= 90000（119.88 例外為 120000）以相容 Intel QSV 等硬體編碼器。
+  """
+  src_ts: int | None = None
+  if src_vtb is not None:
+    try:
+      tb_f = Fraction(src_vtb)
+      if tb_f.numerator == 1 and tb_f.denominator > 0:
+        src_ts = tb_f.denominator
+    except Exception:
+      src_ts = None
+
+  def _scale_ts_into_mp4_range(base_ts: int, max_ts: int = 90000) -> int:
+    if base_ts >= 10000:
+      return base_ts
+    if base_ts * 1000 <= max_ts and base_ts * 1000 >= 10000:
+      return base_ts * 1000
+    if base_ts * 10 <= max_ts and base_ts * 10 >= 10000:
+      return base_ts * 10
+    ts = base_ts
+    while ts < 10000:
+      ts *= 2
+    return ts
+
+  if nominal_rate is not None and nominal_rate > 0:
+    rate_f = Fraction(nominal_rate)
+    num = rate_f.numerator
+    den = rate_f.denominator
+
+    # 1. 來源時基若已在 MP4 標準範圍 [10000, 90000] 且能整除幀率分子，直接 1:1 沿用
+    if src_ts is not None and 10000 <= src_ts <= 90000 and (src_ts % num == 0):
+      return Fraction(1, src_ts)
+
+    # 2. 標準 NTSC 或整數／常見分數幀率：選擇同時能整除來源時基與幀率分子的精確時基
+    is_clean_rate = (
+        den == 1
+        or (den == 1001 and num % 1000 == 0)
+        or _match_ntsc_fps(float(rate_f)) is not None
+        or (den <= 10 and num <= 2400)
+    )
+    if is_clean_rate:
+      if src_ts is not None and src_ts <= 90000:
+        combined = math.lcm(src_ts, num)
+        if 10000 <= combined <= 90000:
+          return Fraction(1, combined)
+        if combined < 10000:
+          scaled = _scale_ts_into_mp4_range(combined, max_ts=90000)
+          if scaled <= 90000:
+            return Fraction(1, scaled)
+      if num <= 90000:
+        return Fraction(1, _scale_ts_into_mp4_range(num, max_ts=90000))
+      return Fraction(1, num)
+
+  # 3. 非標準 VFR 或缺少幀率資訊：保留合理來源時基或回退 1/90000
+  if src_ts is not None:
+    if 10000 <= src_ts <= 90000:
+      return Fraction(1, src_ts)
+    if 0 < src_ts < 10000:
+      scaled = _scale_ts_into_mp4_range(src_ts, max_ts=90000)
+      if scaled <= 90000:
+        return Fraction(1, scaled)
+  return Fraction(1, 90000)
+
+
+def _scan_border_bounds(
+    means: bytes,
+    acts: bytes,
+    mean_th: int = AUTO_CROP_MEAN_THRESHOLD,
+    act_th: int = AUTO_CROP_ACTIVE_BYTE_TH,
+) -> tuple[int, int] | None:
+  """沿單軸（列或行）由兩端向內掃描非黑框內容範圍，回傳 (lo, hi_exclusive)；全黑時回傳 None"""
+  n = len(means)
+  lo = 0
+  while lo < n and means[lo] < mean_th and acts[lo] < act_th:
+    lo += 1
+  if lo >= n:
+    return None
+  hi = n - 1
+  while hi >= lo and means[hi] < mean_th and acts[hi] < act_th:
+    hi -= 1
+  return lo, hi + 1
+
+
+def detect_image_black_borders(
+    rgb_img: Image.Image,
+) -> tuple[int, int, int, int] | None:
+  """免 NumPy 快速偵測單張 RGB 影格有效畫面邊界 (x0, y0, x1, y1)；純黑影格回傳 None"""
+  img = rgb_img if rgb_img.mode == "RGB" else rgb_img.convert("RGB")
+  w, h = img.size
+  if w < 16 or h < 16:
+    return 0, 0, w, h
+
+  r, g, b = img.split()
+  max_rgb = ImageChops.lighter(ImageChops.lighter(r, g), b)
+  mask = max_rgb.point(_AUTO_CROP_MASK_LUT)
+
+  row_mean = max_rgb.resize((1, h), Image.Resampling.BOX).tobytes()
+  col_mean = max_rgb.resize((w, 1), Image.Resampling.BOX).tobytes()
+  row_act = mask.resize((1, h), Image.Resampling.BOX).tobytes()
+  col_act = mask.resize((w, 1), Image.Resampling.BOX).tobytes()
+
+  y_bounds = _scan_border_bounds(row_mean, row_act)
+  x_bounds = _scan_border_bounds(col_mean, col_act)
+  if y_bounds is None or x_bounds is None:
+    return None
+
+  x0, x1 = x_bounds
+  y0, y1 = y_bounds
+
+  # 第二輪精修：同時含上下與左右黑框時（如 9:16 夾於 16:9），先扣除對側黑框再精準掃描
+  if (y0 > 0 or y1 < h) and (y1 - y0) >= 16:
+    sub_rgb = max_rgb.crop((0, y0, w, y1))
+    sub_mask = mask.crop((0, y0, w, y1))
+    x_ref = _scan_border_bounds(
+        sub_rgb.resize((w, 1), Image.Resampling.BOX).tobytes(),
+        sub_mask.resize((w, 1), Image.Resampling.BOX).tobytes(),
+    )
+    if x_ref is not None:
+      x0, x1 = x_ref
+
+  if (x0 > 0 or x1 < w) and (x1 - x0) >= 16:
+    sub_rgb = max_rgb.crop((x0, 0, x1, h))
+    sub_mask = mask.crop((x0, 0, x1, h))
+    y_ref = _scan_border_bounds(
+        sub_rgb.resize((1, h), Image.Resampling.BOX).tobytes(),
+        sub_mask.resize((1, h), Image.Resampling.BOX).tobytes(),
+    )
+    if y_ref is not None:
+      y0, y1 = y_ref
+
+  return x0, y0, x1, y1
+
+
+def finalize_auto_crop_box(
+    src_w: int,
+    src_h: int,
+    union_box: tuple[int, int, int, int] | None,
+) -> tuple[int, int, int, int] | None:
+  """將多幀聯集邊界正規化為偶數裁切框 (x, y, crop_w, crop_h)；無黑框或異常過小時回傳 None"""
+  if union_box is None or src_w < 16 or src_h < 16:
+    return None
+
+  ux0, uy0, ux1, uy1 = union_box
+  ux0 = max(0, min(src_w, int(ux0)))
+  uy0 = max(0, min(src_h, int(uy0)))
+  ux1 = max(ux0, min(src_w, int(ux1)))
+  uy1 = max(uy0, min(src_h, int(uy1)))
+
+  if ux0 < AUTO_CROP_MIN_BAR_PX:
+    ux0 = 0
+  if (src_w - ux1) < AUTO_CROP_MIN_BAR_PX:
+    ux1 = src_w
+  if uy0 < AUTO_CROP_MIN_BAR_PX:
+    uy0 = 0
+  if (src_h - uy1) < AUTO_CROP_MIN_BAR_PX:
+    uy1 = src_h
+
+  # 向外對齊偶數像素，符合 YUV420p/NV12 色度取樣並避免吃掉有效畫面邊緣
+  x = (ux0 // 2) * 2
+  y = (uy0 // 2) * 2
+  x_end = min(src_w, ((ux1 + 1) // 2) * 2)
+  y_end = min(src_h, ((uy1 + 1) // 2) * 2)
+  crop_w = ((x_end - x) // 2) * 2
+  crop_h = ((y_end - y) // 2) * 2
+
+  min_w = max(16, int(src_w * 0.15))
+  min_h = max(16, int(src_h * 0.15))
+  if crop_w < min_w or crop_h < min_h:
+    return None
+
+  even_src_w = (src_w // 2) * 2
+  even_src_h = (src_h // 2) * 2
+  if x == 0 and y == 0 and crop_w >= even_src_w and crop_h >= even_src_h:
+    return None
+
+  return x, y, crop_w, crop_h
+
+
+def detect_video_black_borders(
+    video_path: Path,
+    src_w: int,
+    src_h: int,
+    dur_sec: float | None = None,
+    stop_event=None,
+) -> tuple[int, int, int, int] | None:
+  """對 MP4 / WebM 影片進行多時間點關鍵影格抽樣，偵測上下左右黑框並回傳 (x, y, crop_w, crop_h)"""
+  if src_w < 16 or src_h < 16:
+    return None
+
+  union_box: tuple[int, int, int, int] | None = None
+  sampled = 0
+
+  def _consume_frame(frm) -> bool:
+    """分析單張影格並更新聯集邊界；若四邊皆確定無黑框則回傳 True 提早結束"""
+    nonlocal union_box, sampled
+    if frm.width != src_w or frm.height != src_h:
+      return False
+    sampled += 1
+    box = detect_image_black_borders(frm.to_image())
+    if box is None:
+      return False
+    x0, y0, x1, y1 = box
+    if union_box is None:
+      union_box = (x0, y0, x1, y1)
+    else:
+      union_box = (
+          min(union_box[0], x0),
+          min(union_box[1], y0),
+          max(union_box[2], x1),
+          max(union_box[3], y1),
+      )
+    ux0, uy0, ux1, uy1 = union_box
+    return (
+        ux0 < AUTO_CROP_MIN_BAR_PX
+        and (src_w - ux1) < AUTO_CROP_MIN_BAR_PX
+        and uy0 < AUTO_CROP_MIN_BAR_PX
+        and (src_h - uy1) < AUTO_CROP_MIN_BAR_PX
+    )
+
+  try:
+    with av.open(str(video_path), mode="r") as container:
+      if not container.streams.video:
+        return None
+      vs = container.streams.video[0]
+      try:
+        vs.thread_type = "AUTO"
+      except Exception:
+        pass
+      v_tb = vs.time_base or Fraction(1, 90000)
+
+      if dur_sec is not None and dur_sec >= 0.8:
+        n_pts = AUTO_CROP_SAMPLE_COUNT
+        if dur_sec < 3.0:
+          n_pts = 4
+        elif dur_sec < 8.0:
+          n_pts = 6
+        timestamps = [
+            dur_sec * (0.10 + (0.80 * i / max(1, n_pts - 1)))
+            for i in range(n_pts)
+        ]
+        seen_pts: set[int] = set()
+        for ts_sec in timestamps:
+          if stop_event is not None and stop_event.is_set():
+            return None
+          offset = int(round(ts_sec / float(v_tb)))
+          try:
+            container.seek(offset, backward=True, any_frame=False, stream=vs)
+          except Exception:
+            try:
+              container.seek(int(round(ts_sec * 1_000_000)), backward=True)
+            except Exception:
+              continue
+          for frm in _iter_decoded_frames_safe(container, vs, stop_event=stop_event):
+            if stop_event is not None and stop_event.is_set():
+              return None
+            if frm.pts is not None:
+              if frm.pts in seen_pts:
+                break
+              seen_pts.add(frm.pts)
+            if _consume_frame(frm):
+              return None
+            break
+
+      # 若影片過短、無時長標頭或關鍵幀跳轉未取得足夠有效幀，從頭順序抽樣補齊
+      if sampled < 2 and (stop_event is None or not stop_event.is_set()):
+        try:
+          container.seek(0)
+        except Exception:
+          pass
+        frame_idx = 0
+        for frm in _iter_decoded_frames_safe(container, vs, stop_event=stop_event):
+          if stop_event is not None and stop_event.is_set():
+            return None
+          if frame_idx % 8 == 0:
+            if _consume_frame(frm):
+              return None
+            if sampled >= AUTO_CROP_SAMPLE_COUNT:
+              break
+          frame_idx += 1
+          if frame_idx >= 120:
+            break
+  except Exception:
+    return None
+
+  return finalize_auto_crop_box(src_w, src_h, union_box)
+
+
+def _create_video_crop_graph(in_vs, src_frame, crop_box: tuple[int, int, int, int]):
+  """建立 FFmpeg 原生 YUV 裁切濾鏡圖（免轉 RGB 直接高速裁剪）"""
+  cx, cy, cw, ch = crop_box
+  graph = av.filter.Graph()
+  try:
+    buf = graph.add_buffer(template=in_vs)
+  except Exception:
+    fmt = getattr(src_frame, "format", None)
+    fmt_name = getattr(fmt, "name", str(fmt or "yuv420p"))
+    tb = getattr(src_frame, "time_base", None) or getattr(in_vs, "time_base", None) or Fraction(1, 90000)
+    buf = graph.add_buffer(
+        width=src_frame.width,
+        height=src_frame.height,
+        format=fmt_name,
+        time_base=tb,
+    )
+  crop_f = graph.add("crop", f"{cw}:{ch}:{cx}:{cy}")
+  sink = graph.add("buffersink")
+  buf.link_to(crop_f)
+  crop_f.link_to(sink)
+  graph.configure()
+  return graph
+
+
+def _crop_video_frame_pil(frm, crop_box: tuple[int, int, int, int]):
+  """Pillow 備援裁切（當濾鏡圖不支援特定像素格式或解析度變動時自動接手）"""
+  cx, cy, cw, ch = crop_box
+  pil_img = frm.to_image()
+  w_img, h_img = pil_img.size
+  x0 = max(0, min(max(0, w_img - 2), cx))
+  y0 = max(0, min(max(0, h_img - 2), cy))
+  x1 = max(min(w_img, x0 + 2), min(w_img, x0 + cw))
+  y1 = max(min(h_img, y0 + 2), min(h_img, y0 + ch))
+  cropped_img = pil_img.crop((x0, y0, x1, y1))
+  return av.VideoFrame.from_image(cropped_img), cropped_img
 
 
 def _convert_single_video_core(
@@ -2163,6 +3129,8 @@ def _convert_single_video_core(
     audio_bitrate_kbps: int = DEFAULT_AUDIO_BITRATE_KBPS,
     target_res: str | None = None,
     keep_aspect: bool = True,
+    auto_crop: bool = False,
+    _precomputed_crop: tuple[int, int, int, int] | None | object = ...,
 ) -> bool:
   """單檔影片 (MP4 / WebM) 重編 H.265 核心：不重掃 FPS，依標頭延用來源幀率並同步處理音訊軌"""
   aborted = False
@@ -2189,6 +3157,8 @@ def _convert_single_video_core(
         raise RuntimeError(f"Invalid video dimensions in {video_path.name}")
 
       src_rate = _extract_video_stream_rate(p_vs, container=probe_in)
+      src_vtb_raw = getattr(p_vs, "time_base", None)
+      src_vtb = Fraction(src_vtb_raw) if src_vtb_raw is not None else None
       dur_sec: float | None = None
       if getattr(p_vs, "duration", None) and getattr(p_vs, "time_base", None):
         try:
@@ -2226,9 +3196,45 @@ def _convert_single_video_core(
         in_audio_sr = int(getattr(acc, "sample_rate", 48000) or 48000)
         in_audio_channels = int(getattr(acc, "channels", 2) or 2)
 
+    crop_box: tuple[int, int, int, int] | None = None
+    eff_src_w, eff_src_h = src_w, src_h
+    if auto_crop:
+      if _precomputed_crop is not ...:
+        crop_box = _precomputed_crop  # type: ignore[assignment]
+      else:
+        crop_box = detect_video_black_borders(
+            video_path,
+            src_w,
+            src_h,
+            dur_sec=dur_sec,
+            stop_event=stop_event,
+        )
+        if stop_event.is_set():
+          return False
+        if crop_box is not None:
+          cx, cy, cw, ch = crop_box
+          on_log(
+              tr(
+                  lang,
+                  "log_auto_crop_detected",
+                  src_w=src_w,
+                  src_h=src_h,
+                  crop_w=cw,
+                  crop_h=ch,
+                  top=cy,
+                  bottom=max(0, src_h - (cy + ch)),
+                  left=cx,
+                  right=max(0, src_w - (cx + cw)),
+              )
+          )
+        else:
+          on_log(tr(lang, "log_auto_crop_none"))
+      if crop_box is not None:
+        eff_src_w, eff_src_h = crop_box[2], crop_box[3]
+
     width, height = compute_output_dimensions(
-        src_w,
-        src_h,
+        eff_src_w,
+        eff_src_h,
         scale_pct=scale_pct,
         target_res=target_res,
         keep_aspect=keep_aspect,
@@ -2270,14 +3276,20 @@ def _convert_single_video_core(
         tr(
             lang,
             "log_file_spec",
-            src_w=src_w,
-            src_h=src_h,
+            src_w=eff_src_w,
+            src_h=eff_src_h,
             dst_w=width,
             dst_h=height,
             size_desc=size_desc,
             mode=mode_desc,
         )
     )
+    if encoder_key == "qsv":
+      on_log(
+          _format_effective_encoder_log(
+              lang, codec_name, bitrate_bps, stream_opts
+          )
+      )
     if allow_preview and on_claim_preview is not None:
       session_id = on_claim_preview(video_path.name, (width, height))
 
@@ -2289,10 +3301,14 @@ def _convert_single_video_core(
     frame_queue: queue.Queue = queue.Queue(maxsize=max(DECODE_QUEUE_MAXSIZE * 4, 16))
     producer_stop = threading.Event()
     min_preview_interval = 1.0 / CONV_PREVIEW_MAX_FPS
-    need_resize = (src_w != width) or (src_h != height)
-    common_vtb = Fraction(1, 90000)
-    default_v_dur_90k = max(
-        1, int(round(Fraction(1, 1) / nominal_rate / common_vtb))
+    need_resize = (eff_src_w != width) or (eff_src_h != height)
+    out_vtb = (
+        _select_exact_video_timebase(src_vtb, nominal_rate)
+        if preserve_source_pts
+        else Fraction(1, max(1, fallback_fps))
+    )
+    default_v_dur = max(
+        1, int(round(Fraction(1, 1) / nominal_rate / out_vtb))
     )
 
     def _put_item(item) -> bool:
@@ -2308,6 +3324,8 @@ def _convert_single_video_core(
     def _video_producer():
       last_prev_ts = 0.0
       v_frame_idx = 0
+      skipped_v_pkts = 0
+      skipped_a_pkts = 0
       try:
         with av.open(str(video_path), mode="r") as in_c:
           in_vs = in_c.streams.video[0]
@@ -2321,9 +3339,13 @@ def _convert_single_video_core(
               else None
           )
           demux_streams = [in_vs] + ([in_as] if in_as is not None else [])
-          v_tb = in_vs.time_base or common_vtb
+          v_tb = in_vs.time_base or out_vtb
           a_tb = (in_as.time_base or Fraction(1, 48000)) if in_as is not None else None
           origin_sec: float | None = None
+          origin_frac: Fraction | None = None
+          crop_graph = None
+          crop_graph_sig: tuple[int, int, str] | None = None
+          crop_graph_failed = False
 
           for pkt in in_c.demux(demux_streams):
             while not resume_event.is_set():
@@ -2334,42 +3356,91 @@ def _convert_single_video_core(
               return
 
             if pkt.stream == in_vs:
-              for frm in pkt.decode():
+              v_frames, v_corrupt = _decode_packet_safe(pkt)
+              if v_corrupt:
+                if getattr(pkt, "size", 1) != 0:
+                  skipped_v_pkts += 1
+                continue
+              for frm in v_frames:
                 if stop_event.is_set() or producer_stop.is_set():
                   return
                 v_frame_idx += 1
                 ftb = frm.time_base or v_tb
-                raw_sec = (
-                    float(frm.pts * ftb)
+                raw_pts_frac = (
+                    Fraction(frm.pts) * Fraction(ftb)
                     if (frm.pts is not None and ftb is not None)
                     else None
                 )
+                raw_sec = float(raw_pts_frac) if raw_pts_frac is not None else None
                 if origin_sec is None:
-                  if raw_sec is not None and abs(raw_sec) > 0.5:
+                  if raw_pts_frac is not None and abs(raw_sec) > 0.5:
+                    origin_frac = raw_pts_frac
                     origin_sec = raw_sec
                   else:
+                    origin_frac = Fraction(0)
                     origin_sec = 0.0
-                rel_sec = (
-                    max(0.0, raw_sec - origin_sec)
-                    if raw_sec is not None
+                rel_pts_frac = (
+                    max(Fraction(0), raw_pts_frac - (origin_frac or Fraction(0)))
+                    if raw_pts_frac is not None
                     else None
                 )
+                rel_sec = float(rel_pts_frac) if rel_pts_frac is not None else None
 
-                frm_fmt = getattr(frm, "format", None)
+                work_frm = frm
+                cropped_pil_img = None
+                if crop_box is not None:
+                  raw_fmt = getattr(frm, "format", None)
+                  raw_fmt_name = str(getattr(raw_fmt, "name", raw_fmt) or "")
+                  if (
+                      not crop_graph_failed
+                      and frm.width == src_w
+                      and frm.height == src_h
+                  ):
+                    cur_sig = (frm.width, frm.height, raw_fmt_name)
+                    try:
+                      if crop_graph is None or crop_graph_sig != cur_sig:
+                        crop_graph = _create_video_crop_graph(
+                            in_vs, frm, crop_box
+                        )
+                        crop_graph_sig = cur_sig
+                      crop_graph.push(frm)
+                      work_frm = crop_graph.pull()
+                    except Exception:
+                      crop_graph = None
+                      crop_graph_failed = True
+                      work_frm, cropped_pil_img = _crop_video_frame_pil(
+                          frm, crop_box
+                      )
+                  else:
+                    work_frm, cropped_pil_img = _crop_video_frame_pil(
+                        frm, crop_box
+                    )
+
+                frm_fmt = getattr(work_frm, "format", None)
                 frm_fmt_name = getattr(frm_fmt, "name", frm_fmt)
                 if (
                     not need_resize
-                    and frm.width == width
-                    and frm.height == height
+                    and work_frm.width == width
+                    and work_frm.height == height
                     and frm_fmt_name == target_pix_fmt
                 ):
-                  yuv_frame = frm
-                elif need_resize or frm.width != width or frm.height != height:
-                  yuv_frame = frm.reformat(
-                      width=width, height=height, format=target_pix_fmt
+                  yuv_frame = work_frm
+                elif (
+                    need_resize
+                    or work_frm.width != width
+                    or work_frm.height != height
+                ):
+                  yuv_frame = work_frm.reformat(
+                      width=width,
+                      height=height,
+                      format=target_pix_fmt,
+                      interpolation=SCALE_INTERPOLATION,
                   )
                 else:
-                  yuv_frame = frm.reformat(format=target_pix_fmt)
+                  yuv_frame = work_frm.reformat(
+                      format=target_pix_fmt,
+                      interpolation=SCALE_INTERPOLATION,
+                  )
 
                 preview_img = None
                 if (
@@ -2384,23 +3455,42 @@ def _convert_single_video_core(
                   ):
                     last_prev_ts = now_dec
                     try:
-                      if frm.width > PREVIEW_MAX_CACHE[0] or frm.height > PREVIEW_MAX_CACHE[1]:
+                      if cropped_pil_img is not None:
+                        if (
+                            cropped_pil_img.width > PREVIEW_MAX_CACHE[0]
+                            or cropped_pil_img.height > PREVIEW_MAX_CACHE[1]
+                        ):
+                          scale_p = min(
+                              PREVIEW_MAX_CACHE[0] / cropped_pil_img.width,
+                              PREVIEW_MAX_CACHE[1] / cropped_pil_img.height,
+                          )
+                          pw = max(2, int(round(cropped_pil_img.width * scale_p)))
+                          ph = max(2, int(round(cropped_pil_img.height * scale_p)))
+                          preview_img = cropped_pil_img.resize(
+                              (pw, ph), Image.Resampling.BILINEAR
+                          )
+                        else:
+                          preview_img = cropped_pil_img
+                      elif (
+                          work_frm.width > PREVIEW_MAX_CACHE[0]
+                          or work_frm.height > PREVIEW_MAX_CACHE[1]
+                      ):
                         scale_p = min(
-                            PREVIEW_MAX_CACHE[0] / frm.width,
-                            PREVIEW_MAX_CACHE[1] / frm.height,
+                            PREVIEW_MAX_CACHE[0] / work_frm.width,
+                            PREVIEW_MAX_CACHE[1] / work_frm.height,
                         )
-                        pw = max(2, int(round(frm.width * scale_p)))
-                        ph = max(2, int(round(frm.height * scale_p)))
-                        preview_img = frm.reformat(
+                        pw = max(2, int(round(work_frm.width * scale_p)))
+                        ph = max(2, int(round(work_frm.height * scale_p)))
+                        preview_img = work_frm.reformat(
                             width=pw, height=ph, format="rgb24"
                         ).to_image()
                       else:
-                        preview_img = frm.to_image()
+                        preview_img = work_frm.to_image()
                     except Exception:
                       preview_img = None
 
                 if not _put_item(
-                    ("vframe", v_frame_idx, yuv_frame, rel_sec, preview_img)
+                    ("vframe", v_frame_idx, yuv_frame, rel_pts_frac, preview_img)
                 ):
                   return
             elif in_as is not None and pkt.stream == in_as:
@@ -2411,8 +3501,14 @@ def _convert_single_video_core(
                 raw_dts = pkt.dts if pkt.dts is not None else pkt.pts
                 raw_pts = pkt.pts if pkt.pts is not None else raw_dts
                 if origin_sec is None and raw_dts is not None and ptb is not None:
-                  raw_a_sec = float(raw_dts * ptb)
-                  origin_sec = raw_a_sec if abs(raw_a_sec) > 0.5 else 0.0
+                  raw_a_frac = Fraction(raw_dts) * Fraction(ptb)
+                  raw_a_sec = float(raw_a_frac)
+                  if abs(raw_a_sec) > 0.5:
+                    origin_frac = raw_a_frac
+                    origin_sec = raw_a_sec
+                  else:
+                    origin_frac = Fraction(0)
+                    origin_sec = 0.0
                 shift_ticks = (
                     int(round((origin_sec or 0.0) / float(ptb)))
                     if ptb
@@ -2431,17 +3527,27 @@ def _convert_single_video_core(
                 ):
                   return
               elif eff_audio_mode == "aac":
-                for afrm in pkt.decode():
+                a_frames, a_corrupt = _decode_packet_safe(pkt)
+                if a_corrupt:
+                  if getattr(pkt, "size", 1) != 0:
+                    skipped_a_pkts += 1
+                  continue
+                for afrm in a_frames:
                   if stop_event.is_set() or producer_stop.is_set():
                     return
                   if not _put_item(("aframe", afrm, None, None, None)):
                     return
 
-        _put_item(("eof", None, None, None, None))
+        _put_item(("eof", skipped_v_pkts, skipped_a_pkts, None, None))
       except Exception as exc:
+        wrapped_exc = (
+            exc
+            if isinstance(exc, _SourceDecodeError)
+            else _SourceDecodeError(str(exc))
+        )
         while not producer_stop.is_set():
           try:
-            frame_queue.put(("error", exc, None, None, None), timeout=0.1)
+            frame_queue.put(("error", wrapped_exc, None, None, None), timeout=0.1)
             break
           except queue.Full:
             try:
@@ -2470,6 +3576,8 @@ def _convert_single_video_core(
           pass
         hw_init_held = False
 
+    skipped_v_total = 0
+    skipped_a_total = 0
     try:
       prefetched: list[tuple] = []
       saw_first_vframe = False
@@ -2490,10 +3598,17 @@ def _convert_single_video_core(
         if it[0] == "error":
           raise it[1]
         if it[0] == "eof":
+          skipped_v_total = int(it[1] or 0)
+          skipped_a_total = int(it[2] or 0)
           break
         prefetched.append(it)
         if it[0] == "vframe":
           saw_first_vframe = True
+
+      if not aborted and not saw_first_vframe:
+        raise _SourceDecodeError(
+            f"No decodable video frames found in {video_path.name}"
+        )
 
       if not aborted and saw_first_vframe:
         if (
@@ -2524,16 +3639,19 @@ def _convert_single_video_core(
         )
         try:
           with av.open(str(temp_mp4), mode="w", format="mp4") as container:
-            v_stream = container.add_stream(codec_name, rate=nominal_rate)
-            v_stream.width = width
-            v_stream.height = height
-            v_stream.pix_fmt = target_pix_fmt
-            if bitrate_bps is not None:
-              v_stream.bit_rate = bitrate_bps
-            v_stream.options = stream_opts
+            v_stream = _add_configured_video_stream(
+                container,
+                codec_name,
+                rate=nominal_rate,
+                width=width,
+                height=height,
+                pix_fmt=target_pix_fmt,
+                bitrate_bps=bitrate_bps,
+                stream_opts=stream_opts,
+            )
             if preserve_source_pts:
-              v_stream.time_base = common_vtb
-              v_stream.codec_context.time_base = common_vtb
+              v_stream.time_base = out_vtb
+              v_stream.codec_context.time_base = out_vtb
 
             out_astream = None
             audio_resampler = None
@@ -2556,7 +3674,7 @@ def _convert_single_video_core(
             last_fps_push_ts = 0.0
             fps_push_interval = 0.25
 
-            last_v_pts_90k: int | None = None
+            last_v_pts: int | None = None
             last_v_mux_dts: int | None = None
             last_a_mux_dts: int | None = None
             cfr_out_idx = 0
@@ -2568,7 +3686,12 @@ def _convert_single_video_core(
               for pkt in pkts:
                 if preserve_source_pts:
                   if pkt.time_base is None:
-                    pkt.time_base = common_vtb
+                    pkt.time_base = out_vtb
+                  if (
+                      (pkt.duration is None or pkt.duration <= 0)
+                      and pkt.time_base == out_vtb
+                  ):
+                    pkt.duration = default_v_dur
                   if pkt.dts is not None:
                     if last_v_mux_dts is not None and pkt.dts <= last_v_mux_dts:
                       pkt.dts = last_v_mux_dts + 1
@@ -2600,6 +3723,8 @@ def _convert_single_video_core(
 
               kind = item[0]
               if kind == "eof":
+                skipped_v_total = int(item[1] or 0)
+                skipped_a_total = int(item[2] or 0)
                 break
               if kind == "error":
                 raise item[1]
@@ -2643,21 +3768,22 @@ def _convert_single_video_core(
                 continue
 
               # kind == "vframe"
-              _, frame_idx, yuv_frame, rel_sec, preview_img = item
+              _, frame_idx, yuv_frame, rel_pts_frac, preview_img = item
+              rel_sec = float(rel_pts_frac) if rel_pts_frac is not None else None
               if preserve_source_pts:
-                if rel_sec is not None:
-                  pts_90k = int(round(rel_sec * 90000.0))
+                if rel_pts_frac is not None:
+                  pts_ticks = int(round(rel_pts_frac / out_vtb))
                 else:
-                  pts_90k = (
+                  pts_ticks = (
                       0
-                      if last_v_pts_90k is None
-                      else (last_v_pts_90k + default_v_dur_90k)
+                      if last_v_pts is None
+                      else (last_v_pts + default_v_dur)
                   )
-                if last_v_pts_90k is not None and pts_90k <= last_v_pts_90k:
-                  pts_90k = last_v_pts_90k + 1
-                last_v_pts_90k = pts_90k
-                yuv_frame.pts = pts_90k
-                yuv_frame.time_base = common_vtb
+                if last_v_pts is not None and pts_ticks <= last_v_pts:
+                  pts_ticks = last_v_pts + 1
+                last_v_pts = pts_ticks
+                yuv_frame.pts = pts_ticks
+                yuv_frame.time_base = out_vtb
                 _mux_video_packets(v_stream.encode(yuv_frame))
               else:
                 # 目標 CFR 模式：依來源時間軸抽幀或補幀，保持影片總長與音畫同步
@@ -2769,6 +3895,23 @@ def _convert_single_video_core(
                         apkt.pts = apkt.dts
                     last_a_mux_dts = apkt.dts
                   container.mux(apkt)
+              if skipped_v_total > 0 or skipped_a_total > 0:
+                skip_parts: list[str] = []
+                if skipped_v_total > 0:
+                  skip_parts.append(
+                      tr(lang, "corrupt_pkt_video", count=skipped_v_total)
+                  )
+                if skipped_a_total > 0:
+                  skip_parts.append(
+                      tr(lang, "corrupt_pkt_audio", count=skipped_a_total)
+                  )
+                on_log(
+                    tr(
+                        lang,
+                        "log_skipped_corrupt_packets",
+                        detail=", ".join(skip_parts),
+                    )
+                )
               on_progress(100.0, None, actual_item_work)
         finally:
           if template_in is not None:
@@ -2787,7 +3930,12 @@ def _convert_single_video_core(
       decode_thread.join(timeout=5.0)
   except Exception as exc:
     temp_mp4.unlink(missing_ok=True)
-    if entered_encoder and encoder_key != "cpu" and not stop_event.is_set():
+    if (
+        entered_encoder
+        and not isinstance(exc, _SourceDecodeError)
+        and encoder_key != "cpu"
+        and not stop_event.is_set()
+    ):
       enc_label = str(
           ENCODER_SPECS.get(encoder_key, {}).get("label", encoder_key)
       )
@@ -2820,6 +3968,8 @@ def _convert_single_video_core(
           audio_bitrate_kbps=audio_bitrate_kbps,
           target_res=target_res,
           keep_aspect=keep_aspect,
+          auto_crop=auto_crop,
+          _precomputed_crop=crop_box,
       )
     raise
   finally:
@@ -2863,6 +4013,7 @@ def _convert_single_webp_core(
     audio_bitrate_kbps: int = DEFAULT_AUDIO_BITRATE_KBPS,
     target_res: str | None = None,
     keep_aspect: bool = True,
+    auto_crop: bool = False,
 ) -> bool:
   """單檔轉檔核心（支援 WebP/GIF/APNG 與 MP4/WebM，同時供單檔執行緒與多檔子行程共用）"""
   if is_video_media_path(webp_path):
@@ -2894,6 +4045,7 @@ def _convert_single_webp_core(
         audio_bitrate_kbps=audio_bitrate_kbps,
         target_res=target_res,
         keep_aspect=keep_aspect,
+        auto_crop=auto_crop,
     )
   aborted = False
   temp_mp4 = output_mp4.with_name(f"{output_mp4.name}.tmp")
@@ -2976,6 +4128,12 @@ def _convert_single_webp_core(
               mode=mode_desc,
           )
       )
+      if encoder_key == "qsv":
+        on_log(
+            _format_effective_encoder_log(
+                lang, codec_name, bitrate_bps, stream_opts
+            )
+        )
       if allow_preview and on_claim_preview is not None:
         session_id = on_claim_preview(webp_path.name, (width, height))
       frame_pixels = float(max(1, width * height))
@@ -3031,10 +4189,16 @@ def _convert_single_webp_core(
                 av_frame.width != width or av_frame.height != height
             ):
               yuv_frame = av_frame.reformat(
-                  width=width, height=height, format=target_pix_fmt
+                  width=width,
+                  height=height,
+                  format=target_pix_fmt,
+                  interpolation=SCALE_INTERPOLATION,
               )
             else:
-              yuv_frame = av_frame.reformat(format=target_pix_fmt)
+              yuv_frame = av_frame.reformat(
+                  format=target_pix_fmt,
+                  interpolation=SCALE_INTERPOLATION,
+              )
 
             preview_img = rgb_frame if want_preview else None
 
@@ -3057,9 +4221,14 @@ def _convert_single_webp_core(
             except queue.Full:
               continue
         except Exception as exc:
+          wrapped_exc = (
+              exc
+              if isinstance(exc, _SourceDecodeError)
+              else _SourceDecodeError(str(exc))
+          )
           while not producer_stop.is_set():
             try:
-              frame_queue.put(("error", exc, None, None), timeout=0.1)
+              frame_queue.put(("error", wrapped_exc, None, None), timeout=0.1)
               break
             except queue.Full:
               try:
@@ -3139,13 +4308,16 @@ def _convert_single_webp_core(
           entered_encoder = True
           # 先寫入 .mp4.tmp 暫存檔並明確指定 format="mp4"，完成後再原子取代目標檔
           with av.open(str(temp_mp4), mode="w", format="mp4") as container:
-            stream = container.add_stream(codec_name, rate=nominal_rate)
-            stream.width = width
-            stream.height = height
-            stream.pix_fmt = target_pix_fmt
-            if bitrate_bps is not None:
-              stream.bit_rate = bitrate_bps
-            stream.options = stream_opts
+            stream = _add_configured_video_stream(
+                container,
+                codec_name,
+                rate=nominal_rate,
+                width=width,
+                height=height,
+                pix_fmt=target_pix_fmt,
+                bitrate_bps=bitrate_bps,
+                stream_opts=stream_opts,
+            )
 
             if use_vfr:
               stream.time_base = ms_tb
@@ -3298,8 +4470,13 @@ def _convert_single_webp_core(
         decode_thread.join(timeout=5.0)
   except Exception as exc:
     temp_mp4.unlink(missing_ok=True)
-    # 若硬體編碼無法處理特定檔案（例如過小解析度或並行階段上限），自動改用 CPU 重試該檔
-    if entered_encoder and encoder_key != "cpu" and not stop_event.is_set():
+    # 若硬體編碼無法處理特定檔案（例如過小解析度或並行階段上限），自動改用 CPU 重試該檔（排除來源解碼錯誤）
+    if (
+        entered_encoder
+        and not isinstance(exc, _SourceDecodeError)
+        and encoder_key != "cpu"
+        and not stop_event.is_set()
+    ):
       enc_label = str(
           ENCODER_SPECS.get(encoder_key, {}).get("label", encoder_key)
       )
@@ -3401,6 +4578,7 @@ def _mp_conversion_worker_main(
             ),
             target_res=task.get("target_res"),
             keep_aspect=bool(task.get("keep_aspect", True)),
+            auto_crop=bool(task.get("auto_crop", False)),
         )
         conn.send(("result", bool(completed), None))
       except Exception as exc:
@@ -3628,7 +4806,7 @@ def _emit_clip_aac_audio_aligned(
     resampler = av.AudioResampler(
         format="fltp", layout=target_layout, rate=target_sr
     )
-    for afrm in in_container.decode(in_as):
+    for afrm in _iter_decoded_frames_safe(in_container, in_as, stop_event=stop_event):
       if stop_event.is_set():
         return last_a_mux_dts, emitted_samples / float(target_sr)
       for rfrm in _normalize_resampled_frames(resampler.resample(afrm)):
@@ -3664,7 +4842,7 @@ def _merge_mp4_stream_copy(
     target_layout: str = "stereo",
 ) -> bool:
   """無損高速串流拷貝合併多支相容 MP4（支援純視訊、同規格音訊無損拷貝，或混搭 WebP+MP4 時無損視訊＋補靜音 AAC 合併）"""
-  common_tb = Fraction(1, 90000)
+  a_common_tb = Fraction(1, 90000)
   next_clip_start_dts = 0
   last_mux_dts: int | None = None
   last_a_mux_dts: int | None = None
@@ -3678,8 +4856,16 @@ def _merge_mp4_stream_copy(
         if (copy_audio and first_in.streams.audio)
         else None
     )
+    first_vtb_raw = getattr(first_vs, "time_base", None)
+    first_vtb = Fraction(first_vtb_raw) if first_vtb_raw is not None else None
+    first_vrate = _extract_video_stream_rate(first_vs, container=first_in)
+    common_tb = _select_exact_video_timebase(first_vtb, first_vrate)
     with av.open(str(temp_mp4), mode="w", format="mp4") as out_container:
       out_stream = _add_remux_stream(out_container, first_vs)
+      try:
+        out_stream.time_base = common_tb
+      except Exception:
+        pass
       out_astream = None
       eff_sr = target_sr
       eff_lay = target_layout
@@ -3766,7 +4952,7 @@ def _merge_mp4_stream_copy(
             clip_end_ts = max(clip_end_ts, next_clip_start_dts + stream_dur_90k)
 
         # 另開讀取處理該支片段音訊（確保從時間點 0 完整讀取音訊軌）
-        clip_dur_sec = max(0.0, (clip_end_ts - next_clip_start_dts) / 90000.0)
+        clip_dur_sec = max(0.0, float((clip_end_ts - next_clip_start_dts) * common_tb))
         if copy_audio and out_astream is not None:
           with av.open(str(clip_path), mode="r") as a_in:
             if a_in.streams.audio:
@@ -3781,19 +4967,21 @@ def _merge_mp4_stream_copy(
                 ptb = apkt.time_base or a_stream_tb
                 rdts = apkt.dts if apkt.dts is not None else apkt.pts
                 rpts = apkt.pts if apkt.pts is not None else rdts
-                dts_90k = int(round(rdts * ptb / common_tb))
-                pts_90k = int(round(rpts * ptb / common_tb))
+                dts_90k = int(round(rdts * ptb / a_common_tb))
+                pts_90k = int(round(rpts * ptb / a_common_tb))
                 dur_90k = (
-                    max(1, int(round(apkt.duration * ptb / common_tb)))
+                    max(1, int(round(apkt.duration * ptb / a_common_tb)))
                     if (apkt.duration is not None and apkt.duration > 0)
                     else 0
                 )
                 a_raw.append((apkt, dts_90k, pts_90k, dur_90k))
               if a_raw:
                 a_min_dts = min(x[1] for x in a_raw)
-                a_offset = next_clip_start_dts - a_min_dts
+                a_clip_start = int(round(next_clip_start_dts * common_tb / a_common_tb))
+                a_offset = a_clip_start - a_min_dts
                 if last_a_mux_dts is not None and (a_min_dts + a_offset) <= last_a_mux_dts:
                   a_offset = (last_a_mux_dts + 1) - a_min_dts
+                a_end_90k = a_clip_start
                 for apkt, dts_90k, pts_90k, dur_90k in a_raw:
                   if stop_event.is_set():
                     return False
@@ -3806,14 +4994,18 @@ def _merge_mp4_stream_copy(
                   if npts < ndts:
                     npts = ndts
                   apkt.stream = out_astream
-                  apkt.time_base = common_tb
+                  apkt.time_base = a_common_tb
                   apkt.dts = ndts
                   apkt.pts = npts
                   if dur_90k > 0:
                     apkt.duration = dur_90k
                   out_container.mux(apkt)
                   last_a_mux_dts = ndts
-                  clip_end_ts = max(clip_end_ts, npts + dur_90k, ndts + dur_90k)
+                  a_end_90k = max(a_end_90k, npts + dur_90k, ndts + dur_90k)
+                clip_end_ts = max(
+                    clip_end_ts,
+                    int(round(a_end_90k * a_common_tb / common_tb)),
+                )
         elif aac_audio_merge and out_astream is not None:
           with av.open(str(clip_path), mode="r") as a_in:
             last_a_mux_dts, a_dur_sec = _emit_clip_aac_audio_aligned(
@@ -3828,7 +5020,7 @@ def _merge_mp4_stream_copy(
             )
             clip_end_ts = max(
                 clip_end_ts,
-                next_clip_start_dts + int(round(a_dur_sec * 90000.0)),
+                next_clip_start_dts + int(round(a_dur_sec / float(common_tb))),
             )
 
         next_clip_start_dts = max(
@@ -3886,13 +5078,16 @@ def _merge_mp4_reencode(
   last_a_mux_dts: int | None = None
 
   with av.open(str(temp_mp4), mode="w", format="mp4") as out_container:
-    stream = out_container.add_stream(codec_name, rate=nominal_rate)
-    stream.width = width
-    stream.height = height
-    stream.pix_fmt = target_pix_fmt
-    if bitrate_bps is not None:
-      stream.bit_rate = bitrate_bps
-    stream.options = stream_opts
+    stream = _add_configured_video_stream(
+        out_container,
+        codec_name,
+        rate=nominal_rate,
+        width=width,
+        height=height,
+        pix_fmt=target_pix_fmt,
+        bitrate_bps=bitrate_bps,
+        stream_opts=stream_opts,
+    )
     stream.time_base = ms_tb
     stream.codec_context.time_base = ms_tb
 
@@ -3927,7 +5122,10 @@ def _merge_mp4_reencode(
           nonlocal pts_ms, last_mux_dts
           dur_ms_val = max(1, int(dur_ms_val))
           reformatted = frm.reformat(
-              width=width, height=height, format=target_pix_fmt
+              width=width,
+              height=height,
+              format=target_pix_fmt,
+              interpolation=SCALE_INTERPOLATION,
           )
           reformatted.pts = pts_ms
           reformatted.time_base = ms_tb
@@ -3938,7 +5136,7 @@ def _merge_mp4_reencode(
                 out_container, pkt, ms_tb, pts_to_duration, last_mux_dts
             )
 
-        for frame in in_container.decode(in_vs):
+        for frame in _iter_decoded_frames_safe(in_container, in_vs, stop_event=stop_event):
           if stop_event.is_set():
             return False
           cur_pts_ms = (
@@ -6190,6 +7388,230 @@ class InlineQueueProgressBar(_TK_CANVAS_BASE):
       pass
 
 
+class VideoTimelineBar(_TK_FRAME_BASE):
+  """影片預覽專用可拖拉時間軸（支援播放／暫停切換、拖拉定位、點擊跳轉與滾輪微調）"""
+
+  def __init__(
+      self,
+      master,
+      font_family: str = "Microsoft JhengHei UI",
+      on_toggle_play=None,
+      on_seek_start=None,
+      on_seek=None,
+      on_seek_end=None,
+      on_step_seek=None,
+      **kwargs,
+  ):
+    super().__init__(master, **kwargs)
+    self._font_family = font_family
+    self._on_toggle_play = on_toggle_play
+    self._on_seek_start = on_seek_start
+    self._on_seek = on_seek
+    self._on_seek_end = on_seek_end
+    self._on_step_seek = on_step_seek
+
+    self._duration_sec: float = 0.0
+    self._current_sec: float = 0.0
+    self._paused: bool = False
+    self._dragging: bool = False
+    self._hovered: bool = False
+    self._last_time_text: str = ""
+    self._last_track_sig: tuple | None = None
+
+    self.columnconfigure(0, weight=0)
+    self.columnconfigure(1, weight=1)
+    self.columnconfigure(2, weight=0)
+
+    self.btn_play = ttk.Button(
+        self,
+        text="⏸",
+        width=3,
+        command=self._handle_play_click,
+    )
+    self.btn_play.grid(row=0, column=0, padx=(0, 6))
+
+    self.track = tk.Canvas(
+        self,
+        height=22,
+        highlightthickness=0,
+        bd=0,
+        cursor="hand2",
+    )
+    self.track.grid(row=0, column=1, sticky="ew")
+
+    self.lbl_time = ttk.Label(
+        self,
+        text="00:00.0 / 00:00.0",
+        font=(self._font_family, 8),
+        anchor="e",
+    )
+    self.lbl_time.grid(row=0, column=2, padx=(6, 0))
+
+    self.track.bind("<Configure>", lambda _e: self._redraw(force=True))
+    self.track.bind("<ButtonPress-1>", self._on_press)
+    self.track.bind("<B1-Motion>", self._on_motion)
+    self.track.bind("<ButtonRelease-1>", self._on_release)
+    self.track.bind("<Enter>", self._on_enter)
+    self.track.bind("<Leave>", self._on_leave)
+    for w in (self, self.track, self.lbl_time):
+      w.bind("<MouseWheel>", self._on_wheel)
+      w.bind("<Button-4>", self._on_wheel)
+      w.bind("<Button-5>", self._on_wheel)
+
+  @property
+  def is_dragging(self) -> bool:
+    return self._dragging
+
+  def set_font_family(self, font_family: str):
+    if font_family != self._font_family:
+      self._font_family = font_family
+      try:
+        self.lbl_time.configure(font=(self._font_family, 8))
+      except tk.TclError:
+        pass
+
+  def set_paused(self, paused: bool):
+    val = bool(paused)
+    if val != self._paused:
+      self._paused = val
+      try:
+        self.btn_play.configure(text="▶" if self._paused else "⏸")
+      except tk.TclError:
+        pass
+
+  def configure_media(
+      self, duration_sec: float, current_sec: float = 0.0, paused: bool = False
+  ):
+    self._duration_sec = max(0.0, float(duration_sec))
+    self._current_sec = max(0.0, min(self._duration_sec, float(current_sec)))
+    self._dragging = False
+    self.set_paused(paused)
+    self._redraw(force=True)
+
+  def set_position(self, current_sec: float, duration_sec: float | None = None):
+    if duration_sec is not None and duration_sec > 0:
+      self._duration_sec = float(duration_sec)
+    if self._dragging:
+      return
+    self._current_sec = max(0.0, min(self._duration_sec, float(current_sec)))
+    self._redraw(force=False)
+
+  def _x_to_sec(self, x: int) -> float:
+    if self._duration_sec <= 0.0:
+      return 0.0
+    try:
+      w = self.track.winfo_width()
+    except tk.TclError:
+      w = 100
+    pad_x = 8
+    usable_w = max(1, w - pad_x * 2)
+    ratio = max(0.0, min(1.0, (float(x) - pad_x) / float(usable_w)))
+    return ratio * self._duration_sec
+
+  def _handle_play_click(self):
+    if self._on_toggle_play is not None:
+      self._on_toggle_play()
+
+  def _on_enter(self, _event=None):
+    self._hovered = True
+    self._redraw(force=True)
+
+  def _on_leave(self, _event=None):
+    self._hovered = False
+    if not self._dragging:
+      self._redraw(force=True)
+
+  def _on_press(self, event):
+    if self._duration_sec <= 0.0:
+      return
+    self._dragging = True
+    sec = self._x_to_sec(event.x)
+    self._current_sec = sec
+    self._redraw(force=True)
+    if self._on_seek_start is not None:
+      self._on_seek_start()
+    if self._on_seek is not None:
+      self._on_seek(sec)
+
+  def _on_motion(self, event):
+    if not self._dragging or self._duration_sec <= 0.0:
+      return
+    sec = self._x_to_sec(event.x)
+    self._current_sec = sec
+    self._redraw(force=True)
+    if self._on_seek is not None:
+      self._on_seek(sec)
+
+  def _on_release(self, event):
+    if not self._dragging:
+      return
+    self._dragging = False
+    sec = self._x_to_sec(event.x)
+    self._current_sec = sec
+    self._redraw(force=True)
+    if self._on_seek_end is not None:
+      self._on_seek_end(sec)
+
+  def _on_wheel(self, event):
+    if self._duration_sec <= 0.0 or self._on_step_seek is None:
+      return "break"
+    if getattr(event, "num", None) == 4 or getattr(event, "delta", 0) > 0:
+      self._on_step_seek(1)
+    elif getattr(event, "num", None) == 5 or getattr(event, "delta", 0) < 0:
+      self._on_step_seek(-1)
+    return "break"
+
+  def _redraw(self, force: bool = False):
+    try:
+      time_txt = format_timeline_time(self._current_sec, self._duration_sec)
+      if force or time_txt != self._last_time_text:
+        self._last_time_text = time_txt
+        self.lbl_time.configure(text=time_txt)
+
+      w = self.track.winfo_width()
+      h = self.track.winfo_height()
+      if w <= 16 or h <= 4:
+        return
+
+      pad_x = 8
+      usable_w = max(1, w - pad_x * 2)
+      ratio = (
+          (self._current_sec / self._duration_sec)
+          if self._duration_sec > 0.0
+          else 0.0
+      )
+      ratio = max(0.0, min(1.0, ratio))
+      thumb_x = pad_x + int(round(usable_w * ratio))
+      sig = (w, h, thumb_x, self._dragging, self._hovered)
+      if not force and sig == self._last_track_sig:
+        return
+      self._last_track_sig = sig
+
+      self.track.delete("all")
+      cy = h // 2
+      y0, y1 = cy - 3, cy + 3
+      self.track.create_rectangle(
+          pad_x, y0, w - pad_x, y1, fill="#d4d4d4", outline="#bdbdbd", width=1
+      )
+      fill_color = "#005a9e" if self._dragging else "#0078d7"
+      if thumb_x > pad_x:
+        self.track.create_rectangle(
+            pad_x, y0, thumb_x, y1, fill=fill_color, outline=""
+        )
+      r = 7 if (self._dragging or self._hovered) else 6
+      self.track.create_oval(
+          thumb_x - r,
+          cy - r,
+          thumb_x + r,
+          cy + r,
+          fill="#ffffff",
+          outline=fill_color,
+          width=2,
+      )
+    except tk.TclError:
+      pass
+
+
 class WebPConverterApp:
 
   def __init__(self, root: tk.Tk):
@@ -6237,6 +7659,7 @@ class WebPConverterApp:
       saved_fps_int = 30
     self.saved_fps = str(saved_fps_int)
     self.auto_source_fps = bool(self.config.get("auto_source_fps", True))
+    self.auto_crop = bool(self.config.get("auto_crop", False))
 
     saved_encoder = self.config.get("encoder", DEFAULT_ENCODER)
     if saved_encoder not in ENCODER_KEYS:
@@ -6496,6 +7919,14 @@ class WebPConverterApp:
     self._sel_preview_fallback_fps: int = saved_fps_int
     self._sel_preview_auto_fps: bool = self.auto_source_fps
     self._sel_preview_speed_ver: int = 0
+    self._sel_preview_paused: bool = False
+    self._sel_preview_dragging: bool = False
+    self._sel_preview_seek_target: float | None = None
+    self._sel_preview_seek_ver: int = 0
+    self._sel_preview_video_dur: float | None = None
+    self._sel_preview_video_fps: float = float(saved_fps_int)
+    self._sel_preview_last_rel_sec: float = 0.0
+    self._video_timeline_visible: bool = False
     self.preview_fps_label = f"{saved_fps_int} FPS"
     self._preview_fps_is_static = False
     self._preview_fps_is_loading_short = False
@@ -6730,6 +8161,7 @@ class WebPConverterApp:
           text=self.t("lbl_output_fps"), width=lbl_w
       )
       self.chk_auto_fps.configure(text=self.t("chk_same_fps"))
+      self.chk_auto_crop.configure(text=self.t("chk_auto_crop"))
       self.btn_stop.configure(text=self.t("btn_stop"))
 
       if self.is_running:
@@ -6813,6 +8245,8 @@ class WebPConverterApp:
       self.queue_context_menu.configure(font=self.ui_font)
       if self._hover_tip_label is not None:
         self._hover_tip_label.configure(font=self.ui_font)
+      if hasattr(self, "video_timeline_bar"):
+        self.video_timeline_bar.set_font_family(self.ui_font_family)
       self.preview_canvas.itemconfigure(
           self._canvas_text_id, font=(self.ui_font_family, 10)
       )
@@ -6973,6 +8407,7 @@ class WebPConverterApp:
           "queue_width": queue_width,
           "fps": fps_val,
           "auto_source_fps": bool(self.auto_fps_var.get()),
+          "auto_crop": bool(self.auto_crop_var.get()),
           "encoder": encoder_val,
           "preset": preset_code,
           "concurrency": conc_val,
@@ -7143,6 +8578,31 @@ class WebPConverterApp:
     )
     self.chk_auto_fps.pack(side="left", padx=(10, 10))
 
+    self.auto_crop_var = tk.BooleanVar(value=self.auto_crop)
+    self.chk_auto_crop = ttk.Checkbutton(
+        frame_ctrl,
+        text=self.t("chk_auto_crop"),
+        variable=self.auto_crop_var,
+        command=self.on_toggle_auto_crop,
+    )
+    self.chk_auto_crop.pack(side="right")
+    self.chk_auto_crop.bind(
+        "<Enter>",
+        lambda e: self._show_res_option_tip(self.t("tip_auto_crop"), e),
+        add="+",
+    )
+    self.chk_auto_crop.bind(
+        "<Motion>",
+        lambda e: self._move_res_option_tip(self.t("tip_auto_crop"), e),
+        add="+",
+    )
+    self.chk_auto_crop.bind(
+        "<Leave>", lambda _e: self._hide_res_option_tip(), add="+"
+    )
+    self.chk_auto_crop.bind(
+        "<ButtonPress-1>", lambda _e: self._hide_res_option_tip(), add="+"
+    )
+
     # --- 編碼器選擇（CPU + 自動偵測可用硬體加速，不可用項目反灰不可選） ---
     frame_hw = ttk.Frame(left_frame)
     frame_hw.pack(fill="x", pady=(2, 2))
@@ -7201,7 +8661,7 @@ class WebPConverterApp:
     )
     self.lbl_concurrency.pack(side="right", padx=(10, 4))
 
-    # --- 平均 bitrate 設定（勾選時套用 -b:v / -maxrate / -bufsize=2x，單位 k） ---
+    # --- 平均 bitrate 設定（勾選時套用 1:1.8:3.6 之 -b:v / -maxrate / -bufsize，單位 k） ---
     frame_bitrate = ttk.Frame(left_frame)
     frame_bitrate.pack(fill="x", pady=(2, 4))
 
@@ -7317,7 +8777,7 @@ class WebPConverterApp:
           command=self.on_select_size_mode,
       )
       rb.pack(side="left", padx=(4, 0))
-      tip_text = f"{res_w}x{res_h}"
+      tip_text = f"{res_w}x{res_h} / {res_h}x{res_w}"
       rb.bind(
           "<Enter>",
           lambda e, txt=tip_text: self._show_res_option_tip(txt, e),
@@ -7618,11 +9078,24 @@ class WebPConverterApp:
     )
     self.preview_canvas.bind("<Configure>", self._on_canvas_resize)
 
+    # MP4 / WebM 待機預覽專用可拖拉時間軸（預設隱藏，僅於預覽影片時顯示）
+    self.video_timeline_bar = VideoTimelineBar(
+        right_frame,
+        font_family=self.ui_font_family,
+        on_toggle_play=self._on_timeline_toggle_play,
+        on_seek_start=self._on_timeline_seek_start,
+        on_seek=self._on_timeline_seek,
+        on_seek_end=self._on_timeline_seek_end,
+        on_step_seek=self._on_timeline_step_seek,
+    )
+    self.video_timeline_bar.grid(row=1, column=0, sticky="ew", pady=(6, 0))
+    self.video_timeline_bar.grid_remove()
+
     # 始終維持 2 行固定高度（預設 " \n "、不設 wraplength），避免畫布上下跳動
     self.preview_info = ttk.Label(
         right_frame, text=" \n ", anchor="center", justify="center", width=1
     )
-    self.preview_info.grid(row=1, column=0, sticky="ew", pady=(6, 0))
+    self.preview_info.grid(row=2, column=0, sticky="ew", pady=(6, 0))
 
   # ================= 拖放與待轉檔清單管理（僅在主執行緒操作 UI） =================
   def _get_file_lb_rows(self, file_idx: int) -> tuple[int, int] | None:
@@ -8225,7 +9698,14 @@ class WebPConverterApp:
     return False
 
   def _is_widget_preview_hot_control(self, widget) -> bool:
-    """待機預覽即時熱切換例外控制項：輸出 FPS / 和來源一樣 / 輸出比例與 5 個目標解析度選項 / 維持原檔比例 / 預覽固定為輸出解析度 / 允許放大"""
+    """待機預覽即時熱切換例外控制項：輸出 FPS / 和來源一樣 / 輸出比例與 5 個目標解析度選項 / 維持原檔比例 / 預覽固定為輸出解析度 / 允許放大 / 影片時間軸"""
+    tl_bar = getattr(self, "video_timeline_bar", None)
+    if tl_bar is not None and isinstance(widget, tk.Misc):
+      cur = widget
+      while cur is not None:
+        if cur is tl_bar:
+          return True
+        cur = getattr(cur, "master", None)
     hot_widgets = (
         getattr(self, "lbl_output_fps", None),
         getattr(self, "entry_fps", None),
@@ -13079,6 +14559,10 @@ class WebPConverterApp:
     with self._sel_preview_lock:
       self._sel_preview_playlist = []
       self._sel_preview_current_id = None
+      self._sel_preview_paused = False
+      self._sel_preview_dragging = False
+      self._sel_preview_seek_target = None
+      self._sel_preview_video_dur = None
       self._sel_preview_cond.notify_all()
 
     with self.preview_lock:
@@ -13097,6 +14581,7 @@ class WebPConverterApp:
         if session_id != self._preview_session_id:
           return
       self._cancel_preview_timer()
+      self._hide_video_timeline()
       self._preview_mode = "conversion"
       self.preview_active = True
       self.preview_fps_label = fps_label
@@ -13154,7 +14639,13 @@ class WebPConverterApp:
     with self._sel_preview_lock:
       self._sel_preview_playlist = []
       self._sel_preview_current_id = None
+      self._sel_preview_paused = False
+      self._sel_preview_dragging = False
+      self._sel_preview_seek_target = None
+      self._sel_preview_video_dur = None
       self._sel_preview_cond.notify_all()
+
+    self._hide_video_timeline()
 
     if self._preview_mode != "selection":
       return
@@ -13257,7 +14748,12 @@ class WebPConverterApp:
       self._sel_preview_current_id = playlist[0][0]
       self._sel_preview_fallback_fps = fallback_fps
       self._sel_preview_auto_fps = auto_fps
+      self._sel_preview_paused = False
+      self._sel_preview_dragging = False
+      self._sel_preview_seek_target = None
+      self._sel_preview_video_dur = None
       self._sel_preview_cond.notify_all()
+    self._hide_video_timeline()
 
     with self.preview_lock:
       self._preview_session_id += 1
@@ -13299,13 +14795,103 @@ class WebPConverterApp:
         daemon=True,
     ).start()
 
+  def _show_video_timeline(self, duration_sec: float, current_sec: float = 0.0):
+    """主執行緒限定：顯示影片預覽時間軸"""
+    if not hasattr(self, "video_timeline_bar"):
+      return
+    try:
+      with self._sel_preview_lock:
+        paused = self._sel_preview_paused
+      if not self._video_timeline_visible:
+        self.video_timeline_bar.grid()
+        self._video_timeline_visible = True
+        self.video_timeline_bar.update_idletasks()
+      self.video_timeline_bar.configure_media(
+          duration_sec=duration_sec, current_sec=current_sec, paused=paused
+      )
+    except tk.TclError:
+      pass
+
+  def _hide_video_timeline(self):
+    """主執行緒限定：隱藏影片預覽時間軸"""
+    if not hasattr(self, "video_timeline_bar"):
+      return
+    try:
+      if self._video_timeline_visible:
+        self.video_timeline_bar.grid_remove()
+        self._video_timeline_visible = False
+    except tk.TclError:
+      pass
+
+  def _on_timeline_toggle_play(self):
+    """主執行緒限定：切換影片預覽播放／暫停"""
+    with self._sel_preview_lock:
+      if self._sel_preview_video_dur is None:
+        return
+      self._sel_preview_paused = not self._sel_preview_paused
+      new_paused = self._sel_preview_paused
+      self._sel_preview_cond.notify_all()
+    if hasattr(self, "video_timeline_bar"):
+      self.video_timeline_bar.set_paused(new_paused)
+
+  def _on_timeline_seek_start(self):
+    """主執行緒限定：開始拖拉影片時間軸"""
+    with self._sel_preview_lock:
+      self._sel_preview_dragging = True
+      self._sel_preview_cond.notify_all()
+
+  def _on_timeline_seek(self, target_sec: float):
+    """主執行緒限定：拖拉或點擊時間軸指定目標秒數（最新位置覆蓋舊請求，即時跳轉）"""
+    with self._sel_preview_lock:
+      dur = self._sel_preview_video_dur
+      if dur is None or dur <= 0.0:
+        return
+      clamped = max(0.0, min(dur, float(target_sec)))
+      self._sel_preview_seek_target = clamped
+      self._sel_preview_last_rel_sec = clamped
+      self._sel_preview_seek_ver += 1
+      self._sel_preview_cond.notify_all()
+
+  def _on_timeline_seek_end(self, target_sec: float):
+    """主執行緒限定：放開時間軸拖拉，定位到最終秒數並依播放／暫停狀態繼續"""
+    with self._sel_preview_lock:
+      dur = self._sel_preview_video_dur
+      self._sel_preview_dragging = False
+      if dur is not None and dur > 0.0:
+        clamped = max(0.0, min(dur, float(target_sec)))
+        self._sel_preview_seek_target = clamped
+        self._sel_preview_last_rel_sec = clamped
+        self._sel_preview_seek_ver += 1
+      self._sel_preview_cond.notify_all()
+
+  def _on_timeline_step_seek(self, direction: int):
+    """主執行緒限定：在時間軸上捲動滑鼠滾輪微調前後畫面（暫停時逐幀步進，播放時步進 1 秒）"""
+    with self._sel_preview_lock:
+      dur = self._sel_preview_video_dur
+      if dur is None or dur <= 0.0:
+        return
+      if self._sel_preview_paused:
+        step = 1.0 / max(1.0, self._sel_preview_video_fps)
+      else:
+        step = max(0.1, min(1.0, dur / 30.0))
+      cur = self._sel_preview_last_rel_sec
+      target = max(0.0, min(dur, cur + (step if direction > 0 else -step)))
+      self._sel_preview_seek_target = target
+      self._sel_preview_last_rel_sec = target
+      self._sel_preview_seek_ver += 1
+      self._sel_preview_cond.notify_all()
+    if hasattr(self, "video_timeline_bar"):
+      self.video_timeline_bar.set_position(target, dur)
+
   def _sleep_selection_preview(
       self,
       seconds: float,
       token: int,
       expected_speed_ver: int | None = None,
+      expected_seek_ver: int | None = None,
+      break_on_pause: bool = False,
   ) -> bool:
-    """可即時喚醒的待機預覽等待；回傳 True 代表仍有效（含速度設定異動喚醒），False 代表已取消"""
+    """可即時喚醒的待機預覽等待；回傳 True 代表仍有效（含速度／時間軸異動喚醒），False 代表已取消"""
     deadline = time.monotonic() + seconds
     with self._sel_preview_lock:
       while True:
@@ -13314,6 +14900,15 @@ class WebPConverterApp:
         if (
             expected_speed_ver is not None
             and self._sel_preview_speed_ver != expected_speed_ver
+        ):
+          return True
+        if (
+            expected_seek_ver is not None
+            and self._sel_preview_seek_ver != expected_seek_ver
+        ):
+          return True
+        if break_on_pause and (
+            self._sel_preview_paused or self._sel_preview_dragging
         ):
           return True
         rem = deadline - time.monotonic()
@@ -13398,7 +14993,9 @@ class WebPConverterApp:
             )
           self._refresh_preview_info_label()
 
-        def _post_item_meta(item_id, d_name, t_snap, src_sz):
+        def _post_item_meta(
+            item_id, d_name, t_snap, src_sz, video_dur: float | None = None
+        ):
           def _update_item_meta():
             if token != self._sel_preview_token or self.is_running:
               return
@@ -13420,6 +15017,10 @@ class WebPConverterApp:
                 target_res=(self.saved_target_res if self.use_target_res else None),
                 keep_aspect=self.target_res_keep_aspect,
             )
+            if video_dur is not None and video_dur > 0.0:
+              self._show_video_timeline(video_dur, 0.0)
+            else:
+              self._hide_video_timeline()
             self._adjust_window_size_for_preview()
             _apply_fps_label_ui(t_snap)
 
@@ -13469,6 +15070,9 @@ class WebPConverterApp:
             else:
               est_n = 2
 
+            if (dur_s is None or dur_s <= 0.0) and est_n > 1 and eff_pre_fps:
+              dur_s = est_n / float(eff_pre_fps)
+
             timing = resolve_standby_preview_timing(
                 n_frames=max(2, est_n),
                 auto_source_fps=auto_fps,
@@ -13478,7 +15082,15 @@ class WebPConverterApp:
                 max_fps=PREVIEW_MAX_FPS,
                 lang=self.language,
             )
-            _post_item_meta(iid, disp_name, timing, (vw, vh))
+            with self._sel_preview_lock:
+              self._sel_preview_video_dur = dur_s
+              self._sel_preview_video_fps = float(
+                  eff_pre_fps if (eff_pre_fps and eff_pre_fps > 0) else (fallback_fps or 30)
+              )
+              self._sel_preview_last_rel_sec = 0.0
+              self._sel_preview_seek_target = None
+              seek_ver = self._sel_preview_seek_ver
+            _post_item_meta(iid, disp_name, timing, (vw, vh), video_dur=dur_s)
 
             v_tb = vs.time_base or Fraction(1, 90000)
             origin_pts_sec: float | None = None
@@ -13488,8 +15100,47 @@ class WebPConverterApp:
             next_cfr_slot: int = 0
             next_cap_slot: int = 0
             last_pushed_wall: float = 0.0
+            last_tl_push_wall: float = 0.0
             pushed_any = False
             pts_inferred_fps = False
+
+            def _post_timeline_pos(rel_pos: float, force_tl: bool = False):
+              nonlocal last_tl_push_wall, dur_s
+              if dur_s is None or dur_s <= 0.0:
+                return
+              if rel_pos > dur_s:
+                dur_s = rel_pos
+                with self._sel_preview_lock:
+                  self._sel_preview_video_dur = dur_s
+              now_tl = time.monotonic()
+              if not force_tl and (now_tl - last_tl_push_wall) < 0.05:
+                return
+              last_tl_push_wall = now_tl
+              d_snap = dur_s
+
+              def _upd_tl():
+                if token != self._sel_preview_token or self.is_running:
+                  return
+                if hasattr(self, "video_timeline_bar"):
+                  self.video_timeline_bar.set_position(rel_pos, d_snap)
+
+              self._safe_ui_after(0, _upd_tl)
+
+            def _vfrm_to_rgb(frm_obj) -> Image.Image:
+              if (
+                  frm_obj.width > PREVIEW_MAX_CACHE[0]
+                  or frm_obj.height > PREVIEW_MAX_CACHE[1]
+              ):
+                sc = min(
+                    PREVIEW_MAX_CACHE[0] / frm_obj.width,
+                    PREVIEW_MAX_CACHE[1] / frm_obj.height,
+                )
+                pw = max(2, int(round(frm_obj.width * sc)))
+                ph = max(2, int(round(frm_obj.height * sc)))
+                return frm_obj.reformat(
+                    width=pw, height=ph, format="rgb24"
+                ).to_image()
+              return frm_obj.to_image()
 
             def _sync_video_speed(cur_rel: float | None) -> bool:
               nonlocal speed_ver, auto_fps, fallback_fps, timing
@@ -13522,155 +15173,339 @@ class WebPConverterApp:
                 )
               return True
 
-            for frame_idx, vfrm in enumerate(v_in.decode(vs), start=1):
-              if token != self._sel_preview_token or self.is_running:
-                return
-              if not self.enable_preview:
-                while not self.enable_preview:
-                  if not self._sleep_selection_preview(0.05, token):
-                    return
+            pending_seek: float | None = None
+            active_seek_target: float | None = None
+            seek_decoded_count = 0
+            last_seek_frame = None
+            last_seek_rel = 0.0
+            seq_frame_idx = 0
+
+            while token == self._sel_preview_token and not self.is_running:
+              if pending_seek is not None:
+                target_rel = max(
+                    0.0,
+                    min(dur_s, pending_seek) if (dur_s and dur_s > 0.0) else pending_seek,
+                )
+                pending_seek = None
+                base_origin = origin_pts_sec if origin_pts_sec is not None else 0.0
+                target_abs = base_origin + target_rel
+                offset = (
+                    0
+                    if (target_rel <= 0.005 and base_origin <= 0.05)
+                    else int(round(target_abs / float(v_tb)))
+                )
+                try:
+                  v_in.seek(offset, backward=True, any_frame=False, stream=vs)
+                except Exception:
+                  try:
+                    v_in.seek(0)
+                  except Exception:
+                    pass
+                active_seek_target = target_rel
+                seek_decoded_count = 0
+                last_seek_frame = None
+                last_seek_rel = target_rel
+                last_rel_sec = None
                 play_origin_wall = None
+                pushed_any = False
 
-              ftb = getattr(vfrm, "time_base", None) or v_tb
-              raw_sec = (
-                  float(vfrm.pts * ftb)
-                  if (getattr(vfrm, "pts", None) is not None and ftb is not None)
-                  else None
-              )
-              if raw_sec is not None:
-                if origin_pts_sec is None:
-                  origin_pts_sec = raw_sec
-                rel_sec = max(0.0, raw_sec - origin_pts_sec)
-                # 若容器標頭缺少原生 FPS，依實際影格 PTS 間隔推算來源 FPS（避免誤落回輸入框 FPS）
-                if (
-                    eff_pre_fps is None
-                    and not pts_inferred_fps
-                    and last_rel_sec is not None
-                    and (rel_sec - last_rel_sec) > 0.001
-                ):
-                  inferred = 1.0 / (rel_sec - last_rel_sec)
-                  if 0.1 <= inferred <= 240.0:
-                    eff_pre_fps = float(fps_to_rate(inferred))
-                    pts_inferred_fps = True
-                    if dur_s is not None and hdr_f <= 0:
-                      est_n = max(est_n, int(round(dur_s * eff_pre_fps)))
-                    timing = resolve_standby_preview_timing(
-                        n_frames=max(2, est_n),
-                        auto_source_fps=auto_fps,
-                        output_fps=fallback_fps,
-                        pre_durs=[],
-                        pre_fps=eff_pre_fps,
-                        max_fps=PREVIEW_MAX_FPS,
-                        lang=self.language,
-                    )
-                    self._safe_ui_after(0, lambda ts=timing: _apply_fps_label_ui(ts))
-                last_rel_sec = rel_sec
-              else:
-                if last_rel_sec is None:
-                  rel_sec = 0.0
+              seek_interrupted = False
+              for vfrm in _iter_decoded_frames_safe(v_in, vs):
+                if token != self._sel_preview_token or self.is_running:
+                  return
+                if not self.enable_preview:
+                  while not self.enable_preview:
+                    if not self._sleep_selection_preview(0.05, token):
+                      return
+                  play_origin_wall = None
+
+                with self._sel_preview_lock:
+                  if self._sel_preview_seek_target is not None:
+                    pending_seek = self._sel_preview_seek_target
+                    self._sel_preview_seek_target = None
+                    seek_ver = self._sel_preview_seek_ver
+                    seek_interrupted = True
+                if seek_interrupted:
+                  break
+
+                ftb = getattr(vfrm, "time_base", None) or v_tb
+                raw_sec = (
+                    float(vfrm.pts * ftb)
+                    if (getattr(vfrm, "pts", None) is not None and ftb is not None)
+                    else None
+                )
+                if raw_sec is not None:
+                  if origin_pts_sec is None:
+                    origin_pts_sec = raw_sec
+                  rel_sec = max(0.0, raw_sec - origin_pts_sec)
+                  # 若容器標頭缺少原生 FPS，依實際影格 PTS 間隔推算來源 FPS（避免誤落回輸入框 FPS）
+                  if (
+                      eff_pre_fps is None
+                      and not pts_inferred_fps
+                      and last_rel_sec is not None
+                      and (rel_sec - last_rel_sec) > 0.001
+                  ):
+                    inferred = 1.0 / (rel_sec - last_rel_sec)
+                    if 0.1 <= inferred <= 240.0:
+                      eff_pre_fps = float(fps_to_rate(inferred))
+                      pts_inferred_fps = True
+                      if dur_s is not None and hdr_f <= 0:
+                        est_n = max(est_n, int(round(dur_s * eff_pre_fps)))
+                      with self._sel_preview_lock:
+                        self._sel_preview_video_fps = eff_pre_fps
+                      timing = resolve_standby_preview_timing(
+                          n_frames=max(2, est_n),
+                          auto_source_fps=auto_fps,
+                          output_fps=fallback_fps,
+                          pre_durs=[],
+                          pre_fps=eff_pre_fps,
+                          max_fps=PREVIEW_MAX_FPS,
+                          lang=self.language,
+                      )
+                      self._safe_ui_after(
+                          0, lambda ts=timing: _apply_fps_label_ui(ts)
+                      )
+                  last_rel_sec = rel_sec
                 else:
-                  step_fb = (
-                      (1.0 / eff_pre_fps)
-                      if (eff_pre_fps is not None and eff_pre_fps > 0)
-                      else timing["default_delay_sec"]
-                  )
-                  rel_sec = last_rel_sec + step_fb
-                last_rel_sec = rel_sec
+                  if last_rel_sec is None:
+                    rel_sec = (
+                        active_seek_target
+                        if active_seek_target is not None
+                        else 0.0
+                    )
+                  else:
+                    step_fb = (
+                        (1.0 / eff_pre_fps)
+                        if (eff_pre_fps is not None and eff_pre_fps > 0)
+                        else timing["default_delay_sec"]
+                    )
+                    rel_sec = last_rel_sec + step_fb
+                  last_rel_sec = rel_sec
 
-              _sync_video_speed(rel_sec)
+                fps_for_idx = (
+                    eff_pre_fps
+                    if (eff_pre_fps is not None and eff_pre_fps > 0)
+                    else float(fallback_fps or 30)
+                )
+                seq_frame_idx = max(1, int(round(rel_sec * fps_for_idx)) + 1)
 
-              # 依「和來源一樣」或「指定輸出 FPS」決定是否顯示此影格及目標播放時間軸位置
-              if auto_fps:
-                if timing["is_capped"]:
-                  cap_step = 1.0 / float(PREVIEW_MAX_FPS)
-                  cap_slot = int((rel_sec + 1e-6) / cap_step)
-                  if pushed_any and cap_slot < next_cap_slot:
+                just_landed_seek = False
+                if active_seek_target is not None:
+                  seek_decoded_count += 1
+                  last_seek_frame = vfrm
+                  last_seek_rel = rel_sec
+                  if (
+                      rel_sec < active_seek_target - 0.02
+                      and seek_decoded_count < 1500
+                  ):
                     continue
-                  next_cap_slot = cap_slot + 1
-                target_rel = rel_sec
-              else:
-                # 指定輸出 FPS 模式：比照實際影片轉檔時間軸抽幀／保速播放（不變速、不拖慢）
-                cfr_step = max(1e-6, timing["default_delay_sec"])
-                slot_idx = int((rel_sec + 1e-6) / cfr_step)
-                if pushed_any and slot_idx < next_cfr_slot:
-                  continue
-                target_rel = slot_idx * cfr_step
-                next_cfr_slot = slot_idx + 1
+                  active_seek_target = None
+                  last_seek_frame = None
+                  just_landed_seek = True
+                  play_origin_wall = time.monotonic()
+                  play_origin_rel = rel_sec
+                  cfr_step = max(1e-6, timing["default_delay_sec"])
+                  next_cfr_slot = int((rel_sec + 1e-6) / cfr_step) + 1
+                  next_cap_slot = (
+                      int((rel_sec + 1e-6) * float(PREVIEW_MAX_FPS)) + 1
+                  )
 
-              # 以連續牆鐘對齊目標時間（自動扣除解碼耗時，避免每幀疊加延遲）
-              if play_origin_wall is None:
-                play_origin_wall = time.monotonic()
-                play_origin_rel = target_rel
-              else:
-                while True:
-                  if token != self._sel_preview_token or self.is_running:
-                    return
-                  if _sync_video_speed(rel_sec):
+                _sync_video_speed(rel_sec)
+
+                if not just_landed_seek:
+                  # 依「和來源一樣」或「指定輸出 FPS」決定是否顯示此影格及目標播放時間軸位置
+                  if auto_fps:
+                    if timing["is_capped"]:
+                      cap_step = 1.0 / float(PREVIEW_MAX_FPS)
+                      cap_slot = int((rel_sec + 1e-6) / cap_step)
+                      if pushed_any and cap_slot < next_cap_slot:
+                        continue
+                      next_cap_slot = cap_slot + 1
                     target_rel = rel_sec
-                    if not auto_fps:
-                      cfr_step = max(1e-6, timing["default_delay_sec"])
-                      next_cfr_slot = int((rel_sec + 1e-6) / cfr_step) + 1
+                  else:
+                    # 指定輸出 FPS 模式：比照實際影片轉檔時間軸抽幀／保速播放（不變速、不拖慢）
+                    cfr_step = max(1e-6, timing["default_delay_sec"])
+                    slot_idx = int((rel_sec + 1e-6) / cfr_step)
+                    if pushed_any and slot_idx < next_cfr_slot:
+                      continue
+                    target_rel = slot_idx * cfr_step
+                    next_cfr_slot = slot_idx + 1
+
+                  # 以連續牆鐘對齊目標時間（自動扣除解碼耗時，避免每幀疊加延遲）
+                  if play_origin_wall is None:
+                    play_origin_wall = time.monotonic()
+                    play_origin_rel = target_rel
+                  else:
+                    while True:
+                      if token != self._sel_preview_token or self.is_running:
+                        return
+                      with self._sel_preview_lock:
+                        if self._sel_preview_seek_target is not None:
+                          pending_seek = self._sel_preview_seek_target
+                          self._sel_preview_seek_target = None
+                          seek_ver = self._sel_preview_seek_ver
+                          seek_interrupted = True
+                          break
+                        if self._sel_preview_paused or self._sel_preview_dragging:
+                          break
+                      if _sync_video_speed(rel_sec):
+                        target_rel = rel_sec
+                        if not auto_fps:
+                          cfr_step = max(1e-6, timing["default_delay_sec"])
+                          next_cfr_slot = int((rel_sec + 1e-6) / cfr_step) + 1
+                        break
+                      now_m = time.monotonic()
+                      target_wall = play_origin_wall + (
+                          target_rel - play_origin_rel
+                      )
+                      rem = target_wall - now_m
+                      if rem <= 0.0:
+                        break
+                      if not self._sleep_selection_preview(
+                          min(rem, 0.25),
+                          token,
+                          expected_speed_ver=speed_ver,
+                          expected_seek_ver=seek_ver,
+                          break_on_pause=True,
+                      ):
+                        return
+                    if seek_interrupted:
+                      break
+
+                    # 若高解析度解碼落後牆鐘逾 50ms，跳過中間影格的 RGB 轉換以維持實時節奏
+                    now_after = time.monotonic()
+                    lag = now_after - (
+                        play_origin_wall + (target_rel - play_origin_rel)
+                    )
+                    if pushed_any and lag > 0.05:
+                      if (now_after - last_pushed_wall) < 0.10:
+                        continue
+                      play_origin_wall = now_after
+                      play_origin_rel = target_rel
+
+                rgb_frame = _vfrm_to_rgb(vfrm)
+                cur_out = compute_output_dimensions(
+                    vw,
+                    vh,
+                    scale_pct=self.scale_pct,
+                    target_res=(
+                        self.saved_target_res if self.use_target_res else None
+                    ),
+                    keep_aspect=self.target_res_keep_aspect,
+                )
+                self._push_preview_frame(
+                    rgb_frame,
+                    seq_frame_idx,
+                    max(est_n, seq_frame_idx),
+                    session_id,
+                    exact_target=cur_out,
+                )
+                with self._sel_preview_lock:
+                  if self._sel_preview_seek_target is None:
+                    self._sel_preview_last_rel_sec = rel_sec
+                _post_timeline_pos(rel_sec, force_tl=just_landed_seek)
+                last_pushed_wall = time.monotonic()
+                pushed_any = True
+                consecutive_failures = 0
+
+                # 若使用者點擊暫停或正在拖拉時間軸，停留在目前影格並隨時回應新的拖拉定位
+                was_held = False
+                while token == self._sel_preview_token and not self.is_running:
+                  with self._sel_preview_lock:
+                    if self._sel_preview_seek_target is not None:
+                      pending_seek = self._sel_preview_seek_target
+                      self._sel_preview_seek_target = None
+                      seek_ver = self._sel_preview_seek_ver
+                      seek_interrupted = True
+                      break
+                    is_held = (
+                        self._sel_preview_paused or self._sel_preview_dragging
+                    )
+                  if not is_held:
                     break
-                  now_m = time.monotonic()
-                  target_wall = play_origin_wall + (target_rel - play_origin_rel)
-                  rem = target_wall - now_m
-                  if rem <= 0.0:
-                    break
+                  was_held = True
                   if not self._sleep_selection_preview(
-                      min(rem, 0.25), token, expected_speed_ver=speed_ver
+                      0.05, token, expected_seek_ver=seek_ver
                   ):
                     return
+                if seek_interrupted:
+                  break
+                if was_held:
+                  play_origin_wall = time.monotonic()
+                  play_origin_rel = rel_sec
 
-                # 若高解析度解碼落後牆鐘逾 50ms，跳過中間影格的 RGB 轉換以維持實時節奏
-                now_after = time.monotonic()
-                lag = now_after - (
-                    play_origin_wall + (target_rel - play_origin_rel)
+              if seek_interrupted or pending_seek is not None:
+                continue
+
+              # 若拖拉至影片最尾端解碼到 EOF，補送最後一幀並對齊時間軸尾端
+              if active_seek_target is not None and last_seek_frame is not None:
+                rgb_frame = _vfrm_to_rgb(last_seek_frame)
+                cur_out = compute_output_dimensions(
+                    vw,
+                    vh,
+                    scale_pct=self.scale_pct,
+                    target_res=(
+                        self.saved_target_res if self.use_target_res else None
+                    ),
+                    keep_aspect=self.target_res_keep_aspect,
                 )
-                if pushed_any and lag > 0.05:
-                  if (now_after - last_pushed_wall) < 0.10:
-                    continue
-                  play_origin_wall = now_after
-                  play_origin_rel = target_rel
-
-              if vfrm.width > PREVIEW_MAX_CACHE[0] or vfrm.height > PREVIEW_MAX_CACHE[1]:
-                sc = min(
-                    PREVIEW_MAX_CACHE[0] / vfrm.width,
-                    PREVIEW_MAX_CACHE[1] / vfrm.height,
+                end_idx = max(est_n, seq_frame_idx)
+                self._push_preview_frame(
+                    rgb_frame,
+                    end_idx,
+                    end_idx,
+                    session_id,
+                    exact_target=cur_out,
                 )
-                pw = max(2, int(round(vfrm.width * sc)))
-                ph = max(2, int(round(vfrm.height * sc)))
-                rgb_frame = vfrm.reformat(
-                    width=pw, height=ph, format="rgb24"
-                ).to_image()
-              else:
-                rgb_frame = vfrm.to_image()
-              cur_out = compute_output_dimensions(
-                  vw,
-                  vh,
-                  scale_pct=self.scale_pct,
-                  target_res=(
-                      self.saved_target_res if self.use_target_res else None
-                  ),
-                  keep_aspect=self.target_res_keep_aspect,
-              )
-              self._push_preview_frame(
-                  rgb_frame,
-                  frame_idx,
-                  max(est_n, frame_idx),
-                  session_id,
-                  exact_target=cur_out,
-              )
-              last_pushed_wall = time.monotonic()
-              pushed_any = True
-              consecutive_failures = 0
+                end_pos = dur_s if (dur_s and dur_s > 0.0) else last_seek_rel
+                with self._sel_preview_lock:
+                  self._sel_preview_last_rel_sec = end_pos
+                _post_timeline_pos(end_pos, force_tl=True)
+                active_seek_target = None
+                last_seek_frame = None
+                pushed_any = True
+                consecutive_failures = 0
 
-            # 尾幀停留一幀時間後再重播或切換至下一個檔案，避免尾幀瞬間閃過
-            if pushed_any and token == self._sel_preview_token and not self.is_running:
-              tail_dur = min(1.0, max(0.016, timing["default_delay_sec"]))
-              if not self._sleep_selection_preview(
-                  tail_dur, token, expected_speed_ver=speed_ver
-              ):
-                return
+              # 若在影片尾端處於暫停或拖拉狀態，維持停留在尾幀，待恢復播放或往回拖拉
+              eof_seek = False
+              while token == self._sel_preview_token and not self.is_running:
+                with self._sel_preview_lock:
+                  if self._sel_preview_seek_target is not None:
+                    pending_seek = self._sel_preview_seek_target
+                    self._sel_preview_seek_target = None
+                    seek_ver = self._sel_preview_seek_ver
+                    eof_seek = True
+                    break
+                  is_held = (
+                      self._sel_preview_paused or self._sel_preview_dragging
+                  )
+                if not is_held:
+                  break
+                if not self._sleep_selection_preview(
+                    0.05, token, expected_seek_ver=seek_ver
+                ):
+                  return
+              if eof_seek or pending_seek is not None:
+                continue
+
+              # 尾幀停留一幀時間後再重播或切換至下一個檔案，避免尾幀瞬間閃過
+              if pushed_any and token == self._sel_preview_token and not self.is_running:
+                tail_dur = min(1.0, max(0.016, timing["default_delay_sec"]))
+                if not self._sleep_selection_preview(
+                    tail_dur,
+                    token,
+                    expected_speed_ver=speed_ver,
+                    expected_seek_ver=seek_ver,
+                ):
+                  return
+                with self._sel_preview_lock:
+                  if self._sel_preview_seek_target is not None:
+                    pending_seek = self._sel_preview_seek_target
+                    self._sel_preview_seek_target = None
+                    seek_ver = self._sel_preview_seek_ver
+                if pending_seek is not None:
+                  continue
+              break
           continue
 
         with Image.open(webp_path) as img:
@@ -13693,8 +15528,11 @@ class WebPConverterApp:
               lang=self.language,
           )
           is_static_item = timing["is_static"]
+          with self._sel_preview_lock:
+            self._sel_preview_video_dur = None
+            self._sel_preview_seek_target = None
           src_img_sz = (img.width, img.height)
-          _post_item_meta(iid, disp_name, timing, src_img_sz)
+          _post_item_meta(iid, disp_name, timing, src_img_sz, video_dur=None)
           img.seek(0)
 
           for frame_idx, frame in enumerate(
@@ -14130,6 +15968,9 @@ class WebPConverterApp:
       chosen = DEFAULT_ENCODER
     self.saved_encoder = chosen
 
+  def on_toggle_auto_crop(self):
+    self.auto_crop = bool(self.auto_crop_var.get())
+
   def on_toggle_avg_bitrate(self):
     self.use_avg_bitrate = bool(self.use_avg_bitrate_var.get())
     if not self.is_running:
@@ -14235,6 +16076,7 @@ class WebPConverterApp:
       self.btn_browse.configure(state=input_state)
       self.entry_fps.configure(state=fps_state)
       self.chk_auto_fps.configure(state=input_state)
+      self.chk_auto_crop.configure(state=input_state)
       self._update_encoder_radios_state()
       self.combo_preset.configure(state=combo_state)
       self.combo_concurrency.configure(state=combo_state)
@@ -14576,6 +16418,8 @@ class WebPConverterApp:
 
     self.is_running = True
     self.auto_source_fps = auto_source_fps
+    auto_crop = bool(self.auto_crop_var.get())
+    self.auto_crop = auto_crop
     self.delete_after_convert = self.delete_var.get()
     self._user_enable_preview = bool(self.preview_var.get())
     self.exact_preview_size = bool(self.exact_preview_var.get())
@@ -14712,6 +16556,7 @@ class WebPConverterApp:
             audio_bitrate_kbps,
             target_res,
             keep_aspect,
+            auto_crop,
         ),
         daemon=True,
     )
@@ -14930,6 +16775,7 @@ class WebPConverterApp:
       audio_bitrate_kbps: int = DEFAULT_AUDIO_BITRATE_KBPS,
       target_res: str | None = None,
       keep_aspect: bool = True,
+      auto_crop: bool = False,
   ) -> bool:
     return _convert_single_webp_core(
         webp_path=webp_path,
@@ -14966,6 +16812,7 @@ class WebPConverterApp:
         audio_bitrate_kbps=audio_bitrate_kbps,
         target_res=target_res,
         keep_aspect=keep_aspect,
+        auto_crop=auto_crop,
     )
 
   def _reserve_output_path(
@@ -15328,6 +17175,7 @@ class WebPConverterApp:
       audio_bitrate_kbps: int = DEFAULT_AUDIO_BITRATE_KBPS,
       target_res: str | None = None,
       keep_aspect: bool = True,
+      auto_crop: bool = False,
   ):
     try:
       with self._batch_lock:
@@ -15356,12 +17204,20 @@ class WebPConverterApp:
       batch_size_desc = format_output_size_spec(
           scale_pct, target_res, keep_aspect, lang=self.language, for_batch=True
       )
+      _, _, _, eff_batch_opts = build_encoder_config(
+          encoder_key,
+          preset_key,
+          avg_bitrate_kbps,
+          worker_count=worker_count,
+          hw_caps=hw_caps,
+      )
+      eff_preset_display = eff_batch_opts.get("preset", preset_key)
       self.log(
           self.t(
               "log_batch_start",
               total=init_total,
               encoder=enc_label,
-              preset=preset_key,
+              preset=eff_preset_display,
               workers=worker_count,
               fps_desc=fps_desc,
               size_desc=batch_size_desc,
@@ -15519,6 +17375,7 @@ class WebPConverterApp:
                       "audio_bitrate_kbps": audio_bitrate_kbps,
                       "target_res": target_res,
                       "keep_aspect": keep_aspect,
+                      "auto_crop": auto_crop,
                   }
                   parent_conn.send(("task", task_payload))
                   completed = False
@@ -15575,6 +17432,7 @@ class WebPConverterApp:
                       audio_bitrate_kbps=audio_bitrate_kbps,
                       target_res=target_res,
                       keep_aspect=keep_aspect,
+                      auto_crop=auto_crop,
                   )
                 if not completed:
                   item_aborted = True
@@ -15607,11 +17465,23 @@ class WebPConverterApp:
                       self.log(self.t("log_done_file", path=output_mp4))
                     deleted_ok = False
                     try:
-                      webp_path.unlink()
+                      del_mode, del_reason = delete_source_file(webp_path)
                       deleted_ok = True
-                      self.log(
-                          self.t("log_deleted_source", name=webp_path.name)
-                      )
+                      if del_mode == "permanent":
+                        self.log(
+                            self.t(
+                                "log_deleted_source_virtual",
+                                name=webp_path.name,
+                                reason=del_reason,
+                            )
+                        )
+                      else:
+                        self.log(
+                            self.t(
+                                "log_deleted_source_recycle",
+                                name=webp_path.name,
+                            )
+                        )
                     except OSError as e:
                       self.log(
                           self.t(

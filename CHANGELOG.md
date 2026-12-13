@@ -6,6 +6,23 @@
 
 ## 正體中文
 
+### [v1.1.1] - 2026-12-13
+
+#### Added
+- **影片自動裁剪黑框（Auto Crop）**
+- **影片待機預覽時間軸**
+
+#### Improved
+- **Intel QSV 高畫質編碼預設參數**
+- **平均碼率控制修正**
+- **Lanczos 高品質縮放插值**
+- **直式影片目標解析度適配**
+- **NTSC 分數幀率精確顯示與精確時基**
+
+#### Fixed
+- **來源損壞封包容錯略過**
+- **修正解碼錯誤誤報硬體編碼器失敗**
+
 ### [v1.1] - 2026-12-12
 
 #### Added
@@ -34,6 +51,23 @@
 ---
 
 ## English
+
+### [v1.1.1] - 2026-12-13
+
+#### Added
+- **Auto Crop Black Bars (Video)**
+- **Standby Video Preview Timeline**
+
+#### Improved
+- **Intel QSV High-Quality Encoding Defaults**
+- **Average Bitrate Control Refinement**
+- **Lanczos High-Quality Scaling Interpolation**
+- **Portrait Target Resolution Handling**
+- **Accurate NTSC Fractional FPS Display & Exact Timebases**
+
+#### Fixed
+- **Corrupt Source Packet Tolerance**
+- **Eliminated False Hardware Encoder Fallback on Decode Errors**
 
 ### [v1.1] - 2026-12-12
 
