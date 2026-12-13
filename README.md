@@ -33,7 +33,7 @@
 ### 快速開始
 
 #### 直接執行（Windows Release）
-前往 [Releases](https://github.com/PM-toolmaker/webp2mp4-gui/releases) 下載最新版本壓縮檔，解壓後直接執行 `webp2mp4-gui.exe`（無需另外安裝 Python 或 FFmpeg）。
+前往 [Releases](https://github.com/PM-toolmaker/webp2mp4-gui/releases) 下載最新版本壓縮檔，解壓後直接執行 `WebP2MP4.exe`（無需另外安裝 Python 或 FFmpeg）。
 
 #### 從原始碼執行
 需要 Python 3.10+（建議 Python 3.13）：
@@ -83,7 +83,7 @@ Designed for high-efficiency batch workflows, featuring hardware-accelerated enc
 ### Quick Start
 
 #### Pre-built Binary (Windows Release)
-Download the latest release archive from [Releases](https://github.com/PM-toolmaker/webp2mp4-gui/releases), extract it, and run `webp2mp4-gui.exe` directly (no Python or FFmpeg installation required).
+Download the latest release archive from [Releases](https://github.com/PM-toolmaker/webp2mp4-gui/releases), extract it, and run `WebP2MP4.exe` directly (no Python or FFmpeg installation required).
 
 #### Run from Source
 Requires Python 3.10+ (Python 3.13 recommended):
