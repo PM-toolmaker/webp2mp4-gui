@@ -1,23 +1,65 @@
 # Changelog
 
-## [v1.2b] - 2026-12-15 (Beta)
+[English](#english) | [正體中文](#正體中文)
 
-### ✨ 新增功能 (Added)
-- **偏好設定新增項目**
-  - **刪除原檔偏好**
-  - **完成轉檔後通知方式**
-  - **新增檔排序方式**
-  - **轉檔時顯示目前參數**
-
-### 🔧 改進與調整 (Changed)
-- **拖拉選定功能修正**
-- **預覽功能修正**
-- **剩餘時間穩定度提升**
- 
 ---
 
-## 核心功能概覽（既有功能）
-- 支援動態圖片（WebP / GIF / APNG）與影片（MP4 / WebM）批次轉換為 H.265 (HEVC) MP4。
-- 支援 CPU（`libx265`）與硬體加速編碼（Intel QSV / NVIDIA NVENC / AMD AMF / Apple VideoToolbox）。
-- 支援 1～4 檔獨立子行程並行轉檔、暫停／繼續、中斷清理、拖放即時追加與清單拖拉排序。
-- 支援影片自動裁剪黑框（Auto Crop）、輸出比例／目標解析度（4K / 2K / 1080P / 720P / 480P）、同解析度檔案無損串流合併。
+## English
+
+### [v1.3] - 2026-12-22
+
+#### Added
+- Application icon (`webp2mp4.ico`) for the executable and desktop window.
+- Dedicated PyInstaller build configuration (`WebP2MP4.spec`).
+
+#### Changed
+- Migrated the desktop interface framework from Tkinter to PySide6.
+- Separated the codebase into the GUI entry point (`webp2mp4_gui.py`) and core processing module (`webp2mp4_core.py`).
+- Updated project license to GNU General Public License v3.0 (GPL-3.0).
+
+#### Removed
+- Dropped Tkinter and `tkinterdnd2` dependencies.
+
+---
+
+### [v1.2b]
+
+#### Features
+- Batch conversion of `.webp`, `.gif`, `.apng`, `.png`, `.mp4`, and `.webm` files to H.265 (HEVC) MP4.
+- CPU encoding and automatic detection of hardware encoders (NVIDIA NVENC, Intel QSV, AMD AMF, Apple VideoToolbox), with 1–4 concurrent jobs.
+- Output percentage scaling (10%–200%), target resolution presets (4K / 2K / 1080P / 720P / 480P), and automatic black-border cropping for videos.
+- Source or custom FPS, target average bitrate, custom FFmpeg arguments, and audio modes (copy, AAC, mute).
+- Multi-file merging into a single MP4 with optional cleanup of intermediate files.
+- Naming conflict handling (overwrite, auto-increment, skip) and optional source file deletion after conversion.
+- Batch remaining-time estimation and multi-language support (Traditional Chinese, Simplified Chinese, English, Japanese).
+
+---
+
+## 正體中文
+
+### [v1.3] - 2026-12-22
+
+#### 新增
+- 應用程式圖示（`webp2mp4.ico`），套用於執行檔與主視窗。
+- 專用 PyInstaller 打包設定檔（`WebP2MP4.spec`）。
+
+#### 變更
+- 桌面介面框架由 Tkinter 遷移至 PySide6。
+- 專案拆分為介面主程式（`webp2mp4_gui.py`）與核心處理模組（`webp2mp4_core.py`）。
+- 專案授權條款更新為 GNU General Public License v3.0（GPL-3.0）。
+
+#### 移除
+- 移除 Tkinter 與 `tkinterdnd2` 依賴套件。
+
+---
+
+### [v1.2b]
+
+#### 功能
+- 支援將 `.webp`、`.gif`、`.apng`、`.png`、`.mp4`、`.webm` 批次轉換為 H.265 (HEVC) MP4 影片。
+- 支援 CPU 編碼與自動偵測硬體編碼器（NVIDIA NVENC、Intel QSV、AMD AMF、Apple VideoToolbox），並支援 1～4 檔同時轉檔。
+- 支援比例縮放（10%～200%）、目標解析度設定（4K / 2K / 1080P / 720P / 480P）與影片黑邊自動裁剪。
+- 支援沿用或自訂 FPS、平均位元率、自訂 FFmpeg 參數與音訊模式（保留原音訊、轉碼 AAC、移除音訊）。
+- 支援多檔合併為單一 MP4 影片，並可選合併後清除分段檔。
+- 支援同名檔處理（覆蓋、自動編號、略過）與轉檔完成後刪除原檔。
+- 支援剩餘時間預估與多語系介面（正體中文、简体中文、English、日本語）。

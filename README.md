@@ -1,7 +1,7 @@
 # WebP2MP4
 
 [English](#english) | [正體中文](#正體中文)
-
+![WebP2MP4 Preview](assets/preview-main.png)
 ---
 
 ## English
