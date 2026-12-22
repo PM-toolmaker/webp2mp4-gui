@@ -1,103 +1,123 @@
 # WebP2MP4
 
-[正體中文](#正體中文) | [English](#english)
-
----
-
-## 正體中文
-
-輕量級、免外部 `ffmpeg.exe` 依賴的 **動圖 / 影片批次轉 H.265 MP4** 桌面工具（Python + Tkinter + PyAV + Pillow）。  
-專為高效率批次轉檔設計，支援硬體加速編碼、多檔真並行處理、批次合併 MP4 與 Windows 原生 Direct2D / GDI 即時動畫預覽。
-
-### 主要功能
-
-- **多格式輸入，統一輸出 H.265 (HEVC) MP4**
-  - 支援 **WebP**、**GIF**、**APNG**（含動態 PNG 自動辨識）、**MP4**、**WebM**。
-  - 原生支援可變幀率 **VFR**（沿用來源影格延遲，並自動偵測／修補異常 `0ms` 影格）與固定幀率 **CFR**。
-  - **原檔保護機制**：MP4 重編預設附加 `_h265`，僅在同時勾選「完成後刪除原檔」與「覆蓋」時才安全替換回原檔名。
-
-- **硬體加速與多檔真並行**
-  - 啟動後自動背景偵測系統實際可用之硬體編碼器：**NVIDIA NVENC**、**Intel QSV**、**AMD AMF**、**Apple VideoToolbox**，與軟體 **CPU (`libx265`)** 自由切換；單檔硬體編碼失敗時自動無縫回退 CPU 重試。
-  - 支援 **1 ~ 4 檔同時轉檔**，依 CPU 核心數自動切分執行緒池。
-  - 轉檔期間自動調降 Windows 背景行程優先權，維持系統與前景視窗操作流暢。
-
-- **批次合併 MP4**
-  - 多選「實際目標輸出解析度」一致的檔案即可建立合併群組，並支援直接拖拉檔案加入／移出群組。
-  - 優先採用**無損高速串流拷貝**合併；混搭無聲動圖與有聲影片時保留無損視訊並自動補齊靜音 AAC 音軌；編碼規格不同時自動回退重編合併。
-
-- **即時動畫預覽與高效清單操作**
-  - Windows 下待機選取檔案最高 60 FPS 即時預覽，調整輸出 FPS、比例或目標解析度時不中斷預覽並可即時對應固定輸出尺寸。
-  - 支援 Windows 原生拖放檔案／資料夾（**轉檔中亦可隨時拖放追加**）、拖拉重新排序、滑鼠懸停顯示完整路徑、儲存／讀取清單，關閉時自動保存未完成清單。
-  - 內建 4 種介面語系即時切換：**正體中文 / 简体中文 / English / 日本語**。
-
-### 快速開始
-
-#### 直接執行（Windows Release）
-前往 [Releases](https://github.com/PM-toolmaker/webp2mp4-gui/releases) 下載最新版本壓縮檔，解壓後直接執行 `WebP2MP4.exe`（無需另外安裝 Python 或 FFmpeg）。
-
-#### 從原始碼執行
-需要 Python 3.10+（建議 Python 3.13）：
-
-```bash
-pip install av pillow
-python webp2mp4_gui.py
-```
-
-### 設定與存檔檔案
-程式會在執行檔（或腳本）同目錄下自動讀寫以下檔案：
-
-- `webp2mp4_config.json`：記憶視窗位置與大小、介面語系、編碼器、解析度與各項轉檔偏好。
-- `webp2mp4_autosave_queue.json`：關閉程式時自動保存未完成的待轉檔清單，下次啟動自動還原。
-
-### 授權條款
-本專案採用 [GNU General Public License v3.0 (GPL-3.0)](LICENSE) 授權釋出。
+[English](#english) | [正體中文](#正體中文)
 
 ---
 
 ## English
 
-A lightweight desktop tool for **batch converting animated images and videos to H.265 MP4** without requiring an external `ffmpeg.exe` (Python + Tkinter + PyAV + Pillow).  
-Designed for high-efficiency batch workflows, featuring hardware-accelerated encoding, true multi-file parallelism, batch MP4 merging, and native Windows Direct2D / GDI live animation preview.
+A desktop batch converter for converting animated images and videos into H.265 (HEVC) MP4 videos.
 
-### Features
+### Key Features
 
-- **Multi-Format Input, Unified H.265 (HEVC) MP4 Output**
-  - Supports **WebP**, **GIF**, **APNG** (with automatic animated PNG detection), **MP4**, and **WebM**.
-  - Natively supports Variable Frame Rate (**VFR**, preserving source frame delays with automatic detection and repair of abnormal `0ms` frames) and Constant Frame Rate (**CFR**).
-  - **Source File Protection**: Re-encoded MP4 files automatically receive a `_h265` suffix by default, and only safely replace the original filename when both "Delete source after conversion" and "Overwrite" are enabled.
+- **Multi-Format Conversion**: Batch convert `.webp`, `.gif`, `.apng`, `.png`, `.mp4`, and `.webm` files into H.265 (HEVC) MP4 videos.
+- **Hardware Acceleration & Parallel Processing**: Supports CPU encoding and automatic detection of available hardware encoders (NVIDIA NVENC, Intel QSV, AMD AMF, Apple VideoToolbox), with 1–4 concurrent conversion jobs.
+- **Output Sizing & Auto-Cropping**: Scale by percentage (10%–200%) or target resolution (4K / 2K / 1080P / 720P / 480P, with optional aspect-ratio preservation), plus automatic black-border cropping for videos.
+- **Frame Rate, Bitrate & Audio Control**: Preserve source frame rate or set a custom output FPS, specify a target average bitrate, and pass custom FFmpeg arguments. Audio modes include stream copy, AAC re-encoding (with configurable bitrate), or mute.
+- **Multi-File Merging**: Merge multiple files sharing the same output resolution into a single MP4 video, with an option to automatically remove intermediate part files upon completion.
+- **File Handling Policies**: Configurable output naming conflict handling (overwrite, auto-increment suffix, or skip) and optional source file deletion after conversion (Move to Recycle Bin or permanent delete).
+- **Multi-Language Support**: Traditional Chinese, Simplified Chinese, English, and Japanese.
 
-- **Hardware Acceleration & True Multi-File Parallelism**
-  - Automatically probes available hardware encoders in the background on startup: **NVIDIA NVENC**, **Intel QSV**, **AMD AMF**, and **Apple VideoToolbox**, alongside software **CPU (`libx265`)**; seamlessly falls back to CPU retry if hardware encoding fails on a specific file.
-  - Supports **1 to 4 concurrent conversions**, automatically partitioning thread pools based on CPU core count.
-  - Automatically lowers Windows background process priority during conversion to keep the system and foreground windows responsive.
+### Project Structure
 
-- **Batch MP4 Merging**
-  - Select multiple files with matching effective target output resolutions to create a merge group, with drag-and-drop support to add or remove files directly.
-  - Prioritizes **lossless high-speed stream copy** merging; when mixing silent animations with videos containing audio, preserves lossless video and automatically pads silent AAC audio tracks; falls back to re-encode merging if codec parameters differ.
+- `webp2mp4_gui.py`: Main desktop application (PySide6)
+- `webp2mp4_core.py`: Core conversion, merging, and media processing module
+- `webp2mp4.ico`: Application icon
+- `WebP2MP4.spec`: PyInstaller build specification
 
-- **Live Animation Preview & Efficient Queue Management**
-  - Live standby preview of selected files up to 60 FPS on Windows; adjusting output FPS, scale, or target resolution updates the fixed output preview size in real time without interrupting playback.
-  - Supports native Windows drag-and-drop for files and folders (**including appending files during active conversion**), drag-to-reorder, full-path hover tooltips, saving/loading queues, and auto-saving unfinished queues on exit.
-  - Instant switching among 4 built-in UI languages: **正體中文 / 简体中文 / English / 日本語**.
+### Requirements & Usage
 
-### Quick Start
-
-#### Pre-built Binary (Windows Release)
-Download the latest release archive from [Releases](https://github.com/PM-toolmaker/webp2mp4-gui/releases), extract it, and run `WebP2MP4.exe` directly (no Python or FFmpeg installation required).
-
-#### Run from Source
-Requires Python 3.10+ (Python 3.13 recommended):
+Requires Python 3.10 or higher.
 
 ```bash
-pip install av pillow
+pip install PySide6 av
+```
+
+Run directly:
+
+```bash
 python webp2mp4_gui.py
 ```
 
-### Configuration & Saved Files
-The application automatically reads and writes the following files in the same directory as the executable (or script):
+### Building with PyInstaller
 
-- `webp2mp4_config.json`: Stores window size and position, UI language, encoder, resolution, and conversion preferences.
-- `webp2mp4_autosave_queue.json`: Automatically saves unfinished queue items on exit and restores them on the next launch.
+```bash
+pip install pyinstaller
+pyinstaller --noconfirm --clean WebP2MP4.spec
+```
+
+The built executable will be located at `dist/WebP2MP4/WebP2MP4.exe`.
+
+### Development Note
+
+This project was developed, refactored, and debugged with AI assistance.
 
 ### License
-This project is licensed under the [GNU General Public License v3.0 (GPL-3.0)](LICENSE).
+
+This project is licensed under the **GNU General Public License v3.0 (GPL-3.0)**. See the `LICENSE` file for details.
+
+**Third-Party Licenses**
+
+- **PySide6 / Qt for Python**: LGPLv3 / GPLv3
+- **PyAV**: BSD-3-Clause
+- **FFmpeg / x265**: GPLv2+ / GPLv3
+
+---
+
+## 正體中文
+
+批次將動態圖片與影片轉換為 H.265 (HEVC) MP4 影片的桌面轉檔工具。
+
+### 主要功能
+
+- **多格式轉檔**：支援將 `.webp`、`.gif`、`.apng`、`.png`、`.mp4`、`.webm` 批次轉換為 H.265 (HEVC) MP4 影片。
+- **硬體加速與並行轉檔**：支援 CPU 編碼與自動偵測可用硬體編碼器（NVIDIA NVENC、Intel QSV、AMD AMF、Apple VideoToolbox），並支援 1～4 檔同時轉檔。
+- **輸出尺寸與自動裁剪**：支援依比例縮放（10%～200%）或指定目標解析度（4K / 2K / 1080P / 720P / 480P，可選維持原檔比例），並支援影片黑邊自動裁剪。
+- **影格率、位元率與音訊控制**：支援沿用來源影格率或自訂輸出 FPS、指定目標平均位元率與自訂 FFmpeg 參數；音訊支援保留原音訊、轉碼 AAC（可調位元率）或移除音訊。
+- **多檔合併輸出**：支援將相同輸出解析度的多個檔案合併為單一 MP4 影片，並可選擇合併完成後自動清除分段檔。
+- **檔案處理策略**：支援同名輸出檔處理（覆蓋、自動編號、略過），以及轉檔完成後刪除原檔（移至資源回收筒或直接刪除）。
+- **多語系**：支援正體中文、简体中文、English、日本語。
+
+### 專案結構
+
+- `webp2mp4_gui.py`：桌面應用程式主程式（PySide6）
+- `webp2mp4_core.py`：轉檔、合併與媒體處理核心模組
+- `webp2mp4.ico`：應用程式圖示
+- `WebP2MP4.spec`：PyInstaller 打包設定檔
+
+### 執行環境與安裝
+
+需求：Python 3.10 以上
+
+```bash
+pip install PySide6 av
+```
+
+直接執行：
+
+```bash
+python webp2mp4_gui.py
+```
+
+### 自行打包（PyInstaller）
+
+```bash
+pip install pyinstaller
+pyinstaller --noconfirm --clean WebP2MP4.spec
+```
+
+打包完成後的執行檔位於 `dist/WebP2MP4/WebP2MP4.exe`。
+
+### 開發說明
+
+本專案於開發、重構與除錯過程中採用 AI 工具輔助完成。
+
+### 授權條款
+
+本專案採用 **GNU General Public License v3.0 (GPL-3.0)** 授權條款，詳情請參閱 `LICENSE` 檔案。
+
+**第三方元件授權**
+
+- **PySide6 / Qt for Python**：LGPLv3 / GPLv3
+- **PyAV**：BSD-3-Clause
+- **FFmpeg / x265**：GPLv2+ / GPLv3
