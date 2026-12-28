@@ -68,12 +68,12 @@ def is_av_loaded() -> bool:
 
 _IS_WORKER_PROCESS = multiprocessing.current_process().name != "MainProcess"
 
-APP_VERSION = "v1.3"
+APP_VERSION = "v1.3.1"
 
 PREVIEW_MAX_CACHE = (3840, 2160)
 PREVIEW_MAX_FPS = 60  # 待機動畫預覽播放與畫面更新上限（60 FPS）
-CONV_PREVIEW_MAX_FPS = 12  # 轉檔中預覽推送上限（12 Hz，降低對編碼效能的影響）
-DECODE_QUEUE_MAXSIZE = 4  # 單檔解碼/編碼雙執行緒管線緩衝上限
+CONV_PREVIEW_MAX_FPS = 8  # 轉檔中預覽推送上限（8 Hz，兼顧監看流暢度與編碼吞吐量）
+DECODE_QUEUE_MAXSIZE = 8  # 單檔解碼/編碼雙執行緒管線緩衝上限
 SCALE_INTERPOLATION = "LANCZOS"  # 轉檔縮放與色度轉換插值演算法（Lanczos 保留邊緣銳利度）
 AUTO_CROP_PIXEL_THRESHOLD = 18  # 自動裁剪：RGB 最大通道值超過此值視為有效畫面像素（抗壓縮雜訊）
 AUTO_CROP_MEAN_THRESHOLD = 12  # 自動裁剪：單列／單行平均亮度低於此值且有效像素比例不足時判定為黑框
@@ -149,7 +149,7 @@ QSV_DEFAULT_OPTS: dict[str, str] = {
     "color_trc": "bt709",
 }
 
-PRESET_KEYS = ("ultrafast", "veryfast", "fast", "medium", "slow")
+PRESET_KEYS = ("ultrafast", "veryfast", "fast", "medium", "slow", "veryslow")
 DEFAULT_PRESET = "fast"
 CONCURRENCY_OPTIONS = ("1", "2", "3", "4")
 DEFAULT_CONCURRENCY = 1
@@ -230,6 +230,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "preset_fast": "快速 (fast)",
         "preset_medium": "平衡 (medium)",
         "preset_slow": "高壓縮 (slow)",
+        "preset_veryslow": "極高壓縮 (veryslow)",
         "frame_queue": "待轉檔清單",
         "frame_queue_count": "待轉檔清單 ({total}{suffix})",
         "frame_queue_done": "待轉檔清單 (完成 {done} / {total}{suffix})",
@@ -485,6 +486,24 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "preview_waking_drive": "磁碟喚醒中，請稍候... ({drive})",
         "log_waking_drive": "  [提示] 磁碟 ({drive}) 正在喚醒中，等待就緒後繼續讀取...",
         "log_drive_wake_timeout": "  [警告] 磁碟 ({drive}) 喚醒逾時或目前無法存取: {path}",
+        "btn_stop_scheduled": "中斷 (排程中)",
+        "queue_stop_divider": "⏹ 中斷 (Stop)",
+        "dlg_stop_title": "中斷轉檔",
+        "dlg_stop_prompt": "目前有 {count} 個檔案正在轉檔中，請選擇中斷方式：",
+        "dlg_stop_hint": "• 立即中斷：立刻停止並清除未完成暫存檔\n• 目前轉檔後中斷：等目前轉檔中工作全部完成後再中斷，並在清單中插入中斷 (Stop) 分隔線",
+        "dlg_stop_scheduled_prompt": "已排程於目前 {count} 個轉檔工作完成後中斷。",
+        "btn_stop_now": "立即中斷",
+        "btn_stop_after_current": "目前轉檔後中斷",
+        "btn_cancel_stop_after": "取消排程中斷 (繼續轉檔)",
+        "dlg_stop_close": "關閉",
+        "log_stop_after_current": "  [排程中斷] 已插入中斷 (Stop) 分隔線，將於目前 {count} 個轉檔工作完成後中斷...",
+        "log_stop_after_current_cancelled": "  [取消排程中斷] 已移除中斷 (Stop) 分隔線，繼續轉檔後續佇列.",
+        "log_batch_stopped_after_current": "\n已在目前轉檔工作完成後中斷! 成功 {success} / {total} 個檔案 (總耗時: {elapsed}).",
+        "log_batch_stopped_after_current_skip": "\n已在目前轉檔工作完成後中斷! 成功 {success} / 略過 {skipped} / 共 {total} 個檔案 (總耗時: {elapsed}).",
+        "menu_remove_stop_divider": "✖ 移除中斷 (Stop) 分隔線",
+        "log_stop_divider_moved": "  [中斷線調整] 已將中斷 (Stop) 分隔線移至 \"{name}\" 之後.",
+        "log_stop_divider_removed": "  [移除中斷線] 已移除中斷 (Stop) 分隔線.",
+        "log_start_with_stop_divider": "  [排程中斷] 依清單中的中斷 (Stop) 分隔線，將於 \"{name}\" 轉檔完成後中斷.",
     },
     "zh_CN": {
         "app_title": "WebP2MP4 {version}",
@@ -493,6 +512,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "preset_fast": "快速 (fast)",
         "preset_medium": "平衡 (medium)",
         "preset_slow": "高压缩 (slow)",
+        "preset_veryslow": "极高压缩 (veryslow)",
         "frame_queue": "待转码列表",
         "frame_queue_count": "待转码列表 ({total}{suffix})",
         "frame_queue_done": "待转码列表 (完成 {done} / {total}{suffix})",
@@ -748,6 +768,24 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "preview_waking_drive": "磁盘唤醒中，请稍候... ({drive})",
         "log_waking_drive": "  [提示] 磁盘 ({drive}) 正在唤醒中，等待就绪后继续读取...",
         "log_drive_wake_timeout": "  [警告] 磁盘 ({drive}) 唤醒超时或当前无法访问: {path}",
+        "btn_stop_scheduled": "中断 (排程中)",
+        "queue_stop_divider": "⏹ 中断 (Stop)",
+        "dlg_stop_title": "中断转码",
+        "dlg_stop_prompt": "当前有 {count} 个文件正在转码中，请选择中断方式：",
+        "dlg_stop_hint": "• 立即中断：立刻停止并清除未完成临时文件\n• 当前转码后中断：等当前转码中任务全部完成后再中断，并在列表中插入中断 (Stop) 分隔线",
+        "dlg_stop_scheduled_prompt": "已排程于当前 {count} 个转码任务完成后中断。",
+        "btn_stop_now": "立即中断",
+        "btn_stop_after_current": "当前转码后中断",
+        "btn_cancel_stop_after": "取消排程中断 (继续转码)",
+        "dlg_stop_close": "关闭",
+        "log_stop_after_current": "  [排程中断] 已插入中断 (Stop) 分隔线，将于当前 {count} 个转码任务完成后中断...",
+        "log_stop_after_current_cancelled": "  [取消排程中断] 已移除中断 (Stop) 分隔线，继续转码后续队列.",
+        "log_batch_stopped_after_current": "\n已在当前转码任务完成后中断! 成功 {success} / {total} 个文件 (总耗时: {elapsed}).",
+        "log_batch_stopped_after_current_skip": "\n已在当前转码任务完成后中断! 成功 {success} / 跳过 {skipped} / 共 {total} 个文件 (总耗时: {elapsed}).",
+        "menu_remove_stop_divider": "✖ 移除中断 (Stop) 分隔线",
+        "log_stop_divider_moved": "  [中断线调整] 已将中断 (Stop) 分隔线移至 \"{name}\" 之后.",
+        "log_stop_divider_removed": "  [移除中断线] 已移除中断 (Stop) 分隔线.",
+        "log_start_with_stop_divider": "  [排程中断] 按列表中的中断 (Stop) 分隔线，将于 \"{name}\" 转码完成后中断.",
     },
     "en": {
         "app_title": "WebP2MP4 {version}",
@@ -756,6 +794,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "preset_fast": "Fast (fast)",
         "preset_medium": "Balanced (medium)",
         "preset_slow": "High Comp. (slow)",
+        "preset_veryslow": "Highest Comp. (veryslow)",
         "frame_queue": "File Queue",
         "frame_queue_count": "File Queue ({total}{suffix})",
         "frame_queue_done": "File Queue (Done {done} / {total}{suffix})",
@@ -1011,6 +1050,24 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "preview_waking_drive": "Waking up drive ({drive}), please wait...",
         "log_waking_drive": "  [Info] Drive ({drive}) is waking up; waiting for it to become ready...",
         "log_drive_wake_timeout": "  [Warning] Timed out waiting for drive ({drive}) to wake up: {path}",
+        "btn_stop_scheduled": "Stop (Queued)",
+        "queue_stop_divider": "⏹ Stop",
+        "dlg_stop_title": "Stop Conversion",
+        "dlg_stop_prompt": "{count} file(s) are currently converting. Choose how to stop:",
+        "dlg_stop_hint": "• Stop Immediately: abort right now and remove incomplete temp files\n• Stop After Current: finish all active file(s) first and insert a Stop divider in the queue",
+        "dlg_stop_scheduled_prompt": "Scheduled to stop after the current {count} active conversion(s) finish.",
+        "btn_stop_now": "Stop Immediately",
+        "btn_stop_after_current": "Stop After Current",
+        "btn_cancel_stop_after": "Cancel Stop (Continue)",
+        "dlg_stop_close": "Close",
+        "log_stop_after_current": "  [Stop Scheduled] Inserted Stop divider; will stop after the current {count} conversion(s) finish...",
+        "log_stop_after_current_cancelled": "  [Stop Cancelled] Removed Stop divider; continuing remaining queue.",
+        "log_batch_stopped_after_current": "\nStopped after current conversion(s) finished! Succeeded: {success} / {total} file(s) (Elapsed: {elapsed}).",
+        "log_batch_stopped_after_current_skip": "\nStopped after current conversion(s) finished! Succeeded: {success} / Skipped: {skipped} / Total: {total} (Elapsed: {elapsed}).",
+        "menu_remove_stop_divider": "✖ Remove Stop Divider",
+        "log_stop_divider_moved": "  [Stop Divider] Moved Stop divider to after \"{name}\".",
+        "log_stop_divider_removed": "  [Stop Divider] Removed Stop divider.",
+        "log_start_with_stop_divider": "  [Stop Scheduled] Will stop after \"{name}\" based on queue Stop divider.",
     },
     "ja": {
         "app_title": "WebP2MP4 {version}",
@@ -1019,6 +1076,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "preset_fast": "高速 (fast)",
         "preset_medium": "バランス (medium)",
         "preset_slow": "高圧縮 (slow)",
+        "preset_veryslow": "最高圧縮 (veryslow)",
         "frame_queue": "変換リスト",
         "frame_queue_count": "変換リスト ({total}{suffix})",
         "frame_queue_done": "変換リスト (完了 {done} / {total}{suffix})",
@@ -1274,6 +1332,24 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "preview_waking_drive": "ドライブ ({drive}) を起動中、お待ちください...",
         "log_waking_drive": "  [情報] ドライブ ({drive}) がスリープ復帰中です。準備完了まで待機します...",
         "log_drive_wake_timeout": "  [警告] ドライブ ({drive}) の復帰がタイムアウトしたかアクセスできません: {path}",
+        "btn_stop_scheduled": "中止 (予約中)",
+        "queue_stop_divider": "⏹ 中断 (Stop)",
+        "dlg_stop_title": "変換の中止",
+        "dlg_stop_prompt": "現在 {count} 件のファイルを変換中です。中止方法を選択してください：",
+        "dlg_stop_hint": "• 今すぐ中止：直ちに停止して未完了の一時ファイルを削除します\n• 現在の変換後に中止：変換中の処理がすべて完了してから停止し、リストに中断 (Stop) 区切り線を挿入します",
+        "dlg_stop_scheduled_prompt": "現在の {count} 件の変換完了後に中止するよう予約されています。",
+        "btn_stop_now": "今すぐ中止",
+        "btn_stop_after_current": "現在の変換後に中止",
+        "btn_cancel_stop_after": "中止予約を解除 (続行)",
+        "dlg_stop_close": "閉じる",
+        "log_stop_after_current": "  [中止予約] 中断 (Stop) 区切り線を挿入しました。現在の {count} 件の変換完了後に中止します...",
+        "log_stop_after_current_cancelled": "  [中止予約解除] 中断 (Stop) 区切り線を削除し、残りの変換を続行します.",
+        "log_batch_stopped_after_current": "\n現在の変換完了後に中止しました! 成功: {success} / {total} 件 (所要時間: {elapsed}).",
+        "log_batch_stopped_after_current_skip": "\n現在の変換完了後に中止しました! 成功: {success} / スキップ: {skipped} / 計 {total} 件 (所要時間: {elapsed}).",
+        "menu_remove_stop_divider": "✖ 中断 (Stop) 区切り線を削除",
+        "log_stop_divider_moved": "  [中断位置変更] 中断 (Stop) 区切り線を \"{name}\" の後に移動しました.",
+        "log_stop_divider_removed": "  [中断線削除] 中断 (Stop) 区切り線を削除しました.",
+        "log_start_with_stop_divider": "  [中止予約] リストの中断 (Stop) 区切り線に従い、\"{name}\" の変換完了後に中止します.",
     },
 }
 
@@ -1339,13 +1415,29 @@ MERGE_GROUP_COLORS = (
 )
 MERGE_SPINE_SELECTED_COLOR = "#ffffff"  # 垂直合併線行經已選取(藍色)檔案列時的高對比色
 
-# Windows 行程／執行緒優先權常數（轉檔期間自動讓路給前景與背景程式）
+# Windows 行程／執行緒優先權、電源節流 (EcoQoS) 與防休眠常數
 NORMAL_PRIORITY_CLASS = 0x00000020
 IDLE_PRIORITY_CLASS = 0x00000040
 BELOW_NORMAL_PRIORITY_CLASS = 0x00004000
 THREAD_PRIORITY_NORMAL = 0
 THREAD_PRIORITY_ABOVE_NORMAL = 1
 THREAD_PRIORITY_ERROR_RETURN = 0x7FFFFFFF
+PROCESS_INFORMATION_CLASS_POWER_THROTTLING = 4
+PROCESS_POWER_THROTTLING_CURRENT_VERSION = 1
+PROCESS_POWER_THROTTLING_EXECUTION_SPEED = 0x1
+PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION = 0x4
+ES_CONTINUOUS = 0x80000000
+ES_SYSTEM_REQUIRED = 0x00000001
+
+
+class _PROCESS_POWER_THROTTLING_STATE(ctypes.Structure):
+  """Win32 PROCESS_POWER_THROTTLING_STATE（固定 12-byte 結構，供 SetProcessInformation 關閉／還原背景節流）"""
+
+  _fields_ = [
+      ("Version", ctypes.c_uint32),
+      ("ControlMask", ctypes.c_uint32),
+      ("StateMask", ctypes.c_uint32),
+  ]
 
 # Windows 虛擬磁碟偵測與資源回收筒常數
 DRIVE_REMOTE = 4
@@ -1412,19 +1504,21 @@ def enable_windows_error_mode():
     pass
 
 
-class WindowsPriorityGuard:
-  """轉檔期間自動降低 Windows 行程優先權並維持 UI 主執行緒順暢，結束後自動還原"""
+_WIN32_K32_CACHE = None
+_WIN32_K32_INIT_DONE = False
+_WIN32_K32_LOCK = threading.Lock()
 
-  def __init__(self):
-    self._active = False
-    self._lock = threading.Lock()
-    self._kernel32 = None
-    self._saved_proc_class: int | None = None
-    self._saved_ui_thread_prio: int | None = None
 
-    if sys.platform != "win32":
-      return
-
+def _get_win32_kernel32_power_api():
+  """取得並快取 Windows kernel32 優先權／電源節流／防休眠 API 綁定（非 Windows 回傳 None）"""
+  global _WIN32_K32_CACHE, _WIN32_K32_INIT_DONE
+  if sys.platform != "win32":
+    return None
+  if _WIN32_K32_INIT_DONE:
+    return _WIN32_K32_CACHE
+  with _WIN32_K32_LOCK:
+    if _WIN32_K32_INIT_DONE:
+      return _WIN32_K32_CACHE
     try:
       k32 = ctypes.WinDLL("kernel32", use_last_error=True)
       k32.GetCurrentProcess.argtypes = []
@@ -1439,12 +1533,133 @@ class WindowsPriorityGuard:
       k32.GetThreadPriority.restype = ctypes.c_int
       k32.SetThreadPriority.argtypes = [wintypes.HANDLE, ctypes.c_int]
       k32.SetThreadPriority.restype = wintypes.BOOL
-      self._kernel32 = k32
-    except Exception:
-      self._kernel32 = None
+      set_proc_info = getattr(k32, "SetProcessInformation", None)
+      if set_proc_info is not None:
+        set_proc_info.argtypes = [
+            wintypes.HANDLE,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+        ]
+        set_proc_info.restype = wintypes.BOOL
+      set_exec_state = getattr(k32, "SetThreadExecutionState", None)
+      if set_exec_state is not None:
+        set_exec_state.argtypes = [ctypes.c_uint32]
+        set_exec_state.restype = ctypes.c_uint32
+      _WIN32_K32_CACHE = k32
+    except (OSError, AttributeError, ValueError):
+      _WIN32_K32_CACHE = None
+    _WIN32_K32_INIT_DONE = True
+    return _WIN32_K32_CACHE
+
+
+def _set_process_power_throttling_win32(k32, h_proc, disable: bool) -> bool:
+  """透過 SetProcessInformation 控制 Windows 背景電源節流 (EcoQoS) 與計時器合併：
+  - disable=True：退出自動背景節流與計時器合併（Windows 10 不支援 0x4 旗標時自動降級僅關閉 0x1）
+  - disable=False：歸還由作業系統自動管理電源節流（ControlMask=0, StateMask=0）
+  """
+  if k32 is None:
+    return False
+  set_proc_info = getattr(k32, "SetProcessInformation", None)
+  if set_proc_info is None:
+    return False
+  try:
+    if disable:
+      full_mask = (
+          PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+          | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION
+      )
+      state = _PROCESS_POWER_THROTTLING_STATE(
+          PROCESS_POWER_THROTTLING_CURRENT_VERSION, full_mask, 0
+      )
+      if set_proc_info(
+          h_proc,
+          PROCESS_INFORMATION_CLASS_POWER_THROTTLING,
+          ctypes.byref(state),
+          ctypes.sizeof(state),
+      ):
+        return True
+      fallback_state = _PROCESS_POWER_THROTTLING_STATE(
+          PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+          PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+          0,
+      )
+      return bool(
+          set_proc_info(
+              h_proc,
+              PROCESS_INFORMATION_CLASS_POWER_THROTTLING,
+              ctypes.byref(fallback_state),
+              ctypes.sizeof(fallback_state),
+          )
+      )
+    reset_state = _PROCESS_POWER_THROTTLING_STATE(
+        PROCESS_POWER_THROTTLING_CURRENT_VERSION, 0, 0
+    )
+    return bool(
+        set_proc_info(
+            h_proc,
+            PROCESS_INFORMATION_CLASS_POWER_THROTTLING,
+            ctypes.byref(reset_state),
+            ctypes.sizeof(reset_state),
+        )
+    )
+  except (OSError, AttributeError, ValueError, TypeError):
+    return False
+
+
+def _set_current_process_power_throttling_win32(disable: bool) -> bool:
+  """調整目前行程的 Windows Power Throttling 狀態（供多檔子行程按任務啟停使用）"""
+  k32 = _get_win32_kernel32_power_api()
+  if k32 is None:
+    return False
+  try:
+    return _set_process_power_throttling_win32(
+        k32, k32.GetCurrentProcess(), disable=disable
+    )
+  except (OSError, AttributeError, ValueError):
+    return False
+
+
+class WindowsPriorityGuard:
+  """轉檔期間降低行程優先權禮讓前景，同時關閉 Windows 背景電源節流 (EcoQoS) 並防止系統自動睡眠（不阻止關閉螢幕），暫停或結束時自動還原"""
+
+  def __init__(self, kernel32_override=None):
+    self._active = False
+    self._paused = False
+    self._lock = threading.Lock()
+    self._kernel32 = (
+        kernel32_override
+        if kernel32_override is not None
+        else _get_win32_kernel32_power_api()
+    )
+    self._saved_proc_class: int | None = None
+    self._saved_ui_thread_prio: int | None = None
+    self._throttling_disabled = False
+    self._sleep_prevented_tid: int | None = None
+
+  def _set_prevent_sleep_locked(self, enable: bool) -> None:
+    k32 = self._kernel32
+    if k32 is None:
+      return
+    set_exec_state = getattr(k32, "SetThreadExecutionState", None)
+    if set_exec_state is None:
+      return
+    cur_tid = threading.get_ident()
+    try:
+      if enable:
+        if self._sleep_prevented_tid is None:
+          if set_exec_state(ES_CONTINUOUS | ES_SYSTEM_REQUIRED):
+            self._sleep_prevented_tid = cur_tid
+      else:
+        # SetThreadExecutionState 為執行緒專屬狀態，必須由設定時的同一執行緒清除
+        if self._sleep_prevented_tid is not None and cur_tid == self._sleep_prevented_tid:
+          set_exec_state(ES_CONTINUOUS)
+          self._sleep_prevented_tid = None
+    except (OSError, AttributeError, ValueError, TypeError):
+      pass
 
   def enter_conversion(self):
-    """主執行緒呼叫：降低行程優先權至 BELOW_NORMAL，同時略微提升 UI 主執行緒避免介面卡頓"""
+    """主執行緒呼叫：設定 BELOW_NORMAL 禮讓前景、略提 UI 執行緒、關閉背景電源節流並防止系統睡眠"""
     k32 = self._kernel32
     if k32 is None:
       return
@@ -1471,12 +1686,54 @@ class WindowsPriorityGuard:
             if k32.SetThreadPriority(h_thread, THREAD_PRIORITY_ABOVE_NORMAL):
               self._saved_ui_thread_prio = cur_prio
 
+        if _set_process_power_throttling_win32(k32, h_proc, disable=True):
+          self._throttling_disabled = True
+
+        self._set_prevent_sleep_locked(True)
         self._active = True
-      except Exception:
+        self._paused = False
+      except (OSError, AttributeError, ValueError, TypeError):
+        pass
+
+  def pause_conversion(self):
+    """暫停轉檔時呼叫（主執行緒）：暫時歸還電源節流控制並允許系統正常睡眠"""
+    k32 = self._kernel32
+    if k32 is None:
+      return
+    with self._lock:
+      if not self._active or self._paused:
+        return
+      try:
+        if self._throttling_disabled:
+          _set_process_power_throttling_win32(
+              k32, k32.GetCurrentProcess(), disable=False
+          )
+          self._throttling_disabled = False
+        self._set_prevent_sleep_locked(False)
+        self._paused = True
+      except (OSError, AttributeError, ValueError, TypeError):
+        pass
+
+  def resume_conversion(self):
+    """繼續轉檔時呼叫（主執行緒）：重新關閉背景電源節流並啟用防系統睡眠"""
+    k32 = self._kernel32
+    if k32 is None:
+      return
+    with self._lock:
+      if not self._active or not self._paused:
+        return
+      try:
+        if _set_process_power_throttling_win32(
+            k32, k32.GetCurrentProcess(), disable=True
+        ):
+          self._throttling_disabled = True
+        self._set_prevent_sleep_locked(True)
+        self._paused = False
+      except (OSError, AttributeError, ValueError, TypeError):
         pass
 
   def leave_conversion(self):
-    """還原行程優先權（於主執行緒呼叫時同步還原 UI 主執行緒優先權）"""
+    """還原行程優先權與電源節流（於主執行緒呼叫時同步還原 UI 執行緒優先權與系統睡眠設定）"""
     k32 = self._kernel32
     if k32 is None:
       return
@@ -1484,10 +1741,14 @@ class WindowsPriorityGuard:
       if not self._active:
         return
       try:
+        h_proc = k32.GetCurrentProcess()
         if self._saved_proc_class is not None:
-          h_proc = k32.GetCurrentProcess()
           k32.SetPriorityClass(h_proc, self._saved_proc_class)
           self._saved_proc_class = None
+
+        if self._throttling_disabled:
+          _set_process_power_throttling_win32(k32, h_proc, disable=False)
+          self._throttling_disabled = False
 
         if (
             self._saved_ui_thread_prio is not None
@@ -1497,27 +1758,26 @@ class WindowsPriorityGuard:
           k32.SetThreadPriority(h_thread, self._saved_ui_thread_prio)
           self._saved_ui_thread_prio = None
 
+        self._set_prevent_sleep_locked(False)
+
         if (
             self._saved_proc_class is None
             and self._saved_ui_thread_prio is None
+            and not self._throttling_disabled
+            and self._sleep_prevented_tid is None
         ):
           self._active = False
-      except Exception:
+          self._paused = False
+      except (OSError, AttributeError, ValueError, TypeError):
         pass
 
 
 def _set_current_process_below_normal_win32():
-  """子轉檔行程於 Windows 下確保維持 BELOW_NORMAL 優先權，避免背景卡頓"""
-  if sys.platform != "win32":
+  """子轉檔行程於 Windows 下確保維持 BELOW_NORMAL 優先權，避免影響前景程式"""
+  k32 = _get_win32_kernel32_power_api()
+  if k32 is None:
     return
   try:
-    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    k32.GetCurrentProcess.argtypes = []
-    k32.GetCurrentProcess.restype = wintypes.HANDLE
-    k32.GetPriorityClass.argtypes = [wintypes.HANDLE]
-    k32.GetPriorityClass.restype = wintypes.DWORD
-    k32.SetPriorityClass.argtypes = [wintypes.HANDLE, wintypes.DWORD]
-    k32.SetPriorityClass.restype = wintypes.BOOL
     h_proc = k32.GetCurrentProcess()
     cur_class = int(k32.GetPriorityClass(h_proc))
     if cur_class and cur_class not in (
@@ -1525,7 +1785,7 @@ def _set_current_process_below_normal_win32():
         BELOW_NORMAL_PRIORITY_CLASS,
     ):
       k32.SetPriorityClass(h_proc, BELOW_NORMAL_PRIORITY_CLASS)
-  except Exception:
+  except (OSError, AttributeError, ValueError):
     pass
 
 
@@ -1980,9 +2240,9 @@ def classify_resolution_tier(width: int, height: int) -> str:
 
 
 def get_perf_encoder_bucket(encoder_key: str, preset_key: str) -> str:
-  """取得效能基準表之編碼器鍵值（QSV / VideoToolbox 不受速度下拉選單影響，不額外拆桶）"""
+  """取得效能基準表之編碼器鍵值（VideoToolbox 不受速度下拉選單影響，不額外拆桶）"""
   ek = encoder_key if encoder_key in ENCODER_SPECS else DEFAULT_ENCODER
-  if ek in ("qsv", "videotoolbox"):
+  if ek == "videotoolbox":
     return ek
   pk = preset_key if preset_key in PRESET_KEYS else DEFAULT_PRESET
   return f"{ek}:{pk}"
@@ -3233,6 +3493,32 @@ def _extract_packed_plane_bytes(av_frame, bpp: int) -> bytes:
   return b"".join(mv[y * stride : y * stride + row_bytes] for y in range(h))
 
 
+def _extract_packed_plane_raw(av_frame, bpp: int) -> tuple[bytes, int]:
+  """單次 C 層拷貝取出 packed plane 原始位元組並保留 SIMD stride，避免持有 GIL 逐列去填充"""
+  w = int(av_frame.width)
+  h = int(av_frame.height)
+  plane = av_frame.planes[0]
+  row_bytes = w * bpp
+  stride = int(getattr(plane, "line_size", row_bytes) or row_bytes)
+  raw = bytes(plane)
+  if stride >= row_bytes and len(raw) >= stride * h:
+    return raw, stride
+  return _extract_packed_plane_bytes(av_frame, bpp), row_bytes
+
+
+def _make_video_reformatter():
+  """建立可跨影格複用的 PyAV VideoReformatter（避免每幀重複建構／銷毀 SwsContext）"""
+  try:
+    av_video = getattr(av, "video", None)
+    av_ref_mod = getattr(av_video, "reformatter", None)
+    ref_cls = getattr(av_ref_mod, "VideoReformatter", None)
+    if ref_cls is not None:
+      return ref_cls()
+  except Exception:
+    return None
+  return None
+
+
 def _write_packed_bytes_to_av_frame(
     av_frame,
     raw_bytes: bytes | memoryview,
@@ -3241,19 +3527,25 @@ def _write_packed_bytes_to_av_frame(
     bpp: int,
     dst_w: int | None = None,
     dst_h: int | None = None,
+    src_stride: int | None = None,
 ) -> None:
-  """將緊湊 packed 像素緩衝寫入 av.VideoFrame（自動支援裁切與 SIMD line_size 對齊）"""
+  """將 packed 像素緩衝寫入 av.VideoFrame（自動支援裁切、來源 stride 與 SIMD line_size 對齊）"""
   copy_w = src_w if dst_w is None else min(src_w, dst_w)
   copy_h = src_h if dst_h is None else min(src_h, dst_h)
   plane = av_frame.planes[0]
-  src_row = src_w * bpp
+  row_tight = src_w * bpp
+  src_row = (
+      int(src_stride)
+      if (src_stride is not None and int(src_stride) >= row_tight)
+      else row_tight
+  )
   copy_row = copy_w * bpp
   stride = int(getattr(plane, "line_size", copy_row) or copy_row)
   buf_size = int(getattr(plane, "buffer_size", stride * copy_h) or (stride * copy_h))
   if (
-      src_row == copy_row
+      src_row == stride
+      and copy_row == row_tight
       and copy_h == src_h
-      and stride == copy_row
       and len(raw_bytes) == buf_size
   ):
     plane.update(raw_bytes)
@@ -3279,20 +3571,51 @@ def _write_packed_bytes_to_av_frame(
 
 
 class _RawFrameImage:
-  """純 PyAV 輕量影格容器（緊湊 rgb24 / bgr0 像素緩衝，供預覽信箱與裁切共用，零 Pillow 依賴）"""
+  """純 PyAV 輕量影格容器（支援原生 stride 零拷貝與原始解析度記錄，零 Pillow 依賴）"""
 
-  __slots__ = ("width", "height", "fmt", "bpp", "data")
+  __slots__ = ("width", "height", "fmt", "bpp", "data", "stride", "orig_size")
 
-  def __init__(self, width: int, height: int, fmt: str, data: bytes):
+  def __init__(
+      self,
+      width: int,
+      height: int,
+      fmt: str,
+      data: bytes,
+      stride: int | None = None,
+      orig_size: tuple[int, int] | None = None,
+  ):
     self.width = int(width)
     self.height = int(height)
     self.fmt = "bgr0" if fmt == "bgr0" else "rgb24"
     self.bpp = 4 if self.fmt == "bgr0" else 3
     self.data = data
+    row_bytes = self.width * self.bpp
+    self.stride = (
+        int(stride)
+        if (stride is not None and int(stride) >= row_bytes)
+        else row_bytes
+    )
+    self.orig_size = (
+        (int(orig_size[0]), int(orig_size[1]))
+        if orig_size is not None
+        else (self.width, self.height)
+    )
 
   @property
   def size(self) -> tuple[int, int]:
     return (self.width, self.height)
+
+  def packed_bytes(self) -> bytes:
+    """取得無行尾填充的緊湊像素位元組（僅於需要 tight buffer 的冷路徑呼叫）"""
+    row_bytes = self.width * self.bpp
+    expected = row_bytes * self.height
+    if self.stride == row_bytes:
+      return self.data if len(self.data) == expected else self.data[:expected]
+    mv = memoryview(self.data)
+    return b"".join(
+        mv[y * self.stride : y * self.stride + row_bytes]
+        for y in range(self.height)
+    )
 
   def crop(self, box: tuple[int, int, int, int]) -> "_RawFrameImage":
     x0, y0, x1, y1 = box
@@ -3304,7 +3627,7 @@ class _RawFrameImage:
       return self
     cw = max(1, x1 - x0)
     ch = max(1, y1 - y0)
-    row_stride = self.width * self.bpp
+    row_stride = self.stride
     b0 = x0 * self.bpp
     b1 = x1 * self.bpp
     mv = memoryview(self.data)
@@ -3317,7 +3640,12 @@ class _RawFrameImage:
   def to_av_frame(self):
     frm = av.VideoFrame(self.width, self.height, self.fmt)
     _write_packed_bytes_to_av_frame(
-        frm, self.data, self.width, self.height, self.bpp
+        frm,
+        self.data,
+        self.width,
+        self.height,
+        self.bpp,
+        src_stride=self.stride,
     )
     return frm
 
@@ -3329,7 +3657,7 @@ class _RawFrameImage:
         else _resize_raw_image(self, self.width, self.height, "rgb24", fast=True)
     )
     hdr = f"P6\n{rgb_img.width} {rgb_img.height}\n255\n".encode("ascii")
-    return hdr + rgb_img.data
+    return hdr + rgb_img.packed_bytes()
 
 
 def _av_frame_to_raw_image(
@@ -3337,27 +3665,60 @@ def _av_frame_to_raw_image(
     target_fmt: str = "rgb24",
     max_size: tuple[int, int] | None = None,
     interpolation: str = "BILINEAR",
+    reformatter=None,
+    preserve_stride: bool = False,
 ) -> _RawFrameImage:
-  """透過 PyAV libswscale 將 VideoFrame 轉為獨立緊湊之 _RawFrameImage"""
+  """透過 PyAV libswscale 將 VideoFrame 轉為獨立 _RawFrameImage（支援複用 VideoReformatter 與保留原生 stride）"""
   fmt = "bgr0" if target_fmt == "bgr0" else "rgb24"
   bpp = 4 if fmt == "bgr0" else 3
   fw = int(av_frame.width)
   fh = int(av_frame.height)
   tw, th = fw, fh
-  if max_size is not None and (fw > max_size[0] or fh > max_size[1]):
+  if (
+      max_size is not None
+      and max_size[0] > 0
+      and max_size[1] > 0
+      and (fw > max_size[0] or fh > max_size[1])
+  ):
     sc = min(max_size[0] / fw, max_size[1] / fh)
-    tw = max(2, int(round(fw * sc)))
-    th = max(2, int(round(fh * sc)))
+    tw = min(fw, max(2, int(round(fw * sc))))
+    th = min(fh, max(2, int(round(fh * sc))))
   cur_fmt = str(getattr(getattr(av_frame, "format", None), "name", "") or "").lower()
-  if tw != fw or th != fh:
-    conv = av_frame.reformat(
-        width=tw, height=th, format=fmt, interpolation=interpolation
+
+  def _do_reformat(interp_name: str):
+    if tw != fw or th != fh:
+      if reformatter is not None:
+        return reformatter.reformat(
+            av_frame,
+            width=tw,
+            height=th,
+            format=fmt,
+            interpolation=interp_name,
+        )
+      return av_frame.reformat(
+          width=tw, height=th, format=fmt, interpolation=interp_name
+      )
+    if cur_fmt != fmt:
+      if reformatter is not None:
+        return reformatter.reformat(
+            av_frame, format=fmt, interpolation=interp_name
+        )
+      return av_frame.reformat(format=fmt, interpolation=interp_name)
+    return av_frame
+
+  try:
+    conv = _do_reformat(interpolation)
+  except (KeyError, ValueError):
+    conv = _do_reformat("BILINEAR")
+
+  if preserve_stride:
+    raw_bytes, stride = _extract_packed_plane_raw(conv, bpp)
+    return _RawFrameImage(
+        tw, th, fmt, raw_bytes, stride=stride, orig_size=(fw, fh)
     )
-  elif cur_fmt != fmt:
-    conv = av_frame.reformat(format=fmt, interpolation=interpolation)
-  else:
-    conv = av_frame
-  return _RawFrameImage(tw, th, fmt, _extract_packed_plane_bytes(conv, bpp))
+  return _RawFrameImage(
+      tw, th, fmt, _extract_packed_plane_bytes(conv, bpp), orig_size=(fw, fh)
+  )
 
 
 def _resize_raw_image(
@@ -3832,6 +4193,7 @@ def build_encoder_config(
             "fast": "p3",
             "medium": "p4",
             "slow": "p6",
+            "veryslow": "p7",
         }
         opts["preset"] = nvenc_presets.get(preset_key, "p3")
       if has_bitrate and maxrate_bps is not None and bufsize_bps is not None:
@@ -3845,6 +4207,15 @@ def build_encoder_config(
     elif key == "qsv":
       if not minimal_opts:
         opts.update(QSV_DEFAULT_OPTS)
+        qsv_presets = {
+            "ultrafast": "veryfast",
+            "veryfast": "veryfast",
+            "fast": "fast",
+            "medium": "medium",
+            "slow": "slow",
+            "veryslow": "veryslow",
+        }
+        opts["preset"] = qsv_presets.get(preset_key, "fast")
       if has_bitrate and maxrate_bps is not None and bufsize_bps is not None:
         opts["maxrate"] = str(maxrate_bps)
         opts["bufsize"] = str(bufsize_bps)
@@ -3856,6 +4227,7 @@ def build_encoder_config(
             "fast": "balanced",
             "medium": "balanced",
             "slow": "quality",
+            "veryslow": "quality",
         }
         opts["quality"] = amf_qualities.get(preset_key, "balanced")
       if has_bitrate and maxrate_bps is not None and bufsize_bps is not None:
@@ -4292,13 +4664,46 @@ def _mux_vfr_packet_core(
   return last_mux_dts
 
 
+_AAC_FAST_OPT_LOCK = threading.Lock()
+_AAC_FAST_OPT_PROBED = False
+_AAC_FAST_OPT_CACHED: tuple[str, str] | None = None
+
+
+def _get_fast_aac_encoder_opt() -> tuple[str, str] | None:
+  """免開啟編碼器、每行程僅查表一次，偵測原生 AAC 支援之高速編碼參數（FFmpeg 9.1: aac_nmr_speed=2；舊版: aac_coder=fast）"""
+  global _AAC_FAST_OPT_PROBED, _AAC_FAST_OPT_CACHED
+  if _AAC_FAST_OPT_PROBED:
+    return _AAC_FAST_OPT_CACHED
+  with _AAC_FAST_OPT_LOCK:
+    if _AAC_FAST_OPT_PROBED:
+      return _AAC_FAST_OPT_CACHED
+    opt_pair: tuple[str, str] | None = None
+    try:
+      codec_cls = getattr(av, "Codec", None)
+      if codec_cls is not None:
+        aac_codec = codec_cls("aac", "w")
+        opt_names = {
+            str(getattr(o, "name", "") or "").lower()
+            for o in (getattr(aac_codec, "options", None) or ())
+        }
+        if "aac_nmr_speed" in opt_names:
+          opt_pair = ("aac_nmr_speed", "2")
+        elif "aac_coder" in opt_names:
+          opt_pair = ("aac_coder", "fast")
+    except (AttributeError, TypeError, ValueError, RuntimeError):
+      opt_pair = None
+    _AAC_FAST_OPT_CACHED = opt_pair
+    _AAC_FAST_OPT_PROBED = True
+    return _AAC_FAST_OPT_CACHED
+
+
 def _create_aac_output_stream(
     container,
     sample_rate: int,
     layout: str,
     audio_bitrate_kbps: int,
 ):
-  """於 MP4 容器建立相容的 AAC 音訊串流（相容 PyAV 10~14+）"""
+  """於 MP4 容器建立相容的原生 AAC 音訊串流並自動套用支援的高速參數（相容 PyAV 10~19+）"""
   valid_rates = (
       8000,
       11025,
@@ -4315,16 +4720,54 @@ def _create_aac_output_stream(
   )
   sr = int(sample_rate) if int(sample_rate) in valid_rates else 48000
   lay = "mono" if layout == "mono" else "stereo"
+  fast_opt = _get_fast_aac_encoder_opt()
+  aac_opts = {fast_opt[0]: fast_opt[1]} if fast_opt is not None else {}
   try:
-    astream = container.add_stream("aac", rate=sr, layout=lay)
+    if aac_opts:
+      astream = container.add_stream(
+          "aac", rate=sr, layout=lay, options=dict(aac_opts)
+      )
+    else:
+      astream = container.add_stream("aac", rate=sr, layout=lay)
   except TypeError:
-    astream = container.add_stream("aac", rate=sr)
     try:
-      astream.layout = lay
-    except Exception:
-      pass
+      astream = container.add_stream("aac", rate=sr, layout=lay)
+    except TypeError:
+      astream = container.add_stream("aac", rate=sr)
+      try:
+        astream.layout = lay
+      except (AttributeError, TypeError, ValueError):
+        pass
   astream.bit_rate = max(MIN_AUDIO_BITRATE_KBPS, int(audio_bitrate_kbps)) * 1000
+  if aac_opts:
+    try:
+      astream.options = dict(aac_opts)
+    except (AttributeError, TypeError, ValueError):
+      pass
+    a_cc = getattr(astream, "codec_context", None)
+    if a_cc is not None:
+      try:
+        cc_opts = getattr(a_cc, "options", None)
+        if isinstance(cc_opts, dict):
+          cc_opts.update(aac_opts)
+        else:
+          a_cc.options = dict(aac_opts)
+      except (AttributeError, TypeError, ValueError):
+        pass
   return astream, sr, lay
+
+
+def _create_aac_audio_resampler(
+    layout: str, sample_rate: int, frame_size: int = 1024
+):
+  """建立對齊 AAC 幀長 (預設 1024 samples) 之音訊重採樣器，舊版 PyAV 不支援 frame_size 時自動回退"""
+  fs = int(frame_size) if (frame_size and int(frame_size) > 0) else 1024
+  try:
+    return av.AudioResampler(
+        format="fltp", layout=layout, rate=sample_rate, frame_size=fs
+    )
+  except TypeError:
+    return av.AudioResampler(format="fltp", layout=layout, rate=sample_rate)
 
 
 def _create_silent_audio_frame(
@@ -4652,10 +5095,118 @@ def _detect_rgb24_black_borders(
   return x0, y0, x1, y1
 
 
+_AUTO_CROP_LIMITED_Y_PIX_TH = 16 + int(round(AUTO_CROP_PIXEL_THRESHOLD * 219.0 / 255.0))
+_AUTO_CROP_LIMITED_Y_MEAN_TH = 16 + int(round(AUTO_CROP_MEAN_THRESHOLD * 219.0 / 255.0))
+_AUTO_CROP_LIMITED_Y_LUT = bytes(
+    1 if i > _AUTO_CROP_LIMITED_Y_PIX_TH else 0 for i in range(256)
+)
+_PLANAR_8BIT_Y_FMTS = frozenset({
+    "yuv420p",
+    "nv12",
+    "nv21",
+    "yuv422p",
+    "yuv444p",
+    "yuvj420p",
+    "yuvj422p",
+    "yuvj444p",
+    "gray",
+})
+
+
+def _detect_y_plane_black_borders(
+    y_buf: bytes,
+    w: int,
+    h: int,
+    stride: int,
+    full_range: bool = False,
+    act_ratio: float = AUTO_CROP_ACTIVE_BYTE_TH / 255.0,
+) -> tuple[int, int, int, int] | None:
+  """直接於 8-bit YUV 亮度平面偵測有效畫面邊界（免轉全尺寸 RGB24），純黑影格回傳 None"""
+  if w < 16 or h < 16:
+    return 0, 0, w, h
+
+  mean_th = AUTO_CROP_MEAN_THRESHOLD if full_range else _AUTO_CROP_LIMITED_Y_MEAN_TH
+  act_lut = _AUTO_CROP_ACT_LUT if full_range else _AUTO_CROP_LIMITED_Y_LUT
+
+  def _row_is_black(y: int, x0: int, x1: int) -> bool:
+    span = x1 - x0
+    if span <= 0:
+      return True
+    x_step = max(1, span // 480)
+    base = y * stride + x0
+    end = y * stride + x1
+    seg = y_buf[base:end:x_step] if x_step > 1 else y_buf[base:end]
+    n_samp = len(seg)
+    if n_samp <= 0:
+      return True
+    if seg.translate(act_lut).count(1) >= n_samp * act_ratio:
+      return False
+    return sum(seg) < n_samp * mean_th
+
+  def _col_is_black(x: int, y0: int, y1: int) -> bool:
+    span = y1 - y0
+    if span <= 0:
+      return True
+    y_step = max(1, span // 360)
+    seg = y_buf[y0 * stride + x : y1 * stride + x : stride * y_step]
+    n_samp = len(seg)
+    if n_samp <= 0:
+      return True
+    if seg.translate(act_lut).count(1) >= n_samp * act_ratio:
+      return False
+    return sum(seg) < n_samp * mean_th
+
+  def _scan_inward(limit: int, is_black_fn, step: int = 4) -> tuple[int, int] | None:
+    lo = 0
+    while lo < limit and is_black_fn(lo):
+      lo += step
+    if lo >= limit:
+      for pos in range(max(0, limit - step), limit):
+        if not is_black_fn(pos):
+          lo = pos
+          break
+      else:
+        return None
+    elif lo > 0:
+      back = max(0, lo - step + 1)
+      while back < lo and is_black_fn(back):
+        back += 1
+      lo = back
+
+    hi = limit - 1
+    while hi >= lo and is_black_fn(hi):
+      hi -= step
+    if hi < lo:
+      hi = lo
+    else:
+      fwd = min(limit - 1, hi + step - 1)
+      while fwd > hi and is_black_fn(fwd):
+        fwd -= 1
+      hi = fwd
+    return lo, hi + 1
+
+  yb = _scan_inward(h, lambda y: _row_is_black(y, 0, w), step=4)
+  if yb is None:
+    return None
+  y0, y1 = yb
+
+  xb = _scan_inward(w, lambda x: _col_is_black(x, y0, y1), step=4)
+  if xb is None:
+    return None
+  x0, x1 = xb
+
+  if (x0 > 0 or x1 < w) and (x1 - x0) >= 16:
+    yb2 = _scan_inward(y1 - y0, lambda dy: _row_is_black(y0 + dy, x0, x1), step=4)
+    if yb2 is not None:
+      y0, y1 = y0 + yb2[0], y0 + yb2[1]
+
+  return x0, y0, x1, y1
+
+
 def detect_image_black_borders(
     frame_or_img,
 ) -> tuple[int, int, int, int] | None:
-  """免 Pillow / 免 NumPy 偵測單張影格（_RawFrameImage 或 av.VideoFrame）有效畫面邊界"""
+  """免 Pillow / 免 NumPy 偵測單張影格（優先直讀 8-bit YUV 亮度平面，其餘格式回退 RGB24）有效畫面邊界"""
   if isinstance(frame_or_img, _RawFrameImage):
     rgb_raw = (
         frame_or_img
@@ -4664,7 +5215,25 @@ def detect_image_black_borders(
             frame_or_img, frame_or_img.width, frame_or_img.height, "rgb24", fast=True
         )
     )
-    return _detect_rgb24_black_borders(rgb_raw.data, rgb_raw.width, rgb_raw.height)
+    return _detect_rgb24_black_borders(rgb_raw.packed_bytes(), rgb_raw.width, rgb_raw.height)
+  fmt_name = str(
+      getattr(getattr(frame_or_img, "format", None), "name", "") or ""
+  ).lower()
+  if fmt_name in _PLANAR_8BIT_Y_FMTS:
+    try:
+      w = int(frame_or_img.width)
+      h = int(frame_or_img.height)
+      plane0 = frame_or_img.planes[0]
+      stride = int(getattr(plane0, "line_size", w) or w)
+      raw_y = bytes(plane0)
+      if stride >= w and len(raw_y) >= stride * h:
+        cr = getattr(frame_or_img, "color_range", 0)
+        is_full = fmt_name.startswith("yuvj") or fmt_name == "gray" or cr == 2
+        return _detect_y_plane_black_borders(
+            raw_y, w, h, stride, full_range=is_full
+        )
+    except Exception:
+      pass
   raw_rgb = _av_frame_to_raw_image(frame_or_img, target_fmt="rgb24")
   return _detect_rgb24_black_borders(raw_rgb.data, raw_rgb.width, raw_rgb.height)
 
@@ -4721,6 +5290,7 @@ def detect_video_black_borders(
     dur_sec: float | None = None,
     stop_event=None,
     use_multithread: bool = True,
+    container=None,
 ) -> tuple[int, int, int, int] | None:
   """對 MP4 / WebM 影片進行多時間點關鍵影格抽樣，偵測上下左右黑框並回傳 (x, y, crop_w, crop_h)"""
   if src_w < 16 or src_h < 16:
@@ -4757,7 +5327,12 @@ def detect_video_black_borders(
     )
 
   try:
-    with av.open(str(video_path), mode="r") as container:
+    ctx_cm = (
+        contextlib.nullcontext(container)
+        if container is not None
+        else av.open(str(video_path), mode="r")
+    )
+    with ctx_cm as container:
       if not container.streams.video:
         return None
       vs = container.streams.video[0]
@@ -4867,6 +5442,79 @@ def _create_video_crop_graph(
   return graph
 
 
+def _compute_filter_threads(worker_count: int = 1) -> int:
+  """依邏輯核心數與並行數計算 FFmpeg 濾鏡圖縮放執行緒數，避免多檔並行過度訂閱"""
+  cores = max(1, int(os.cpu_count() or 4))
+  workers = max(1, int(worker_count))
+  if workers <= 1:
+    return max(1, min(6, cores))
+  return max(1, min(3, cores // workers))
+
+
+def _create_video_preprocess_graph(
+    in_vs,
+    src_frame,
+    crop_box: tuple[int, int, int, int] | None,
+    dst_w: int,
+    dst_h: int,
+    target_pix_fmt: str,
+    clear_sar: bool = False,
+    worker_count: int = 1,
+):
+  """建立單趟多執行緒 FFmpeg 前處理濾鏡圖（視需要串接裁切 + Lanczos 縮放 + 像素格式轉換 + 去 SAR）"""
+  graph = av.filter.Graph()
+  try:
+    graph.threads = _compute_filter_threads(worker_count)
+  except Exception:
+    pass
+
+  fmt = getattr(src_frame, "format", None)
+  fmt_name = str(getattr(fmt, "name", fmt or "yuv420p"))
+  tb = (
+      getattr(src_frame, "time_base", None)
+      or getattr(in_vs, "time_base", None)
+      or Fraction(1, 90000)
+  )
+  buf = graph.add_buffer(
+      width=int(src_frame.width),
+      height=int(src_frame.height),
+      format=fmt_name,
+      time_base=tb,
+  )
+  cur = buf
+  cur_w = int(src_frame.width)
+  cur_h = int(src_frame.height)
+
+  if crop_box is not None:
+    cx, cy, cw, ch = crop_box
+    crop_f = graph.add("crop", f"{cw}:{ch}:{cx}:{cy}")
+    cur.link_to(crop_f)
+    cur = crop_f
+    cur_w, cur_h = int(cw), int(ch)
+
+  if cur_w != dst_w or cur_h != dst_h:
+    scale_f = graph.add(
+        "scale", f"{dst_w}:{dst_h}:flags={SCALE_INTERPOLATION.lower()}"
+    )
+    cur.link_to(scale_f)
+    cur = scale_f
+
+  if clear_sar:
+    sar_f = graph.add("setsar", "0")
+    cur.link_to(sar_f)
+    cur = sar_f
+
+  if fmt_name != target_pix_fmt:
+    fmt_f = graph.add("format", target_pix_fmt)
+    cur.link_to(fmt_f)
+    cur = fmt_f
+
+  sink = graph.add("buffersink")
+  cur.link_to(sink)
+  graph.configure()
+  return graph
+
+
 def _crop_video_frame_pyav(
     frm,
     crop_box: tuple[int, int, int, int],
@@ -4964,6 +5612,7 @@ def _convert_single_video_core(
     show_internal_params: bool = DEFAULT_SHOW_INTERNAL_PARAMS,
     _precomputed_crop: tuple[int, int, int, int] | None | object = ...,
     on_metrics=None,
+    get_preview_max_size=None,
 ) -> bool:
   """單檔影片 (MP4 / WebM) 重編 H.265 核心：不重掃 FPS，依標頭延用來源幀率並同步處理音訊軌"""
   t_task_start = time.monotonic()
@@ -5028,21 +5677,24 @@ def _convert_single_video_core(
         in_audio_sr = int(getattr(acc, "sample_rate", 48000) or 48000)
         in_audio_channels = int(getattr(acc, "channels", 2) or 2)
 
-    crop_box: tuple[int, int, int, int] | None = None
-    eff_src_w, eff_src_h = src_w, src_h
+      crop_box: tuple[int, int, int, int] | None = None
+      eff_src_w, eff_src_h = src_w, src_h
+      if auto_crop:
+        if _precomputed_crop is not ...:
+          crop_box = _precomputed_crop  # type: ignore[assignment]
+        else:
+          crop_box = detect_video_black_borders(
+              video_path,
+              src_w,
+              src_h,
+              dur_sec=dur_sec,
+              stop_event=stop_event,
+              container=probe_in,
+          )
     if auto_crop:
-      if _precomputed_crop is not ...:
-        crop_box = _precomputed_crop  # type: ignore[assignment]
-      else:
-        crop_box = detect_video_black_borders(
-            video_path,
-            src_w,
-            src_h,
-            dur_sec=dur_sec,
-            stop_event=stop_event,
-        )
-        if stop_event.is_set():
-          return False
+      if stop_event.is_set():
+        return False
+      if _precomputed_crop is ...:
         if crop_box is not None:
           cx, cy, cw, ch = crop_box
           on_log(
@@ -5149,8 +5801,9 @@ def _convert_single_video_core(
     actual_item_work = frame_pixels * float(max(1, est_frames))
     on_actual_work(actual_item_work)
 
-    # 單趟生產者－消費者管線：解碼影片並同步處理音訊封包/音訊幀，主執行緒獨佔輸出容器
-    frame_queue: queue.Queue = queue.Queue(maxsize=max(DECODE_QUEUE_MAXSIZE * 4, 16))
+    # 雙佇列生產者－消費者管線：視訊與音訊分離緩衝，避免音訊交錯區塊堵死視訊編碼管線
+    video_queue: queue.Queue = queue.Queue(maxsize=max(DECODE_QUEUE_MAXSIZE, 8))
+    audio_queue: queue.Queue = queue.Queue(maxsize=512)
     producer_stop = threading.Event()
     min_preview_interval = 1.0 / CONV_PREVIEW_MAX_FPS
     need_resize = (eff_src_w != width) or (eff_src_h != height)
@@ -5159,16 +5812,30 @@ def _convert_single_video_core(
         if preserve_source_pts
         else Fraction(1, max(1, fallback_fps))
     )
+    out_vtb_num = out_vtb.numerator
+    out_vtb_den = out_vtb.denominator
     default_v_dur = max(
         1, int(round(Fraction(1, 1) / nominal_rate / out_vtb))
     )
+    cfr_step_sec = 1.0 / max(1, fallback_fps)
+    cfr_half_step = cfr_step_sec * 0.5
 
-    def _put_item(item) -> bool:
+    def _put_video(item) -> bool:
       while True:
         if stop_event.is_set() or producer_stop.is_set():
           return False
         try:
-          frame_queue.put(item, timeout=0.1)
+          video_queue.put(item, timeout=0.05)
+          return True
+        except queue.Full:
+          continue
+
+    def _put_audio(item) -> bool:
+      while True:
+        if stop_event.is_set() or producer_stop.is_set():
+          return False
+        try:
+          audio_queue.put(item, timeout=0.05)
           return True
         except queue.Full:
           continue
@@ -5178,23 +5845,36 @@ def _convert_single_video_core(
       v_frame_idx = 0
       skipped_v_pkts = 0
       skipped_a_pkts = 0
+      enc_reformatter = _make_video_reformatter()
+      prev_reformatter = _make_video_reformatter() if allow_preview else None
+      _prev_fmt = "bgr0" if sys.platform == "win32" else "rgb24"
       try:
+        emitted_any_v = False
         with av.open(str(video_path), mode="r") as in_c:
           in_vs = in_c.streams.video[0]
           try:
             in_vs.thread_type = "AUTO"
-          except Exception:
+          except (AttributeError, ValueError, RuntimeError):
             pass
+          # AAC 轉碼由獨立音訊背景執行緒自行開啟解封裝與解碼，避免音訊封包打斷視訊解碼與縮放管線
           in_as = (
               in_c.streams.audio[0]
-              if (eff_audio_mode != "mute" and in_c.streams.audio)
+              if (eff_audio_mode == "copy" and in_c.streams.audio)
               else None
           )
           demux_streams = [in_vs] + ([in_as] if in_as is not None else [])
           v_tb = in_vs.time_base or out_vtb
           a_tb = (in_as.time_base or Fraction(1, 48000)) if in_as is not None else None
+          cached_ftb_obj = None
+          cached_ftb_num = v_tb.numerator
+          cached_ftb_den = v_tb.denominator
           origin_sec: float | None = None
-          origin_frac: Fraction | None = None
+          origin_num = 0
+          origin_den = 1
+          prod_cfr_idx = 0
+          prep_graph = None
+          prep_graph_sig: tuple[int, int, str] | None = None
+          prep_graph_failed = False
           crop_graph = None
           crop_graph_sig: tuple[int, int, str] | None = None
           crop_graph_failed = False
@@ -5218,82 +5898,170 @@ def _convert_single_video_core(
                   return
                 v_frame_idx += 1
                 ftb = frm.time_base or v_tb
-                raw_pts_frac = (
-                    Fraction(frm.pts) * Fraction(ftb)
-                    if (frm.pts is not None and ftb is not None)
-                    else None
-                )
-                raw_sec = float(raw_pts_frac) if raw_pts_frac is not None else None
-                if origin_sec is None:
-                  if raw_pts_frac is not None and abs(raw_sec) > 0.5:
-                    origin_frac = raw_pts_frac
-                    origin_sec = raw_sec
+                if ftb is not cached_ftb_obj and ftb is not None:
+                  cached_ftb_obj = ftb
+                  cached_ftb_num = ftb.numerator
+                  cached_ftb_den = ftb.denominator
+                frm_pts = frm.pts
+                if frm_pts is not None and cached_ftb_den > 0:
+                  raw_sec = (frm_pts * cached_ftb_num) / cached_ftb_den
+                  if origin_sec is None:
+                    if abs(raw_sec) > 0.5:
+                      origin_sec = raw_sec
+                      origin_num = frm_pts * cached_ftb_num
+                      origin_den = cached_ftb_den
+                    else:
+                      origin_sec = 0.0
+                      origin_num = 0
+                      origin_den = 1
+                  rel_sec = raw_sec - origin_sec
+                  if rel_sec < 0.0:
+                    rel_sec = 0.0
+                  if preserve_source_pts:
+                    if origin_num == 0:
+                      if frm_pts <= 0:
+                        pts_ticks: int | None = 0
+                      else:
+                        t_num = frm_pts * cached_ftb_num * out_vtb_den
+                        t_den = cached_ftb_den * out_vtb_num
+                        pts_ticks = (t_num * 2 + t_den) // (t_den * 2)
+                    else:
+                      r_num = (
+                          frm_pts * cached_ftb_num * origin_den
+                          - origin_num * cached_ftb_den
+                      )
+                      if r_num <= 0:
+                        pts_ticks = 0
+                      else:
+                        t_num = r_num * out_vtb_den
+                        t_den = cached_ftb_den * origin_den * out_vtb_num
+                        pts_ticks = (t_num * 2 + t_den) // (t_den * 2)
                   else:
-                    origin_frac = Fraction(0)
-                    origin_sec = 0.0
-                rel_pts_frac = (
-                    max(Fraction(0), raw_pts_frac - (origin_frac or Fraction(0)))
-                    if raw_pts_frac is not None
-                    else None
-                )
-                rel_sec = float(rel_pts_frac) if rel_pts_frac is not None else None
+                    pts_ticks = None
+                else:
+                  rel_sec = None
+                  pts_ticks = None
 
-                work_frm = frm
-                cropped_raw_img = None
-                _prev_fmt = "bgr0" if sys.platform == "win32" else "rgb24"
-                if crop_box is not None:
-                  raw_fmt = getattr(frm, "format", None)
-                  raw_fmt_name = str(getattr(raw_fmt, "name", raw_fmt) or "")
-                  if (
-                      not crop_graph_failed
-                      and frm.width == src_w
-                      and frm.height == src_h
+                # CFR 降幀前置過濾：會被丟棄的影格直接跳過裁切、縮放與色域轉換
+                cfr_emit_count = 1
+                if not preserve_source_pts and rel_sec is not None:
+                  if rel_sec + cfr_half_step < prod_cfr_idx * cfr_step_sec:
+                    continue
+                  emitted_here = 0
+                  while (
+                      rel_sec + cfr_half_step >= prod_cfr_idx * cfr_step_sec
+                      and emitted_here < 120
                   ):
-                    cur_sig = (frm.width, frm.height, raw_fmt_name)
-                    try:
-                      if crop_graph is None or crop_graph_sig != cur_sig:
-                        crop_graph = _create_video_crop_graph(
-                            in_vs, frm, crop_box, clear_sar=omit_aspect_ratio
-                        )
-                        crop_graph_sig = cur_sig
-                      crop_graph.push(frm)
-                      work_frm = crop_graph.pull()
-                    except Exception:
-                      crop_graph = None
-                      crop_graph_failed = True
-                      work_frm, cropped_raw_img = _crop_video_frame_pyav(
-                          frm, crop_box
+                    prod_cfr_idx += 1
+                    emitted_here += 1
+                  cfr_emit_count = max(1, emitted_here)
+
+                raw_fmt = getattr(frm, "format", None)
+                raw_fmt_name = str(getattr(raw_fmt, "name", raw_fmt) or "")
+                need_crop_this = (
+                    crop_box is not None
+                    and frm.width == src_w
+                    and frm.height == src_h
+                )
+                need_scale_this = (
+                    need_resize
+                    or (
+                        (crop_box[2] if need_crop_this else frm.width) != width
+                    )
+                    or (
+                        (crop_box[3] if need_crop_this else frm.height) != height
+                    )
+                )
+                yuv_frame = None
+                work_frm = frm
+
+                # 優先走單趟多執行緒 FFmpeg 濾鏡圖（裁切 + Lanczos 縮放 + 格式轉換一次完成）
+                if (
+                    not prep_graph_failed
+                    and (need_crop_this or need_scale_this)
+                ):
+                  cur_sig = (frm.width, frm.height, raw_fmt_name)
+                  try:
+                    if prep_graph is None or prep_graph_sig != cur_sig:
+                      prep_graph = _create_video_preprocess_graph(
+                          in_vs,
+                          frm,
+                          crop_box if need_crop_this else None,
+                          width,
+                          height,
+                          target_pix_fmt,
+                          clear_sar=omit_aspect_ratio,
+                          worker_count=worker_count,
+                      )
+                      prep_graph_sig = cur_sig
+                    prep_graph.push(frm)
+                    yuv_frame = prep_graph.pull()
+                  except Exception:
+                    prep_graph = None
+                    prep_graph_failed = True
+                    yuv_frame = None
+
+                if yuv_frame is None:
+                  if crop_box is not None:
+                    if not crop_graph_failed and need_crop_this:
+                      cur_sig = (frm.width, frm.height, raw_fmt_name)
+                      try:
+                        if crop_graph is None or crop_graph_sig != cur_sig:
+                          crop_graph = _create_video_crop_graph(
+                              in_vs, frm, crop_box, clear_sar=omit_aspect_ratio
+                          )
+                          crop_graph_sig = cur_sig
+                        crop_graph.push(frm)
+                        work_frm = crop_graph.pull()
+                      except Exception:
+                        crop_graph = None
+                        crop_graph_failed = True
+                        work_frm, _ = _crop_video_frame_pyav(frm, crop_box)
+                    else:
+                      work_frm, _ = _crop_video_frame_pyav(frm, crop_box)
+
+                  frm_fmt = getattr(work_frm, "format", None)
+                  frm_fmt_name = getattr(frm_fmt, "name", frm_fmt)
+                  if (
+                      not need_resize
+                      and work_frm.width == width
+                      and work_frm.height == height
+                      and frm_fmt_name == target_pix_fmt
+                  ):
+                    yuv_frame = work_frm
+                  elif (
+                      need_resize
+                      or work_frm.width != width
+                      or work_frm.height != height
+                  ):
+                    if enc_reformatter is not None:
+                      yuv_frame = enc_reformatter.reformat(
+                          work_frm,
+                          width=width,
+                          height=height,
+                          format=target_pix_fmt,
+                          interpolation=SCALE_INTERPOLATION,
+                      )
+                    else:
+                      yuv_frame = work_frm.reformat(
+                          width=width,
+                          height=height,
+                          format=target_pix_fmt,
+                          interpolation=SCALE_INTERPOLATION,
                       )
                   else:
-                    work_frm, cropped_raw_img = _crop_video_frame_pyav(
-                        frm, crop_box
-                    )
-
-                frm_fmt = getattr(work_frm, "format", None)
-                frm_fmt_name = getattr(frm_fmt, "name", frm_fmt)
-                if (
-                    not need_resize
-                    and work_frm.width == width
-                    and work_frm.height == height
-                    and frm_fmt_name == target_pix_fmt
-                ):
-                  yuv_frame = work_frm
-                elif (
-                    need_resize
-                    or work_frm.width != width
-                    or work_frm.height != height
-                ):
-                  yuv_frame = work_frm.reformat(
-                      width=width,
-                      height=height,
-                      format=target_pix_fmt,
-                      interpolation=SCALE_INTERPOLATION,
-                  )
-                else:
-                  yuv_frame = work_frm.reformat(
-                      format=target_pix_fmt,
-                      interpolation=SCALE_INTERPOLATION,
-                  )
+                    # 無縮放純像素格式轉換（如 yuv420p -> nv12）免走 Lanczos 高階濾波
+                    if enc_reformatter is not None:
+                      yuv_frame = enc_reformatter.reformat(
+                          work_frm,
+                          format=target_pix_fmt,
+                          interpolation="FAST_BILINEAR",
+                      )
+                    else:
+                      yuv_frame = work_frm.reformat(
+                          format=target_pix_fmt,
+                          interpolation="FAST_BILINEAR",
+                      )
 
                 if omit_aspect_ratio:
                   _clear_aspect_ratio(yuv_frame)
@@ -5306,22 +6074,37 @@ def _convert_single_video_core(
                 ):
                   now_dec = time.monotonic()
                   if (
-                      v_frame_idx == 1
+                      not emitted_any_v
                       or (now_dec - last_prev_ts) >= min_preview_interval
                   ):
                     last_prev_ts = now_dec
                     try:
+                      prev_max = (
+                          get_preview_max_size()
+                          if get_preview_max_size is not None
+                          else PREVIEW_MAX_CACHE
+                      )
+                      if (
+                          not isinstance(prev_max, tuple)
+                          or len(prev_max) != 2
+                          or prev_max[0] <= 0
+                          or prev_max[1] <= 0
+                      ):
+                        prev_max = PREVIEW_MAX_CACHE
                       preview_img = _av_frame_to_raw_image(
-                          work_frm,
+                          yuv_frame,
                           target_fmt=_prev_fmt,
-                          max_size=PREVIEW_MAX_CACHE,
-                          interpolation="BILINEAR",
+                          max_size=prev_max,
+                          interpolation="FAST_BILINEAR",
+                          reformatter=prev_reformatter,
+                          preserve_stride=True,
                       )
                     except Exception:
                       preview_img = None
 
-                if not _put_item(
-                    ("vframe", v_frame_idx, yuv_frame, rel_pts_frac, preview_img)
+                emitted_any_v = True
+                if not _put_video(
+                    ("vframe", v_frame_idx, yuv_frame, pts_ticks, cfr_emit_count, preview_img)
                 ):
                   return
             elif in_as is not None and pkt.stream == in_as:
@@ -5332,17 +6115,18 @@ def _convert_single_video_core(
                 raw_dts = pkt.dts if pkt.dts is not None else pkt.pts
                 raw_pts = pkt.pts if pkt.pts is not None else raw_dts
                 if origin_sec is None and raw_dts is not None and ptb is not None:
-                  raw_a_frac = Fraction(raw_dts) * Fraction(ptb)
-                  raw_a_sec = float(raw_a_frac)
+                  raw_a_sec = (raw_dts * ptb.numerator) / ptb.denominator
                   if abs(raw_a_sec) > 0.5:
-                    origin_frac = raw_a_frac
                     origin_sec = raw_a_sec
+                    origin_num = raw_dts * ptb.numerator
+                    origin_den = ptb.denominator
                   else:
-                    origin_frac = Fraction(0)
                     origin_sec = 0.0
+                    origin_num = 0
+                    origin_den = 1
                 shift_ticks = (
-                    int(round((origin_sec or 0.0) / float(ptb)))
-                    if ptb
+                    int(round((origin_sec or 0.0) * ptb.denominator / ptb.numerator))
+                    if (ptb is not None and origin_sec)
                     else 0
                 )
                 adj_dts = raw_dts - shift_ticks if raw_dts is not None else None
@@ -5353,23 +6137,11 @@ def _convert_single_video_core(
                   adj_dts = 0
                 elif adj_dts is None and adj_pts is not None and adj_pts < 0:
                   adj_pts = 0
-                if not _put_item(
+                if not _put_audio(
                     ("apkt", bytes(pkt), adj_pts, adj_dts, pkt.duration, ptb)
                 ):
                   return
-              elif eff_audio_mode == "aac":
-                a_frames, a_corrupt = _decode_packet_safe(pkt)
-                if a_corrupt:
-                  if getattr(pkt, "size", 1) != 0:
-                    skipped_a_pkts += 1
-                  continue
-                for afrm in a_frames:
-                  if stop_event.is_set() or producer_stop.is_set():
-                    return
-                  if not _put_item(("aframe", afrm, None, None, None)):
-                    return
-
-        _put_item(("eof", skipped_v_pkts, skipped_a_pkts, None, None))
+        _put_video(("eof", skipped_v_pkts, skipped_a_pkts, None, 0, None))
       except Exception as exc:
         wrapped_exc = (
             exc
@@ -5378,11 +6150,11 @@ def _convert_single_video_core(
         )
         while not producer_stop.is_set():
           try:
-            frame_queue.put(("error", wrapped_exc, None, None, None), timeout=0.1)
+            video_queue.put(("error", wrapped_exc, None, None, 0, None), timeout=0.1)
             break
           except queue.Full:
             try:
-              frame_queue.get_nowait()
+              video_queue.get_nowait()
             except queue.Empty:
               pass
 
@@ -5395,9 +6167,9 @@ def _convert_single_video_core(
     skipped_v_total = 0
     skipped_a_total = 0
     try:
-      prefetched: list[tuple] = []
-      saw_first_vframe = False
-      while not saw_first_vframe:
+      first_v_item = None
+      prefetched_audio: list[tuple] = []
+      while first_v_item is None:
         if not resume_event.is_set():
           had_pause = True
           while not resume_event.is_set():
@@ -5408,8 +6180,13 @@ def _convert_single_video_core(
         if stop_event.is_set() or aborted:
           aborted = True
           break
+        while True:
+          try:
+            prefetched_audio.append(audio_queue.get_nowait())
+          except queue.Empty:
+            break
         try:
-          it = frame_queue.get(timeout=0.1)
+          it = video_queue.get(timeout=0.05)
         except queue.Empty:
           continue
         if it[0] == "error":
@@ -5418,16 +6195,15 @@ def _convert_single_video_core(
           skipped_v_total = int(it[1] or 0)
           skipped_a_total = int(it[2] or 0)
           break
-        prefetched.append(it)
         if it[0] == "vframe":
-          saw_first_vframe = True
+          first_v_item = it
 
-      if not aborted and not saw_first_vframe:
+      if not aborted and first_v_item is None:
         raise _SourceDecodeError(
             f"No decodable video frames found in {video_path.name}"
         )
 
-      if not aborted and saw_first_vframe:
+      if not aborted and first_v_item is not None:
         entered_encoder = True
         template_in = (
             av.open(str(video_path), mode="r")
@@ -5454,7 +6230,19 @@ def _convert_single_video_core(
 
             out_astream = None
             audio_resampler = None
-            if eff_audio_mode == "copy" and template_in is not None and template_in.streams.audio:
+            encoded_audio_queue: queue.Queue | None = None
+            audio_enc_stop = threading.Event()
+            audio_enc_thread: threading.Thread | None = None
+            audio_enc_done = True
+            audio_started = False
+            mux_init_lock = threading.Lock()
+            mux_header_written = False
+
+            if (
+                eff_audio_mode == "copy"
+                and template_in is not None
+                and template_in.streams.audio
+            ):
               out_astream = _add_remux_stream(
                   container, template_in.streams.audio[0]
               )
@@ -5463,9 +6251,23 @@ def _convert_single_video_core(
               out_astream, out_sr, out_lay = _create_aac_output_stream(
                   container, in_audio_sr, a_layout, audio_bitrate_kbps
               )
-              audio_resampler = av.AudioResampler(
-                  format="fltp", layout=out_lay, rate=out_sr
+              a_cc = getattr(out_astream, "codec_context", None)
+              if a_cc is not None:
+                try:
+                  if not getattr(a_cc, "is_open", False):
+                    a_cc.open()
+                except (AttributeError, ValueError, RuntimeError):
+                  pass
+              aac_frame_size = (
+                  int(getattr(a_cc, "frame_size", 0) or 0)
+                  if a_cc is not None
+                  else 0
               )
+              audio_resampler = _create_aac_audio_resampler(
+                  out_lay, out_sr, frame_size=(aac_frame_size or 1024)
+              )
+              encoded_audio_queue = queue.Queue(maxsize=512)
+              audio_enc_done = False
 
             encode_start_ts: float | None = None
             paused_total_sec = 0.0
@@ -5477,9 +6279,178 @@ def _convert_single_video_core(
             last_v_mux_dts: int | None = None
             last_a_mux_dts: int | None = None
             cfr_out_idx = 0
-            cfr_step_sec = 1.0 / max(1, fallback_fps)
-            pending_q = deque(prefetched)
+            cfr_tb = Fraction(1, max(1, fallback_fps))
+            pending_v = first_v_item
             mux_sar_cleared = False
+
+            def _mux_container_pkt(pkt):
+              nonlocal mux_header_written
+              if not mux_header_written:
+                with mux_init_lock:
+                  container.mux(pkt)
+                  mux_header_written = True
+              else:
+                container.mux(pkt)
+
+            def _mux_encoded_audio_pkt(apkt):
+              nonlocal last_a_mux_dts
+              if apkt.dts is not None:
+                if last_a_mux_dts is not None and apkt.dts <= last_a_mux_dts:
+                  apkt.dts = last_a_mux_dts + 1
+                  if apkt.pts is not None and apkt.pts < apkt.dts:
+                    apkt.pts = apkt.dts
+                last_a_mux_dts = apkt.dts
+              _mux_container_pkt(apkt)
+
+            def _audio_encoder_worker():
+              assert out_astream is not None
+              assert audio_resampler is not None
+              assert encoded_audio_queue is not None
+              worker_skipped_a = 0
+
+              def _put_enc_audio(aitem) -> bool:
+                while True:
+                  if stop_event.is_set() or audio_enc_stop.is_set():
+                    return False
+                  try:
+                    encoded_audio_queue.put(aitem, timeout=0.05)
+                    return True
+                  except queue.Full:
+                    continue
+
+              def _encode_audio_frame_safe(rfrm):
+                if not mux_header_written:
+                  with mux_init_lock:
+                    return out_astream.encode(rfrm)
+                return out_astream.encode(rfrm)
+
+              def _flush_audio_encoder_safe():
+                if not mux_header_written:
+                  with mux_init_lock:
+                    return out_astream.encode()
+                return out_astream.encode()
+
+              def _emit_resampled(rfrms) -> bool:
+                for rfrm in rfrms:
+                  if stop_event.is_set() or audio_enc_stop.is_set():
+                    return False
+                  rfrm.pts = None
+                  for apkt in _encode_audio_frame_safe(rfrm):
+                    if not _put_enc_audio(("aenc", apkt)):
+                      return False
+                return True
+
+              try:
+                with av.open(str(video_path), mode="r") as a_in:
+                  if a_in.streams.audio:
+                    a_in_stream = a_in.streams.audio[0]
+                    for apkt_in in a_in.demux(a_in_stream):
+                      while not resume_event.is_set():
+                        if stop_event.is_set() or audio_enc_stop.is_set():
+                          return
+                        time.sleep(0.05)
+                      if stop_event.is_set() or audio_enc_stop.is_set():
+                        return
+                      a_frames, a_corrupt = _decode_packet_safe(apkt_in)
+                      if a_corrupt:
+                        if getattr(apkt_in, "size", 1) != 0:
+                          worker_skipped_a += 1
+                        continue
+                      for afrm in a_frames:
+                        if stop_event.is_set() or audio_enc_stop.is_set():
+                          return
+                        if not _emit_resampled(
+                            _normalize_resampled_frames(
+                                audio_resampler.resample(afrm)
+                            )
+                        ):
+                          return
+
+                if stop_event.is_set() or audio_enc_stop.is_set():
+                  return
+                if not _emit_resampled(
+                    _normalize_resampled_frames(audio_resampler.resample(None))
+                ):
+                  return
+                for apkt in _flush_audio_encoder_safe():
+                  if not _put_enc_audio(("aenc", apkt)):
+                    return
+                _put_enc_audio(("aeof", worker_skipped_a))
+              except Exception as aexc:
+                while not audio_enc_stop.is_set() and not stop_event.is_set():
+                  try:
+                    encoded_audio_queue.put(("aerror", aexc), timeout=0.05)
+                    break
+                  except queue.Full:
+                    try:
+                      encoded_audio_queue.get_nowait()
+                    except queue.Empty:
+                      pass
+
+            def _process_copy_audio_item(aitem):
+              nonlocal last_a_mux_dts
+              if aitem[0] == "apkt" and out_astream is not None:
+                _, raw_bytes, a_pts, a_dts, a_dur, a_tb_pkt = aitem
+                npkt = av.Packet(raw_bytes)
+                npkt.stream = out_astream
+                if a_tb_pkt is not None:
+                  npkt.time_base = a_tb_pkt
+                if a_dts is not None:
+                  if last_a_mux_dts is not None and a_dts <= last_a_mux_dts:
+                    bump = (last_a_mux_dts + 1) - a_dts
+                    a_dts += bump
+                    if a_pts is not None:
+                      a_pts += bump
+                  last_a_mux_dts = a_dts
+                npkt.dts = a_dts
+                npkt.pts = a_pts if a_pts is not None else a_dts
+                if a_dur is not None and a_dur > 0:
+                  npkt.duration = a_dur
+                _mux_container_pkt(npkt)
+
+            def _start_audio_after_first_video():
+              nonlocal audio_started, audio_enc_thread
+              if audio_started:
+                return
+              audio_started = True
+              if encoded_audio_queue is not None:
+                prefetched_audio.clear()
+                audio_enc_thread = threading.Thread(
+                    target=_audio_encoder_worker,
+                    daemon=True,
+                )
+                audio_enc_thread.start()
+              else:
+                for aitem in prefetched_audio:
+                  _process_copy_audio_item(aitem)
+                prefetched_audio.clear()
+
+            def _drain_audio_queue():
+              nonlocal audio_enc_done, skipped_a_total
+              if not audio_started:
+                return
+              if encoded_audio_queue is not None:
+                while not stop_event.is_set():
+                  try:
+                    eitem = encoded_audio_queue.get_nowait()
+                  except queue.Empty:
+                    break
+                  ekind = eitem[0]
+                  if ekind == "aenc":
+                    _mux_encoded_audio_pkt(eitem[1])
+                  elif ekind == "aeof":
+                    skipped_a_total += int(eitem[1] or 0)
+                    audio_enc_done = True
+                  elif ekind == "aerror":
+                    audio_enc_done = True
+                    raise eitem[1]
+              else:
+                while not stop_event.is_set():
+                  try:
+                    aitem = audio_queue.get_nowait()
+                  except queue.Empty:
+                    break
+                  _process_copy_audio_item(aitem)
 
             def _mux_video_packets(pkts):
               nonlocal last_v_mux_dts, mux_sar_cleared
@@ -5502,228 +6473,195 @@ def _convert_single_video_core(
                       if pkt.pts is not None and pkt.pts < pkt.dts:
                         pkt.pts = pkt.dts
                     last_v_mux_dts = pkt.dts
-                container.mux(pkt)
+                _mux_container_pkt(pkt)
 
-            while True:
-              if pending_q:
-                item = pending_q.popleft()
-              else:
-                if not resume_event.is_set():
-                  had_pause = True
-                  pause_started = time.monotonic()
-                  while not resume_event.is_set():
-                    if stop_event.is_set():
-                      aborted = True
-                      break
-                    time.sleep(0.05)
-                  if encode_start_ts is not None:
-                    paused_total_sec += time.monotonic() - pause_started
-                if stop_event.is_set():
-                  aborted = True
-                  break
-                try:
-                  item = frame_queue.get(timeout=0.1)
-                except queue.Empty:
-                  continue
-
-              kind = item[0]
-              if kind == "eof":
-                skipped_v_total = int(item[1] or 0)
-                skipped_a_total = int(item[2] or 0)
-                break
-              if kind == "error":
-                raise item[1]
-
-              if kind == "apkt":
-                if out_astream is not None:
-                  _, raw_bytes, a_pts, a_dts, a_dur, a_tb_pkt = item
-                  npkt = av.Packet(raw_bytes)
-                  npkt.stream = out_astream
-                  if a_tb_pkt is not None:
-                    npkt.time_base = a_tb_pkt
-                  if a_dts is not None:
-                    if last_a_mux_dts is not None and a_dts <= last_a_mux_dts:
-                      bump = (last_a_mux_dts + 1) - a_dts
-                      a_dts += bump
-                      if a_pts is not None:
-                        a_pts += bump
-                    last_a_mux_dts = a_dts
-                  npkt.dts = a_dts
-                  npkt.pts = a_pts if a_pts is not None else a_dts
-                  if a_dur is not None and a_dur > 0:
-                    npkt.duration = a_dur
-                  container.mux(npkt)
-                continue
-
-              if kind == "aframe":
-                if out_astream is not None and audio_resampler is not None:
-                  afrm = item[1]
-                  for rfrm in _normalize_resampled_frames(
-                      audio_resampler.resample(afrm)
-                  ):
-                    rfrm.pts = None
-                    for apkt in out_astream.encode(rfrm):
-                      if apkt.dts is not None:
-                        if last_a_mux_dts is not None and apkt.dts <= last_a_mux_dts:
-                          apkt.dts = last_a_mux_dts + 1
-                          if apkt.pts is not None and apkt.pts < apkt.dts:
-                            apkt.pts = apkt.dts
-                        last_a_mux_dts = apkt.dts
-                      container.mux(apkt)
-                continue
-
-              # kind == "vframe"
-              _, frame_idx, yuv_frame, rel_pts_frac, preview_img = item
-              rel_sec = float(rel_pts_frac) if rel_pts_frac is not None else None
-              if preserve_source_pts:
-                if rel_pts_frac is not None:
-                  pts_ticks = int(round(rel_pts_frac / out_vtb))
+            try:
+              while True:
+                if audio_started:
+                  _drain_audio_queue()
+                if pending_v is not None:
+                  item = pending_v
+                  pending_v = None
                 else:
-                  pts_ticks = (
-                      0
-                      if last_v_pts is None
-                      else (last_v_pts + default_v_dur)
-                  )
-                if last_v_pts is not None and pts_ticks <= last_v_pts:
-                  pts_ticks = last_v_pts + 1
-                last_v_pts = pts_ticks
-                yuv_frame.pts = pts_ticks
-                yuv_frame.time_base = out_vtb
-                _mux_video_packets(v_stream.encode(yuv_frame))
-              else:
-                # 目標 CFR 模式：依來源時間軸抽幀或補幀，保持影片總長與音畫同步
-                if rel_sec is None:
-                  yuv_frame.pts = cfr_out_idx
-                  yuv_frame.time_base = Fraction(1, max(1, fallback_fps))
-                  cfr_out_idx += 1
+                  if not resume_event.is_set():
+                    had_pause = True
+                    pause_started = time.monotonic()
+                    while not resume_event.is_set():
+                      if stop_event.is_set():
+                        aborted = True
+                        break
+                      time.sleep(0.05)
+                    if encode_start_ts is not None:
+                      paused_total_sec += time.monotonic() - pause_started
+                  if stop_event.is_set():
+                    aborted = True
+                    break
+                  try:
+                    item = video_queue.get(timeout=0.02)
+                  except queue.Empty:
+                    continue
+
+                kind = item[0]
+                if kind == "eof":
+                  skipped_v_total = int(item[1] or 0)
+                  skipped_a_total += int(item[2] or 0)
+                  _drain_audio_queue()
+                  break
+                if kind == "error":
+                  raise item[1]
+
+                # kind == "vframe"
+                _, frame_idx, yuv_frame, pts_ticks, cfr_emit_count, preview_img = item
+                if preserve_source_pts:
+                  if pts_ticks is None:
+                    pts_ticks = (
+                        0
+                        if last_v_pts is None
+                        else (last_v_pts + default_v_dur)
+                    )
+                  if last_v_pts is not None and pts_ticks <= last_v_pts:
+                    pts_ticks = last_v_pts + 1
+                  last_v_pts = pts_ticks
+                  yuv_frame.pts = pts_ticks
+                  yuv_frame.time_base = out_vtb
                   _mux_video_packets(v_stream.encode(yuv_frame))
                 else:
-                  next_slot_sec = cfr_out_idx * cfr_step_sec
-                  if rel_sec + (cfr_step_sec * 0.5) < next_slot_sec:
-                    pass  # 略過多餘影格（例如 60fps -> 30fps）
-                  else:
-                    emitted_here = 0
-                    while (
-                        rel_sec + (cfr_step_sec * 0.5)
-                        >= cfr_out_idx * cfr_step_sec
-                        and emitted_here < 120
-                    ):
-                      yuv_frame.pts = cfr_out_idx
-                      yuv_frame.time_base = Fraction(1, max(1, fallback_fps))
-                      cfr_out_idx += 1
-                      emitted_here += 1
-                      _mux_video_packets(v_stream.encode(yuv_frame))
+                  # 目標 CFR 模式：依解碼端預先算好的槽位數輸出影格
+                  for _ in range(max(1, cfr_emit_count)):
+                    yuv_frame.pts = cfr_out_idx
+                    yuv_frame.time_base = cfr_tb
+                    cfr_out_idx += 1
+                    _mux_video_packets(v_stream.encode(yuv_frame))
 
-              now = time.monotonic()
-              encoded_frame_count = frame_idx
-              t_last_frame = now
-              if frame_idx == 1:
-                if custom_ffmpeg_args and custom_ffmpeg_args.strip():
-                  _check_unconsumed_encoder_options(
-                      v_stream, codec_name, lang, on_log
-                  )
-                t_first_frame = now
-                encode_start_ts = now
-                fps_samples.append((0.0, 1))
-                fps_update = None
-              else:
-                if encode_start_ts is None:
+                # 確保視訊編碼器於首幀完成開啟並產生參數後，才啟動背景音訊執行緒或封裝預讀音訊，避免搶開標頭競態
+                if not audio_started:
+                  _start_audio_after_first_video()
+
+                now = time.monotonic()
+                encoded_frame_count = frame_idx
+                t_last_frame = now
+                if t_first_frame is None:
+                  if custom_ffmpeg_args and custom_ffmpeg_args.strip():
+                    _check_unconsumed_encoder_options(
+                        v_stream, codec_name, lang, on_log
+                    )
+                  t_first_frame = now
                   encode_start_ts = now
                   fps_samples.append((0.0, frame_idx))
-                active_elapsed = max(
-                    0.0, (now - encode_start_ts) - paused_total_sec
-                )
-                fps_samples.append((active_elapsed, frame_idx))
-                while (
-                    len(fps_samples) > 2
-                    and (active_elapsed - fps_samples[1][0]) >= 1.0
-                ):
-                  fps_samples.popleft()
-                fps_update = None
+                  fps_update = None
+                else:
+                  if encode_start_ts is None:
+                    encode_start_ts = now
+                    fps_samples.append((0.0, frame_idx))
+                  active_elapsed = max(
+                      0.0, (now - encode_start_ts) - paused_total_sec
+                  )
+                  fps_samples.append((active_elapsed, frame_idx))
+                  while (
+                      len(fps_samples) > 2
+                      and (active_elapsed - fps_samples[1][0]) >= 1.0
+                  ):
+                    fps_samples.popleft()
+                  fps_update = None
+                  if (
+                      frame_idx == 2
+                      or frame_idx >= est_frames
+                      or (now - last_fps_push_ts) >= fps_push_interval
+                  ):
+                    win_dt = active_elapsed - fps_samples[0][0]
+                    win_df = frame_idx - fps_samples[0][1]
+                    if win_dt >= 0.001 and win_df > 0:
+                      last_fps_push_ts = now
+                      fps_update = win_df / win_dt
+
+                denom = max(est_frames, frame_idx + 1)
+                pct_val = min(99.0, max(1.0, frame_idx * 100.0 / max(1, denom)))
+                pct_int = min(99, max(1, int(pct_val)))
+                pct_update: float | None = None
+                if pct_int != last_pct_int or (pct_val - last_pct_float) >= 0.5:
+                  last_pct_int = pct_int
+                  last_pct_float = pct_val
+                  pct_update = pct_val
+
+                if pct_update is not None or fps_update is not None:
+                  on_progress(
+                      pct_update,
+                      fps_update,
+                      min(actual_item_work, float(frame_idx) * frame_pixels),
+                  )
+
                 if (
-                    frame_idx == 2
-                    or frame_idx >= est_frames
-                    or (now - last_fps_push_ts) >= fps_push_interval
+                    allow_preview
+                    and session_id is not None
+                    and is_preview_enabled is not None
+                    and is_preview_enabled()
+                    and on_push_preview is not None
+                    and preview_img is not None
                 ):
-                  win_dt = active_elapsed - fps_samples[0][0]
-                  win_df = frame_idx - fps_samples[0][1]
-                  if win_dt >= 0.001 and win_df > 0:
-                    last_fps_push_ts = now
-                    fps_update = win_df / win_dt
-
-              denom = max(est_frames, frame_idx + 1)
-              pct_val = min(99.0, max(1.0, frame_idx * 100.0 / max(1, denom)))
-              pct_int = min(99, max(1, int(pct_val)))
-              pct_update: float | None = None
-              if pct_int != last_pct_int or (pct_val - last_pct_float) >= 0.5:
-                last_pct_int = pct_int
-                last_pct_float = pct_val
-                pct_update = pct_val
-
-              if pct_update is not None or fps_update is not None:
-                on_progress(
-                    pct_update,
-                    fps_update,
-                    min(actual_item_work, float(frame_idx) * frame_pixels),
-                )
-
-              if (
-                  allow_preview
-                  and session_id is not None
-                  and is_preview_enabled is not None
-                  and is_preview_enabled()
-                  and on_push_preview is not None
-                  and preview_img is not None
-              ):
-                on_push_preview(
-                    preview_img,
-                    frame_idx,
-                    max(est_frames, frame_idx),
-                    session_id,
-                    (width, height),
-                )
-
-            if not aborted:
-              _mux_video_packets(v_stream.encode())
-              if out_astream is not None and audio_resampler is not None:
-                for rfrm in _normalize_resampled_frames(
-                    audio_resampler.resample(None)
-                ):
-                  rfrm.pts = None
-                  for apkt in out_astream.encode(rfrm):
-                    if apkt.dts is not None:
-                      if last_a_mux_dts is not None and apkt.dts <= last_a_mux_dts:
-                        apkt.dts = last_a_mux_dts + 1
-                        if apkt.pts is not None and apkt.pts < apkt.dts:
-                          apkt.pts = apkt.dts
-                      last_a_mux_dts = apkt.dts
-                    container.mux(apkt)
-                for apkt in out_astream.encode():
-                  if apkt.dts is not None:
-                    if last_a_mux_dts is not None and apkt.dts <= last_a_mux_dts:
-                      apkt.dts = last_a_mux_dts + 1
-                      if apkt.pts is not None and apkt.pts < apkt.dts:
-                        apkt.pts = apkt.dts
-                    last_a_mux_dts = apkt.dts
-                  container.mux(apkt)
-              if skipped_v_total > 0 or skipped_a_total > 0:
-                skip_parts: list[str] = []
-                if skipped_v_total > 0:
-                  skip_parts.append(
-                      tr(lang, "corrupt_pkt_video", count=skipped_v_total)
+                  on_push_preview(
+                      preview_img,
+                      frame_idx,
+                      max(est_frames, frame_idx),
+                      session_id,
+                      (width, height),
                   )
-                if skipped_a_total > 0:
-                  skip_parts.append(
-                      tr(lang, "corrupt_pkt_audio", count=skipped_a_total)
-                  )
-                on_log(
-                    tr(
-                        lang,
-                        "log_skipped_corrupt_packets",
-                        detail=", ".join(skip_parts),
+
+              if not aborted:
+                if not audio_started:
+                  _start_audio_after_first_video()
+                _drain_audio_queue()
+                _mux_video_packets(v_stream.encode())
+                if encoded_audio_queue is not None:
+                  while not audio_enc_done and not stop_event.is_set():
+                    try:
+                      eitem = encoded_audio_queue.get(timeout=0.05)
+                    except queue.Empty:
+                      if (
+                          audio_enc_thread is not None
+                          and not audio_enc_thread.is_alive()
+                      ):
+                        _drain_audio_queue()
+                        break
+                      continue
+                    ekind = eitem[0]
+                    if ekind == "aenc":
+                      _mux_encoded_audio_pkt(eitem[1])
+                    elif ekind == "aeof":
+                      skipped_a_total += int(eitem[1] or 0)
+                      audio_enc_done = True
+                    elif ekind == "aerror":
+                      audio_enc_done = True
+                      raise eitem[1]
+                else:
+                  _drain_audio_queue()
+                if skipped_v_total > 0 or skipped_a_total > 0:
+                  skip_parts: list[str] = []
+                  if skipped_v_total > 0:
+                    skip_parts.append(
+                        tr(lang, "corrupt_pkt_video", count=skipped_v_total)
                     )
-                )
-              on_progress(100.0, None, actual_item_work)
+                  if skipped_a_total > 0:
+                    skip_parts.append(
+                        tr(lang, "corrupt_pkt_audio", count=skipped_a_total)
+                    )
+                  on_log(
+                      tr(
+                          lang,
+                          "log_skipped_corrupt_packets",
+                          detail=", ".join(skip_parts),
+                      )
+                  )
+                on_progress(100.0, None, actual_item_work)
+            finally:
+              audio_enc_stop.set()
+              if encoded_audio_queue is not None:
+                while True:
+                  try:
+                    encoded_audio_queue.get_nowait()
+                  except queue.Empty:
+                    break
+              if audio_enc_thread is not None:
+                audio_enc_thread.join(timeout=5.0)
         finally:
           if template_in is not None:
             try:
@@ -5732,11 +6670,12 @@ def _convert_single_video_core(
               pass
     finally:
       producer_stop.set()
-      while True:
-        try:
-          frame_queue.get_nowait()
-        except queue.Empty:
-          break
+      for _q in (video_queue, audio_queue):
+        while True:
+          try:
+            _q.get_nowait()
+          except queue.Empty:
+            break
       decode_thread.join(timeout=5.0)
   except Exception as exc:
     temp_mp4.unlink(missing_ok=True)
@@ -5783,6 +6722,7 @@ def _convert_single_video_core(
           show_internal_params=show_internal_params,
           _precomputed_crop=crop_box,
           on_metrics=on_metrics,
+          get_preview_max_size=get_preview_max_size,
       )
     raise
   finally:
@@ -5990,10 +6930,20 @@ def _probe_image_with_pyav(
   return width, height, durations
 
 
-def inspect_webp_alpha_needed(webp_path: Path) -> bool:
-  """快速掃描 WebP RIFF 與 ANMF 子區塊，僅在數學上能保證全影格 100% 不透明時回傳 False（免做透明合成）"""
+def parse_webp_riff_info_and_alpha(
+    webp_path: Path,
+    file_size: int | None = None,
+) -> tuple[int | None, int | None, list[int], bool, bool]:
+  """單次掃描 WebP RIFF 與 ANMF 區塊，同步取得 (width, height, 幀延遲清單, parsed_riff, may_have_alpha)"""
+  width: int | None = None
+  height: int | None = None
+  frame_durations: list[int] = []
+  parsed_riff = False
+  may_have_alpha = True
+
   try:
-    file_size = webp_path.stat().st_size
+    if file_size is None:
+      file_size = webp_path.stat().st_size
     with open(webp_path, "rb") as f:
       header = f.read(12)
       if (
@@ -6001,12 +6951,17 @@ def inspect_webp_alpha_needed(webp_path: Path) -> bool:
           or header[:4] != b"RIFF"
           or header[8:12] != b"WEBP"
       ):
-        return True
+        return None, None, [], False, True
 
+      parsed_riff = True
       canvas_w: int | None = None
       canvas_h: int | None = None
       is_anim = False
       saw_vp8x = False
+      has_alpha_flag = False
+      alpha_undetermined = False
+      alpha_needed = False
+      static_vp8_opaque = False
       anmf_count = 0
       canvas_opaque = False
 
@@ -6019,80 +6974,113 @@ def inspect_webp_alpha_needed(webp_path: Path) -> bool:
         data_start = f.tell()
         next_pos = data_start + chunk_size + (chunk_size & 1)
         if next_pos < data_start or next_pos > file_size:
-          return True
+          alpha_undetermined = True
+          break
 
-        if fourcc == b"VP8 ":
-          # 單純靜態有損 VP8（無 VP8X／無 ALPH），保證 100% 不透明
-          if not saw_vp8x:
-            return False
-        elif fourcc == b"VP8L":
-          return True
-        elif fourcc == b"VP8X" and chunk_size >= 10:
+        if fourcc == b"VP8X" and chunk_size >= 10:
           payload = f.read(10)
-          if len(payload) < 10:
-            return True
-          saw_vp8x = True
-          flags = payload[0]
-          is_anim = bool(flags & 0x02)
-          has_alpha_flag = bool(flags & 0x10)
-          canvas_w = int.from_bytes(payload[4:7], "little") + 1
-          canvas_h = int.from_bytes(payload[7:10], "little") + 1
-          if not is_anim:
-            return has_alpha_flag
-        elif fourcc == b"ANMF" and chunk_size >= 24:
+          if len(payload) == 10:
+            saw_vp8x = True
+            flags = payload[0]
+            is_anim = bool(flags & 0x02)
+            has_alpha_flag = bool(flags & 0x10)
+            canvas_w = int.from_bytes(payload[4:7], "little") + 1
+            canvas_h = int.from_bytes(payload[7:10], "little") + 1
+            width = canvas_w
+            height = canvas_h
+          else:
+            alpha_undetermined = True
+        elif fourcc == b"VP8 " and chunk_size >= 10:
+          payload = f.read(10)
+          if width is None and len(payload) == 10 and payload[3:6] == b"\x9d\x01\x2a":
+            width = struct.unpack_from("<H", payload, 6)[0] & 0x3FFF
+            height = struct.unpack_from("<H", payload, 8)[0] & 0x3FFF
+          if not saw_vp8x:
+            static_vp8_opaque = True
+        elif fourcc == b"VP8L" and chunk_size >= 5:
+          payload = f.read(5)
+          if width is None and len(payload) == 5 and payload[0] == 0x2F:
+            bits = struct.unpack_from("<I", payload, 1)[0]
+            width = (bits & 0x3FFF) + 1
+            height = ((bits >> 14) & 0x3FFF) + 1
+          alpha_needed = True
+        elif fourcc == b"ANMF" and chunk_size >= 16:
           anmf_hdr = f.read(16)
-          if len(anmf_hdr) < 16:
-            return True
-          fx = int.from_bytes(anmf_hdr[0:3], "little") * 2
-          fy = int.from_bytes(anmf_hdr[3:6], "little") * 2
-          fw = int.from_bytes(anmf_hdr[6:9], "little") + 1
-          fh = int.from_bytes(anmf_hdr[9:12], "little") + 1
-          disposal = anmf_hdr[15] & 0x01
-          covers_full = (
-              canvas_w is not None
-              and canvas_h is not None
-              and fx == 0
-              and fy == 0
-              and fw >= canvas_w
-              and fh >= canvas_h
-          )
-
-          # 掃描 ANMF 內部子區塊：若含 ALPH 或 VP8L，或未找到 VP8，保守視為可能有透明像素
-          sub_end = data_start + chunk_size
-          saw_vp8 = False
-          while f.tell() + 8 <= sub_end:
-            sub_hdr = f.read(8)
-            if len(sub_hdr) < 8:
-              return True
-            sub_fcc = sub_hdr[:4]
-            sub_sz = struct.unpack("<I", sub_hdr[4:8])[0]
-            sub_next = f.tell() + sub_sz + (sub_sz & 1)
-            if sub_next < f.tell() or sub_next > sub_end + 1:
-              return True
-            if sub_fcc in (b"ALPH", b"VP8L"):
-              return True
-            if sub_fcc == b"VP8 ":
-              saw_vp8 = True
-            f.seek(min(sub_next, sub_end))
-          if not saw_vp8:
-            return True
-
-          # 畫面合成追蹤：畫布尚未全不透明時必須覆蓋全畫面；若 disposal=1 清除背景則下一幀前重置
-          if not canvas_opaque and not covers_full:
-            return True
-          if covers_full:
-            canvas_opaque = True
-          if disposal == 1:
-            canvas_opaque = False
-          anmf_count += 1
+          if len(anmf_hdr) == 16:
+            dur = int.from_bytes(anmf_hdr[12:15], "little")
+            frame_durations.append(dur)
+            fx = int.from_bytes(anmf_hdr[0:3], "little") * 2
+            fy = int.from_bytes(anmf_hdr[3:6], "little") * 2
+            fw = int.from_bytes(anmf_hdr[6:9], "little") + 1
+            fh = int.from_bytes(anmf_hdr[9:12], "little") + 1
+            if width is None:
+              width = fw
+              height = fh
+            if not alpha_needed and not alpha_undetermined:
+              if chunk_size < 24:
+                alpha_needed = True
+              else:
+                disposal = anmf_hdr[15] & 0x01
+                covers_full = (
+                    canvas_w is not None
+                    and canvas_h is not None
+                    and fx == 0
+                    and fy == 0
+                    and fw >= canvas_w
+                    and fh >= canvas_h
+                )
+                sub_end = data_start + chunk_size
+                saw_vp8 = False
+                while f.tell() + 8 <= sub_end:
+                  sub_hdr = f.read(8)
+                  if len(sub_hdr) < 8:
+                    alpha_needed = True
+                    break
+                  sub_fcc = sub_hdr[:4]
+                  sub_sz = struct.unpack("<I", sub_hdr[4:8])[0]
+                  sub_next = f.tell() + sub_sz + (sub_sz & 1)
+                  if sub_next < f.tell() or sub_next > sub_end + 1:
+                    alpha_needed = True
+                    break
+                  if sub_fcc in (b"ALPH", b"VP8L"):
+                    alpha_needed = True
+                    break
+                  if sub_fcc == b"VP8 ":
+                    saw_vp8 = True
+                  f.seek(min(sub_next, sub_end))
+                if not saw_vp8 or (not canvas_opaque and not covers_full):
+                  alpha_needed = True
+                else:
+                  if covers_full:
+                    canvas_opaque = True
+                  if disposal == 1:
+                    canvas_opaque = False
+            anmf_count += 1
+          else:
+            alpha_undetermined = True
 
         f.seek(next_pos)
 
-      if is_anim and anmf_count > 0:
-        return False
-      return True
+      if alpha_undetermined or alpha_needed:
+        may_have_alpha = True
+      elif saw_vp8x and not is_anim:
+        may_have_alpha = has_alpha_flag
+      elif static_vp8_opaque and not saw_vp8x:
+        may_have_alpha = False
+      elif is_anim and anmf_count > 0:
+        may_have_alpha = False
+      else:
+        may_have_alpha = True
   except Exception:
-    return True
+    parsed_riff = False
+    may_have_alpha = True
+
+  return width, height, frame_durations, parsed_riff, may_have_alpha
+
+
+def inspect_webp_alpha_needed(webp_path: Path) -> bool:
+  """快速掃描 WebP RIFF 與 ANMF 子區塊，僅在數學上能保證全影格 100% 不透明時回傳 False（免做透明合成）"""
+  return parse_webp_riff_info_and_alpha(webp_path)[4]
 
 
 def _write_rgba_to_av_frame(
@@ -6124,37 +7112,61 @@ def _create_alpha_black_filter_graph(
     in_vs,
     src_frame,
     crop_box: tuple[int, int, int, int] | None = None,
+    dst_size: tuple[int, int] | None = None,
+    target_pix_fmt: str | None = None,
+    clear_sar: bool = False,
+    worker_count: int = 1,
 ):
-  """建立 FFmpeg 原生 C 層純黑底合成濾鏡圖（format=gbrap -> premultiply=inplace=1，可選串接奇數 1px crop）"""
+  """建立 FFmpeg 原生 C 層純黑底合成濾鏡圖（可選一併串接裁切、多執行緒 Lanczos 縮放、去 SAR 與像素格式轉換）"""
   graph = av.filter.Graph()
   try:
-    buf = graph.add_buffer(template=in_vs)
+    graph.threads = _compute_filter_threads(worker_count)
   except Exception:
-    fmt = getattr(src_frame, "format", None)
-    fmt_name = getattr(fmt, "name", str(fmt or "argb"))
-    tb = (
-        getattr(src_frame, "time_base", None)
-        or getattr(in_vs, "time_base", None)
-        or Fraction(1, 1000)
-    )
-    buf = graph.add_buffer(
-        width=src_frame.width,
-        height=src_frame.height,
-        format=fmt_name,
-        time_base=tb,
-    )
+    pass
+  fmt = getattr(src_frame, "format", None)
+  fmt_name = str(getattr(fmt, "name", fmt or "argb"))
+  tb = (
+      getattr(src_frame, "time_base", None)
+      or getattr(in_vs, "time_base", None)
+      or Fraction(1, 1000)
+  )
+  buf = graph.add_buffer(
+      width=int(src_frame.width),
+      height=int(src_frame.height),
+      format=fmt_name,
+      time_base=tb,
+  )
   cur = buf
+  cur_w = int(src_frame.width)
+  cur_h = int(src_frame.height)
   if crop_box is not None:
     cx, cy, cw, ch = crop_box
     crop_f = graph.add("crop", f"{cw}:{ch}:{cx}:{cy}")
     cur.link_to(crop_f)
     cur = crop_f
+    cur_w, cur_h = int(cw), int(ch)
   fmt_f = graph.add("format", "gbrap")
   premul_f = graph.add("premultiply", "inplace=1")
-  sink = graph.add("buffersink")
   cur.link_to(fmt_f)
   fmt_f.link_to(premul_f)
-  premul_f.link_to(sink)
+  cur = premul_f
+  if dst_size is not None and (cur_w != dst_size[0] or cur_h != dst_size[1]):
+    scale_f = graph.add(
+        "scale",
+        f"{dst_size[0]}:{dst_size[1]}:flags={SCALE_INTERPOLATION.lower()}",
+    )
+    cur.link_to(scale_f)
+    cur = scale_f
+  if clear_sar:
+    sar_f = graph.add("setsar", "0")
+    cur.link_to(sar_f)
+    cur = sar_f
+  if target_pix_fmt:
+    out_fmt_f = graph.add("format", target_pix_fmt)
+    cur.link_to(out_fmt_f)
+    cur = out_fmt_f
+  sink = graph.add("buffersink")
+  cur.link_to(sink)
   graph.configure()
   return graph
 
@@ -6260,6 +7272,7 @@ def _convert_single_webp_core(
     auto_crop: bool = False,
     show_internal_params: bool = DEFAULT_SHOW_INTERNAL_PARAMS,
     on_metrics=None,
+    get_preview_max_size=None,
 ) -> bool:
   """單檔轉檔核心（支援 WebP/GIF/APNG 與 MP4/WebM，同時供單檔執行緒與多檔子行程共用）"""
   if is_video_media_path(webp_path):
@@ -6295,6 +7308,7 @@ def _convert_single_webp_core(
         auto_crop=auto_crop,
         show_internal_params=show_internal_params,
         on_metrics=on_metrics,
+        get_preview_max_size=get_preview_max_size,
     )
   t_task_start = time.monotonic()
   had_pause = False
@@ -6310,16 +7324,16 @@ def _convert_single_webp_core(
   pyav_img_in = None
   try:
     img_ext = webp_path.suffix.lower()
-    is_webp_ext = img_ext == ".webp"
-    img_may_have_alpha = (
-        inspect_webp_alpha_needed(webp_path) if is_webp_ext else True
-    )
     if img_ext == ".gif":
+      img_may_have_alpha = True
       hdr_w, hdr_h, hdr_durs, parsed_hdr = parse_gif_info(webp_path)
     elif img_ext in (".apng", ".png"):
+      img_may_have_alpha = True
       hdr_w, hdr_h, hdr_durs, parsed_hdr = parse_apng_info(webp_path)
     else:
-      hdr_w, hdr_h, hdr_durs, parsed_hdr = parse_webp_riff_info(webp_path)
+      hdr_w, hdr_h, hdr_durs, parsed_hdr, img_may_have_alpha = (
+          parse_webp_riff_info_and_alpha(webp_path)
+      )
 
     if not hdr_w or not hdr_h or (not parsed_hdr and not cached_durations):
       pb_w, pb_h, pb_durs = _probe_image_with_pyav(
@@ -6468,15 +7482,8 @@ def _convert_single_webp_core(
       def _decode_producer():
         nonlocal pyav_img_in
         last_prev_ts = 0.0
-        reformatter = None
-        try:
-          av_video = getattr(av, "video", None)
-          av_ref_mod = getattr(av_video, "reformatter", None)
-          ref_cls = getattr(av_ref_mod, "VideoReformatter", None)
-          if ref_cls is not None:
-            reformatter = ref_cls()
-        except Exception:
-          reformatter = None
+        reformatter = _make_video_reformatter()
+        prev_reformatter = _make_video_reformatter() if allow_preview else None
 
         def _wait_if_paused() -> bool:
           while not resume_event.is_set():
@@ -6495,7 +7502,6 @@ def _convert_single_webp_core(
             now_dec = time.monotonic()
             if (
                 frame_idx == 1
-                or frame_idx == total_frames
                 or (now_dec - last_prev_ts) >= min_preview_interval
             ):
               last_prev_ts = now_dec
@@ -6534,11 +7540,11 @@ def _convert_single_webp_core(
             return reformatter.reformat(
                 av_frame,
                 format=target_pix_fmt,
-                interpolation=SCALE_INTERPOLATION,
+                interpolation="FAST_BILINEAR",
             )
           return av_frame.reformat(
               format=target_pix_fmt,
-              interpolation=SCALE_INTERPOLATION,
+              interpolation="FAST_BILINEAR",
           )
 
         try:
@@ -6555,6 +7561,9 @@ def _convert_single_webp_core(
               alpha_graph = None
               alpha_graph_sig = None
               alpha_graph_failed = False
+              prep_graph = None
+              prep_graph_sig = None
+              prep_graph_failed = False
               crop_graph = None
               crop_graph_sig = None
               crop_graph_failed = False
@@ -6574,6 +7583,7 @@ def _convert_single_webp_core(
                     getattr(raw_fmt, "name", raw_fmt) or ""
                 ).lower()
                 work_frm = frm
+                yuv_frame = None
                 preview_raw_override = None
 
                 if img_may_have_alpha and _is_alpha_pix_fmt(raw_fmt_name):
@@ -6582,11 +7592,18 @@ def _convert_single_webp_core(
                     try:
                       if alpha_graph is None or alpha_graph_sig != cur_sig:
                         alpha_graph = _create_alpha_black_filter_graph(
-                            in_vs, frm, crop_box=odd_crop_box
+                            in_vs,
+                            frm,
+                            crop_box=odd_crop_box,
+                            dst_size=(width, height) if need_swscale_resize else None,
+                            target_pix_fmt=target_pix_fmt,
+                            clear_sar=omit_aspect_ratio,
+                            worker_count=worker_count,
                         )
                         alpha_graph_sig = cur_sig
                       alpha_graph.push(frm)
-                      work_frm = alpha_graph.pull()
+                      yuv_frame = alpha_graph.pull()
+                      work_frm = yuv_frame
                     except Exception:
                       alpha_graph = None
                       alpha_graph_failed = True
@@ -6609,46 +7626,100 @@ def _convert_single_webp_core(
                             preview_fmt=_prev_fmt,
                         )
                     )
-                elif need_odd_crop and odd_crop_box is not None and (
-                    frm.width != width or frm.height != height
-                ):
-                  if not crop_graph_failed:
+                else:
+                  need_odd_this = (
+                      need_odd_crop
+                      and odd_crop_box is not None
+                      and (frm.width != width or frm.height != height)
+                  )
+                  need_scale_this = need_swscale_resize and (
+                      frm.width != width or frm.height != height
+                  )
+                  if not prep_graph_failed and (need_odd_this or need_scale_this):
                     cur_sig = (frm.width, frm.height, raw_fmt_name)
                     try:
-                      if crop_graph is None or crop_graph_sig != cur_sig:
-                        crop_graph = _create_video_crop_graph(
-                            in_vs, frm, odd_crop_box
+                      if prep_graph is None or prep_graph_sig != cur_sig:
+                        prep_graph = _create_video_preprocess_graph(
+                            in_vs,
+                            frm,
+                            odd_crop_box if need_odd_this else None,
+                            width,
+                            height,
+                            target_pix_fmt,
+                            clear_sar=omit_aspect_ratio,
+                            worker_count=worker_count,
                         )
-                        crop_graph_sig = cur_sig
-                      crop_graph.push(frm)
-                      work_frm = crop_graph.pull()
+                        prep_graph_sig = cur_sig
+                      prep_graph.push(frm)
+                      yuv_frame = prep_graph.pull()
+                      work_frm = yuv_frame
                     except Exception:
-                      crop_graph = None
-                      crop_graph_failed = True
+                      prep_graph = None
+                      prep_graph_failed = True
+                      yuv_frame = None
+
+                  if yuv_frame is None and need_odd_this and odd_crop_box is not None:
+                    if not crop_graph_failed:
+                      cur_sig = (frm.width, frm.height, raw_fmt_name)
+                      try:
+                        if crop_graph is None or crop_graph_sig != cur_sig:
+                          crop_graph = _create_video_crop_graph(
+                              in_vs, frm, odd_crop_box
+                          )
+                          crop_graph_sig = cur_sig
+                        crop_graph.push(frm)
+                        work_frm = crop_graph.pull()
+                      except Exception:
+                        crop_graph = None
+                        crop_graph_failed = True
+                        work_frm, preview_raw_override = _crop_video_frame_pyav(
+                            frm,
+                            odd_crop_box,
+                            preview_fmt=(_prev_fmt if want_preview else None),
+                        )
+                    else:
                       work_frm, preview_raw_override = _crop_video_frame_pyav(
                           frm,
                           odd_crop_box,
                           preview_fmt=(_prev_fmt if want_preview else None),
                       )
-                  else:
-                    work_frm, preview_raw_override = _crop_video_frame_pyav(
-                        frm,
-                        odd_crop_box,
-                        preview_fmt=(_prev_fmt if want_preview else None),
-                    )
 
-                yuv_frame = _reformat_to_yuv(work_frm)
+                if yuv_frame is None:
+                  yuv_frame = _reformat_to_yuv(work_frm)
                 preview_img = None
                 if want_preview:
                   if preview_raw_override is not None:
                     preview_img = preview_raw_override
                   else:
                     try:
+                      prev_max = (
+                          get_preview_max_size()
+                          if get_preview_max_size is not None
+                          else PREVIEW_MAX_CACHE
+                      )
+                      if (
+                          not isinstance(prev_max, tuple)
+                          or len(prev_max) != 2
+                          or prev_max[0] <= 0
+                          or prev_max[1] <= 0
+                      ):
+                        prev_max = PREVIEW_MAX_CACHE
+                      prev_src = (
+                          yuv_frame
+                          if (
+                              (yuv_frame.width * yuv_frame.height)
+                              <= (work_frm.width * work_frm.height)
+                              or omit_aspect_ratio
+                          )
+                          else work_frm
+                      )
                       preview_img = _av_frame_to_raw_image(
-                          work_frm,
+                          prev_src,
                           target_fmt=_prev_fmt,
-                          max_size=PREVIEW_MAX_CACHE,
-                          interpolation="BILINEAR",
+                          max_size=prev_max,
+                          interpolation="FAST_BILINEAR",
+                          reformatter=prev_reformatter,
+                          preserve_stride=True,
                       )
                     except Exception:
                       preview_img = None
@@ -6950,6 +8021,7 @@ def _convert_single_webp_core(
           custom_ffmpeg_args=custom_ffmpeg_args,
           show_internal_params=show_internal_params,
           on_metrics=on_metrics,
+          get_preview_max_size=get_preview_max_size,
       )
     raise
   finally:
@@ -7028,6 +8100,7 @@ def _mp_conversion_worker_main(
         continue
 
       task = msg[1]
+      _set_current_process_power_throttling_win32(disable=True)
       try:
         completed = _convert_single_webp_core(
             webp_path=Path(task["webp_path"]),
@@ -7071,7 +8144,10 @@ def _mp_conversion_worker_main(
           conn.send(("result", False, str(exc)))
         except Exception:
           break
+      finally:
+        _set_current_process_power_throttling_win32(disable=False)
   finally:
+    _set_current_process_power_throttling_win32(disable=False)
     try:
       conn.close()
     except Exception:

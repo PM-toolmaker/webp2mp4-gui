@@ -6,6 +6,17 @@
 
 ## English
 
+### [v1.3.1] - 2026-12-28
+
+#### Added
+- Stop mode dialog during conversion, allowing users to choose between stopping immediately or stopping after currently active jobs finish.
+- Draggable `Stop` divider in the file queue that automatically skips over merge groups and updates scheduling and ETA in real time.
+
+#### Changed
+- Updated queue context menu, double-click actions, and multi-language labels for the `Stop` divider.
+
+---
+
 ### [v1.3] - 2026-12-22
 
 #### Added
@@ -36,6 +47,17 @@
 ---
 
 ## 正體中文
+
+### [v1.3.1] - 2026-12-28
+
+#### 新增
+- 轉檔中點擊中斷時提供選擇視窗，可選擇「立即中斷」或「目前轉檔後中斷」。
+- 待轉檔清單新增可上下拖拉的「中斷 (Stop)」分隔線，拖拉遇到合併群組時自動整組越過，並即時連動排程與剩餘時間估算。
+
+#### 變更
+- 補齊中斷分隔線的右鍵選單、雙擊操作與四語系介面提示文字。
+
+---
 
 ### [v1.3] - 2026-12-22
 

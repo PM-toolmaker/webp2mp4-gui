@@ -1,4 +1,4 @@
-"""WebP2MP4 PySide6 桌面介面層（共用 webp2mp4_core.py 純邏輯核心，原生高 DPI、拖放與虛擬捲動）。"""
+"""WebP2MP4 PySide6 桌面介面層（共用 webp2mp4_core.py 純邏輯核心，原生高 DPI、拖放、虛擬捲動與可拖拉中斷線）。"""
 
 from __future__ import annotations
 
@@ -78,6 +78,7 @@ from webp2mp4_core import (
     _is_alpha_pix_fmt,
     _is_same_file_path,
     _iter_decoded_frames_safe,
+    _make_video_reformatter,
     _mp_conversion_worker_main,
     _norm_path_key,
     _open_pyav_image_container,
@@ -254,6 +255,7 @@ if not _IS_WORKER_PROCESS:
       QKeySequence,
       QPainter,
       QPen,
+      QPixmap,
       QShortcut,
   )
   from PySide6.QtWidgets import (
@@ -476,6 +478,10 @@ if not _IS_WORKER_PROCESS:
       self._exact_target: tuple[int, int] | None = None
       self._upscale: bool = False
       self._last_disp_size: tuple[int, int] | None = None
+      self._frame_seq: int = 0
+      self._scaled_pixmap: QPixmap | None = None
+      self._scaled_key: tuple[int, int, int] | None = None
+      self._scaled_is_exact: bool = True
 
     def set_font_family(self, family: str):
       if family != self._font_family:
@@ -495,6 +501,8 @@ if not _IS_WORKER_PROCESS:
       self._img_buf = None
       self._src_size = (0, 0)
       self._last_disp_size = None
+      self._scaled_pixmap = None
+      self._scaled_key = None
       self.update()
 
     def set_frame(
@@ -506,16 +514,20 @@ if not _IS_WORKER_PROCESS:
     ) -> tuple[int, int]:
       w, h = raw_img.width, raw_img.height
       buf = raw_img.data
+      stride = raw_img.stride
       if raw_img.fmt == "bgr0":
-        qimg = QImage(buf, w, h, w * 4, QImage.Format.Format_RGB32)
+        qimg = QImage(buf, w, h, stride, QImage.Format.Format_RGB32)
       else:
-        qimg = QImage(buf, w, h, w * 3, QImage.Format.Format_RGB888)
+        qimg = QImage(buf, w, h, stride, QImage.Format.Format_RGB888)
       self._img_buf = buf
       self._qimage = qimg
-      self._src_size = (w, h)
+      self._src_size = raw_img.orig_size
       self._exact = bool(exact)
       self._exact_target = exact_target
       self._upscale = bool(upscale)
+      self._frame_seq += 1
+      self._scaled_pixmap = None
+      self._scaled_key = None
       tw, th = self.compute_display_size()
       self._last_disp_size = (tw, th)
       self.update()
@@ -573,11 +585,37 @@ if not _IS_WORKER_PROCESS:
           if tw > 0 and th > 0:
             dx = (r.width() - tw) // 2
             dy = (r.height() - th) // 2
-            smooth = not (tw == self._src_size[0] and th == self._src_size[1])
+            dpr = max(1.0, float(self.devicePixelRatioF()))
+            phys_w = max(1, int(round(tw * dpr)))
+            phys_h = max(1, int(round(th * dpr)))
+            cache_key = (self._frame_seq, phys_w, phys_h)
+            if self._scaled_pixmap is None or self._scaled_key != cache_key:
+              qw = self._qimage.width()
+              qh = self._qimage.height()
+              if abs(qw - phys_w) <= 2 and abs(qh - phys_h) <= 2:
+                pm = QPixmap.fromImage(self._qimage)
+                pm.setDevicePixelRatio(dpr)
+                self._scaled_is_exact = True
+              elif qw <= phys_w and qh <= phys_h:
+                pm = QPixmap.fromImage(self._qimage)
+                self._scaled_is_exact = False
+              else:
+                scaled_img = self._qimage.scaled(
+                    phys_w,
+                    phys_h,
+                    Qt.AspectRatioMode.IgnoreAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+                pm = QPixmap.fromImage(scaled_img)
+                pm.setDevicePixelRatio(dpr)
+                self._scaled_is_exact = True
+              self._scaled_pixmap = pm
+              self._scaled_key = cache_key
             painter.setRenderHint(
-                QPainter.RenderHint.SmoothPixmapTransform, smooth
+                QPainter.RenderHint.SmoothPixmapTransform,
+                not self._scaled_is_exact,
             )
-            painter.drawImage(QRect(dx, dy, tw, th), self._qimage)
+            painter.drawPixmap(QRect(dx, dy, tw, th), self._scaled_pixmap)
         elif self._status_text:
           painter.setFont(QFont(self._font_family, 9))
           painter.setPen(QColor("#666666"))
@@ -875,6 +913,7 @@ if not _IS_WORKER_PROCESS:
 
     BASE_ROW_H = 36
     MERGE_PAD_H = 10
+    STOP_MARKER_H = 22
 
     def __init__(self, window: "WebPConverterQtWindow", parent: QObject | None = None):
       super().__init__(parent)
@@ -972,6 +1011,13 @@ if not _IS_WORKER_PROCESS:
           self._base_h,
       )
 
+    def _has_stop_marker_below(self, row: int) -> bool:
+      marker_id = self._win._stop_marker_after_id
+      if marker_id is None:
+        return False
+      items = self._win.queue_items
+      return 0 <= row < len(items) and items[row].item_id == marker_id
+
     def sizeHint(self, option, index: QModelIndex) -> QSize:
       row = index.row()
       gid, is_first, is_last, _r0, _r1 = self._merge_pos_info(row)
@@ -981,6 +1027,8 @@ if not _IS_WORKER_PROCESS:
           h += self.MERGE_PAD_H
         if is_last:
           h += self.MERGE_PAD_H
+      if self._has_stop_marker_below(row):
+        h += self.STOP_MARKER_H
       return QSize(max(120, option.rect.width()), h)
 
     def paint(self, painter: QPainter, option, index: QModelIndex):
@@ -996,13 +1044,15 @@ if not _IS_WORKER_PROCESS:
         is_selected = bool(option.state & QStyle.StateFlag.State_Selected)
         gid, is_first, is_last, r0, r1 = self._merge_pos_info(row)
 
+        has_stop = self._has_stop_marker_below(row)
+        stop_pad = self.STOP_MARKER_H if has_stop else 0
         top_pad = self.MERGE_PAD_H if (gid is not None and is_first) else 0
         bot_pad = self.MERGE_PAD_H if (gid is not None and is_last) else 0
         card_rect = QRect(
             rect.left(),
             rect.top() + top_pad,
             rect.width(),
-            max(16, rect.height() - top_pad - bot_pad),
+            max(16, rect.height() - top_pad - bot_pad - stop_pad),
         )
 
         # 1. 背景填色（上下合併邊界留白 + 雙列卡片交替底色／選取藍底）
@@ -1178,6 +1228,49 @@ if not _IS_WORKER_PROCESS:
           )
           painter.setPen(QPen(spine_color, line_w))
           painter.drawLine(spine_x, card_rect.top(), spine_x, card_rect.bottom() + 1)
+          if not is_last and stop_pad > 0:
+            painter.setPen(QPen(stroke_color, line_w))
+            painter.drawLine(spine_x, card_rect.bottom() + 1, spine_x, rect.bottom() + 1)
+
+        # 6. 繪製「目前轉檔後中斷」分隔線（置於本列最底端專屬緩衝帶，不遮擋卡片與合併框線）
+        if stop_pad > 0:
+          stop_rect = QRect(
+              rect.left(),
+              rect.bottom() + 1 - stop_pad,
+              rect.width(),
+              stop_pad,
+          )
+          painter.fillRect(stop_rect, QColor("#fff5f5"))
+          cy = stop_rect.top() + stop_rect.height() // 2
+          stop_txt = self._win.t("queue_stop_divider")
+          assert self._badge_font is not None and self._badge_fm is not None
+          pill_w = min(
+              max(64, stop_rect.width() - 16),
+              self._badge_fm.horizontalAdvance(stop_txt) + 14,
+          )
+          pill_h = min(stop_pad - 4, max(16, self._badge_h))
+          pill_x = stop_rect.left() + max(4, (stop_rect.width() - pill_w) // 2)
+          pill_y = cy - pill_h // 2
+          pill_rect = QRect(pill_x, pill_y, pill_w, pill_h)
+          line_pen = QPen(QColor("#d32f2f"), 2, Qt.PenStyle.DashLine)
+          painter.setPen(line_pen)
+          if pill_rect.left() > stop_rect.left() + 6:
+            painter.drawLine(stop_rect.left() + 4, cy, pill_rect.left() - 4, cy)
+          if pill_rect.right() < stop_rect.right() - 6:
+            painter.drawLine(pill_rect.right() + 4, cy, stop_rect.right() - 4, cy)
+          painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+          is_dragging_stop = bool(
+              hasattr(self._win, "queue_view")
+              and self._win.queue_view._stop_drag_active
+          )
+          painter.setBrush(QColor("#fff0f0" if is_dragging_stop else "#fdeaea"))
+          painter.setPen(QPen(QColor("#e57373" if is_dragging_stop else "#d32f2f"), 1))
+          painter.drawRoundedRect(
+              QRectF(pill_rect).adjusted(0.5, 0.5, -0.5, -0.5), 3.0, 3.0
+          )
+          painter.setFont(self._badge_font)
+          painter.setPen(QColor("#c62828" if is_dragging_stop else "#b71c1c"))
+          painter.drawText(pill_rect, Qt.AlignmentFlag.AlignCenter, stop_txt)
       finally:
         painter.restore()
 
@@ -1214,6 +1307,10 @@ if not _IS_WORKER_PROCESS:
       self._drop_line_y: int | None = None
       self._drop_line_color = QColor("#0078d7")
       self._drop_line_h = 2
+      self._stop_drag_pending = False
+      self._stop_drag_active = False
+      self._stop_drag_target_slot: int | None = None
+      self._stop_hovering = False
 
       # 合併群組標籤實際繪製區域快取（供點擊／雙擊精準命中）
       self._merge_badge_rects: dict[int, QRect] = {}
@@ -1242,13 +1339,31 @@ if not _IS_WORKER_PROCESS:
       self._drag_target_gid = None
       self._drag_action = "normal"
       self._drop_line_y = None
+      self._stop_drag_pending = False
+      self._stop_drag_active = False
+      self._stop_drag_target_slot = None
+      self._stop_hovering = False
       if self._win._drag_highlight_gid is not None:
         self._win._drag_highlight_gid = None
         self._win._drag_highlight_valid = True
       self.unsetCursor()
       self.viewport().update()
 
+    def _hit_stop_divider(self, pos: QPoint) -> bool:
+      if self._win._stop_marker_after_id is None:
+        return False
+      idx = self.indexAt(pos)
+      if not idx.isValid():
+        return False
+      row = idx.row()
+      if not self._win.queue_delegate._has_stop_marker_below(row):
+        return False
+      vrect = self.visualRect(idx)
+      return pos.y() > vrect.bottom() - QueueItemDelegate.STOP_MARKER_H
+
     def _hit_merge_border_or_badge(self, pos: QPoint) -> int | None:
+      if self._hit_stop_divider(pos):
+        return None
       for gid, brect in self._merge_badge_rects.items():
         if gid in self._win.merge_groups and brect.contains(pos):
           return gid
@@ -1263,12 +1378,18 @@ if not _IS_WORKER_PROCESS:
       if gid is None or gid not in self._win.merge_groups:
         return None
       vrect = self.visualRect(idx)
+      stop_pad = (
+          QueueItemDelegate.STOP_MARKER_H
+          if self._win.queue_delegate._has_stop_marker_below(row)
+          else 0
+      )
+      eff_bot = vrect.bottom() - stop_pad
       indices = self._win._get_merge_group_row_indices(gid)
       if not indices:
         return None
       if row == indices[0] and pos.y() < vrect.top() + QueueItemDelegate.MERGE_PAD_H:
         return gid
-      if row == indices[-1] and pos.y() > vrect.bottom() - QueueItemDelegate.MERGE_PAD_H:
+      if row == indices[-1] and pos.y() > eff_bot - QueueItemDelegate.MERGE_PAD_H:
         return gid
       if pos.x() >= vrect.right() - 48:
         return gid
@@ -1289,7 +1410,12 @@ if not _IS_WORKER_PROCESS:
       if hit_idx.isValid():
         r = hit_idx.row()
         vr = self.visualRect(hit_idx)
-        mid_y = (vr.top() + vr.bottom()) / 2.0
+        sp_r = (
+            QueueItemDelegate.STOP_MARKER_H
+            if self._win.queue_delegate._has_stop_marker_below(r)
+            else 0
+        )
+        mid_y = (vr.top() + (vr.bottom() - sp_r)) / 2.0
         raw_slot = r if y < mid_y else (r + 1)
       else:
         raw_slot = 0 if y <= 0 else n
@@ -1309,10 +1435,15 @@ if not _IS_WORKER_PROCESS:
         if slot > 0:
           vr_p = self.visualRect(self.model().index(slot - 1, 0))
           if vr_p.isValid() and vr_p.height() > 0:
+            sp_p = (
+                QueueItemDelegate.STOP_MARKER_H
+                if self._win.queue_delegate._has_stop_marker_below(slot - 1)
+                else 0
+            )
             if inside_gid is not None:
               indices_g = self._win._get_merge_group_row_indices(inside_gid)
               if indices_g and slot - 1 == indices_g[-1]:
-                return vr_p.bottom() - QueueItemDelegate.MERGE_PAD_H
+                return vr_p.bottom() - sp_p - QueueItemDelegate.MERGE_PAD_H
             return vr_p.bottom() + 1
         return 1 if y < vp_h // 2 else max(1, vp_h - 2)
 
@@ -1329,8 +1460,13 @@ if not _IS_WORKER_PROCESS:
           continue
         vr0 = self.visualRect(self.model().index(g_indices[0], 0))
         vr1 = self.visualRect(self.model().index(g_indices[-1], 0))
+        sp_last = (
+            QueueItemDelegate.STOP_MARKER_H
+            if self._win.queue_delegate._has_stop_marker_below(g_indices[-1])
+            else 0
+        )
         top_mid = (vr0.top() + QueueItemDelegate.MERGE_PAD_H // 2) if vr0.isValid() else -10000
-        bot_mid = (vr1.bottom() - QueueItemDelegate.MERGE_PAD_H // 2) if vr1.isValid() else vp_h + 10000
+        bot_mid = (vr1.bottom() - sp_last - QueueItemDelegate.MERGE_PAD_H // 2) if vr1.isValid() else vp_h + 10000
         if not (top_mid <= y <= bot_mid):
           continue
         a0, a1 = g_indices[0], g_indices[-1]
@@ -1390,10 +1526,94 @@ if not _IS_WORKER_PROCESS:
       self._drop_line_y = line_y
       self.viewport().update()
 
+    def _resolve_stop_divider_drag_target(
+        self, pos: QPoint
+    ) -> tuple[int, int | None]:
+      """計算中斷 (Stop) 分隔線拖拉目標槽位（不可切分合併群組：拖拉遇合併序列自動越過整組）"""
+      n = len(self._win.queue_items)
+      if n <= 0:
+        return 1, None
+      vp_h = self.viewport().height()
+      min_slot = self._win._get_min_stop_marker_slot()
+      y = pos.y()
+      clamped_y = max(0, min(max(0, vp_h - 1), y))
+      hit_idx = self.indexAt(
+          QPoint(max(4, min(self.viewport().width() - 4, pos.x())), clamped_y)
+      )
+      if hit_idx.isValid():
+        r = hit_idx.row()
+        vr = self.visualRect(hit_idx)
+        sp_r = (
+            QueueItemDelegate.STOP_MARKER_H
+            if self._win.queue_delegate._has_stop_marker_below(r)
+            else 0
+        )
+        card_bot = vr.bottom() - sp_r
+        if y > card_bot:
+          raw_slot = r + 1
+        else:
+          mid_y = (vr.top() + card_bot) / 2.0
+          raw_slot = r if y < mid_y else (r + 1)
+      else:
+        raw_slot = min_slot if y <= 0 else n
+
+      target_slot = max(min_slot, min(n, raw_slot))
+
+      def _group_mid_y(g_start: int, g_end: int) -> float | None:
+        m = self.model()
+        if m is None:
+          return None
+        vr0 = self.visualRect(m.index(g_start, 0))
+        vr1 = self.visualRect(m.index(g_end, 0))
+        if not vr0.isValid() or not vr1.isValid():
+          return None
+        sp_end = (
+            QueueItemDelegate.STOP_MARKER_H
+            if self._win.queue_delegate._has_stop_marker_below(g_end)
+            else 0
+        )
+        return (vr0.top() + (vr1.bottom() - sp_end)) / 2.0
+
+      target_slot = self._win._snap_stop_slot_around_merge_groups(
+          target_slot,
+          min_slot=min_slot,
+          cursor_y=float(y),
+          group_mid_y_fn=_group_mid_y,
+      )
+
+      line_y: int | None = None
+      m = self.model()
+      if m is not None:
+        if target_slot < n:
+          vr_s = self.visualRect(m.index(target_slot, 0))
+          if vr_s.isValid() and vr_s.height() > 0:
+            line_y = vr_s.top()
+        if line_y is None and target_slot > 0:
+          vr_p = self.visualRect(m.index(target_slot - 1, 0))
+          if vr_p.isValid() and vr_p.height() > 0:
+            sp_p = (
+                QueueItemDelegate.STOP_MARKER_H
+                if self._win.queue_delegate._has_stop_marker_below(target_slot - 1)
+                else 0
+            )
+            line_y = vr_p.bottom() - sp_p + 1
+      if line_y is None:
+        line_y = 1 if y < vp_h // 2 else max(1, vp_h - 3)
+      return target_slot, line_y
+
+    def _update_stop_drag_visual(self, pos: QPoint):
+      slot, line_y = self._resolve_stop_divider_drag_target(pos)
+      self._stop_drag_target_slot = slot
+      self._drop_line_color = QColor("#d32f2f")
+      self._drop_line_h = 3
+      self._drop_line_y = line_y
+      self.setCursor(Qt.CursorShape.SizeVerCursor)
+      self.viewport().update()
+
     def _on_autoscroll_tick(self):
       self._autoscroll_delay = 0
       self._autoscroll_dir = 0
-      if not self._drag_active:
+      if not self._drag_active and not self._stop_drag_active:
         self._autoscroll_step = 0
         return
       step, delay_ms = compute_drag_autoscroll(
@@ -1409,7 +1629,10 @@ if not _IS_WORKER_PROCESS:
       )
       if can_scroll and sb is not None:
         sb.setValue(sb.value() + step * 14)
-        self._update_drag_visual(self._drag_last_pos)
+        if self._stop_drag_active:
+          self._update_stop_drag_visual(self._drag_last_pos)
+        else:
+          self._update_drag_visual(self._drag_last_pos)
         self._autoscroll_step = step
         self._autoscroll_delay = delay_ms
         self._autoscroll_dir = -1 if step < 0 else 1
@@ -1428,6 +1651,18 @@ if not _IS_WORKER_PROCESS:
       mods = event.modifiers()
       ctrl = bool(mods & Qt.KeyboardModifier.ControlModifier)
       shift = bool(mods & Qt.KeyboardModifier.ShiftModifier)
+
+      # 0. 點擊中斷 (Stop) 分隔線本體：啟動中斷線上下拖拉（拖拉遇合併群自動越過整組）
+      if self._hit_stop_divider(pos):
+        self._win._cancel_marquee_selection(restore_prev=False)
+        self.cancel_drag()
+        self._stop_drag_pending = True
+        self._stop_drag_active = False
+        self._drag_start_pos = pos
+        self._drag_last_pos = pos
+        self.setCursor(Qt.CursorShape.SizeVerCursor)
+        event.accept()
+        return
 
       # 1. 點擊合併群組邊界或右側標籤：直接全選該群組並準備整組拖拉
       hit_gid = self._hit_merge_border_or_badge(pos)
@@ -1521,9 +1756,43 @@ if not _IS_WORKER_PROCESS:
       self._drag_last_pos = pos
       event.accept()
 
+    def leaveEvent(self, event):
+      if self._stop_hovering and not self._stop_drag_pending and not self._drag_pending:
+        self._stop_hovering = False
+        self.unsetCursor()
+      super().leaveEvent(event)
+
     def mouseMoveEvent(self, event):
       pos = _event_pos(event)
       self._drag_last_pos = pos
+
+      if self._stop_drag_pending:
+        if not self._stop_drag_active:
+          if abs(pos.y() - self._drag_start_pos.y()) < 4:
+            event.accept()
+            return
+          self._stop_drag_active = True
+        self._update_stop_drag_visual(pos)
+        step, delay_ms = compute_drag_autoscroll(pos.y(), self.viewport().height())
+        if step == 0:
+          self._autoscroll_timer.stop()
+          self._autoscroll_step = 0
+          self._autoscroll_delay = 0
+          self._autoscroll_dir = 0
+        else:
+          step_dir = -1 if step < 0 else 1
+          self._autoscroll_step = step
+          if (
+              not self._autoscroll_timer.isActive()
+              or step_dir != self._autoscroll_dir
+              or delay_ms < self._autoscroll_delay
+          ):
+            self._autoscroll_timer.stop()
+            self._autoscroll_delay = delay_ms
+            self._autoscroll_dir = step_dir
+            self._autoscroll_timer.start(delay_ms)
+        event.accept()
+        return
 
       if self._drag_pending:
         if not self._drag_active and not self._drag_blocked:
@@ -1572,10 +1841,27 @@ if not _IS_WORKER_PROCESS:
           event.accept()
           return
 
+      if not self._drag_pending and not self._stop_drag_pending:
+        on_stop = self._hit_stop_divider(pos)
+        if on_stop != self._stop_hovering:
+          self._stop_hovering = on_stop
+          if on_stop:
+            self.setCursor(Qt.CursorShape.SizeVerCursor)
+          else:
+            self.unsetCursor()
+
       super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event):
       if event.button() == Qt.MouseButton.LeftButton:
+        if self._stop_drag_pending or self._stop_drag_active:
+          was_active = self._stop_drag_active
+          target_slot = self._stop_drag_target_slot
+          self.cancel_drag()
+          if was_active and target_slot is not None:
+            self._win._move_stop_marker_to_slot(target_slot)
+          event.accept()
+          return
         if self._drag_pending or self._drag_active:
           was_active = self._drag_active
           was_blocked = self._drag_blocked
@@ -1619,7 +1905,14 @@ if not _IS_WORKER_PROCESS:
 
     def mouseDoubleClickEvent(self, event):
       if event.button() == Qt.MouseButton.LeftButton:
-        gid = self._hit_merge_border_or_badge(_event_pos(event))
+        pos = _event_pos(event)
+        if self._hit_stop_divider(pos):
+          self.cancel_drag()
+          if self._win.is_running and not self._win.stop_event.is_set():
+            self._win.stop_conversion()
+          event.accept()
+          return
+        gid = self._hit_merge_border_or_badge(pos)
         if gid is not None and not self._win.is_running:
           self.cancel_drag()
           self._win._select_merge_group_items(gid)
@@ -1639,7 +1932,12 @@ if not _IS_WORKER_PROCESS:
           self._win._cancel_marquee_selection(restore_prev=True)
           event.accept()
           return
-        if self._drag_active or self._drag_pending:
+        if (
+            self._drag_active
+            or self._drag_pending
+            or self._stop_drag_active
+            or self._stop_drag_pending
+        ):
           self.cancel_drag()
           event.accept()
           return
@@ -1685,8 +1983,13 @@ if not _IS_WORKER_PROCESS:
           if not vr_first.isValid() or not vr_last.isValid():
             continue
 
+          sp_last = (
+              QueueItemDelegate.STOP_MARKER_H
+              if self._win.queue_delegate._has_stop_marker_below(indices[-1])
+              else 0
+          )
           group_top_y = vr_first.top() + half_pad
-          group_bot_y = vr_last.bottom() + 1 - half_pad
+          group_bot_y = vr_last.bottom() + 1 - sp_last - half_pad
           if group_bot_y < 0 or group_top_y > vp_h:
             continue
 
@@ -1707,7 +2010,7 @@ if not _IS_WORKER_PROCESS:
           )
 
           spine_y0 = max(0, vr_first.top() + pad_h)
-          spine_y1 = min(vp_h, vr_last.bottom() + 1 - pad_h)
+          spine_y1 = min(vp_h, vr_last.bottom() + 1 - sp_last - pad_h)
           y_mid = (vis_y0 + vis_y1) / 2.0
           by = int(round(y_mid - badge_h / 2.0))
           if spine_y1 - spine_y0 >= badge_h + 2:
@@ -1732,7 +2035,10 @@ if not _IS_WORKER_PROCESS:
     def paintEvent(self, event):
       super().paintEvent(event)
       need_badges = bool(self._win.merge_groups)
-      need_drop_line = self._drag_active and self._drop_line_y is not None
+      need_drop_line = (
+          (self._drag_active or self._stop_drag_active)
+          and self._drop_line_y is not None
+      )
       if not need_badges and not need_drop_line:
         self._merge_badge_rects.clear()
         return
@@ -1888,6 +2194,79 @@ if not _IS_WORKER_PROCESS:
           "notify_label": self.combo_notify.currentText(),
           "show_internal_params": bool(self.chk_show_internal.isChecked()),
       }
+
+
+  class StopConversionDialog(QDialog):
+    """中斷轉檔選擇視窗：可選「立即中斷」、「目前轉檔後中斷」（或已排程時「取消排程中斷」）"""
+
+    def __init__(
+        self,
+        window: "WebPConverterQtWindow",
+        active_count: int = 1,
+        already_scheduled: bool = False,
+    ):
+      super().__init__(window)
+      self.choice: str | None = None
+      self.setWindowTitle(window.t("dlg_stop_title"))
+      self.setModal(True)
+      self.setMinimumWidth(420)
+
+      root_lay = QVBoxLayout(self)
+      root_lay.setContentsMargins(12, 12, 12, 12)
+      root_lay.setSpacing(8)
+
+      cnt = max(1, int(active_count))
+      if already_scheduled:
+        msg = window.t("dlg_stop_scheduled_prompt", count=cnt)
+      else:
+        msg = window.t("dlg_stop_prompt", count=cnt)
+
+      lbl_msg = QLabel(msg)
+      mfont = QFont(window.ui_font_family, 9)
+      mfont.setBold(True)
+      lbl_msg.setFont(mfont)
+      lbl_msg.setWordWrap(True)
+      root_lay.addWidget(lbl_msg)
+
+      if not already_scheduled:
+        lbl_hint = QLabel(window.t("dlg_stop_hint"))
+        lbl_hint.setStyleSheet("color: #555555;")
+        lbl_hint.setFont(QFont(window.ui_font_family, 8))
+        lbl_hint.setWordWrap(True)
+        root_lay.addWidget(lbl_hint)
+
+      btn_row = QHBoxLayout()
+      btn_row.setSpacing(6)
+      btn_row.addStretch(1)
+
+      btn_now = QPushButton(window.t("btn_stop_now"))
+      btn_now.setMinimumWidth(92)
+      btn_now.clicked.connect(lambda: self._pick("immediate"))
+      btn_row.addWidget(btn_now)
+
+      if already_scheduled:
+        btn_alt = QPushButton(window.t("btn_cancel_stop_after"))
+        btn_alt.setMinimumWidth(140)
+        btn_alt.setDefault(True)
+        btn_alt.clicked.connect(lambda: self._pick("cancel_scheduled"))
+        btn_row.addWidget(btn_alt)
+        btn_cancel = QPushButton(window.t("dlg_stop_close"))
+      else:
+        btn_alt = QPushButton(window.t("btn_stop_after_current"))
+        btn_alt.setMinimumWidth(120)
+        btn_alt.setDefault(True)
+        btn_alt.clicked.connect(lambda: self._pick("after_current"))
+        btn_row.addWidget(btn_alt)
+        btn_cancel = QPushButton(window.t("dlg_pref_cancel"))
+
+      btn_cancel.setMinimumWidth(74)
+      btn_cancel.clicked.connect(self.reject)
+      btn_row.addWidget(btn_cancel)
+      root_lay.addLayout(btn_row)
+
+    def _pick(self, action: str):
+      self.choice = action
+      self.accept()
 
 
   class MergeGroupDialog(QDialog):
@@ -2106,13 +2485,16 @@ if not _IS_WORKER_PROCESS:
   class WebPConverterQtWindow(QMainWindow):
     """WebP2MP4 PySide6 主視窗（完整對應原版所有轉檔、合併、預覽、拖放、多語系與本機 ETA 學習功能）"""
 
-    def __init__(self):
+    def __init__(self, crash_fh=None):
       super().__init__()
       self.setMinimumSize(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT)
       self.setAcceptDrops(True)
 
+      self._crash_fh = crash_fh
+      self._freeze_watchdog_active = False
       self._bridge = _UiBridge(self)
       self._closing = False
+      self._window_minimized = False
       self.is_running = False
       self._updating_ui = False
 
@@ -2293,6 +2675,9 @@ if not _IS_WORKER_PROCESS:
       self._dirty_progress_ids: set[int] = set()
       self._progress_flush_scheduled = False
       self._batch_active = False
+      self._stop_after_current = False
+      self._stop_marker_after_id: int | None = None
+      self._batch_stop_allowed_ids: set[int] | None = None
       self._batch_generation = 0
       self._batch_total = 0
       self._batch_started = 0
@@ -2433,6 +2818,9 @@ if not _IS_WORKER_PROCESS:
       self._preview_status_key = "preview_idle"
       self._preview_status_kwargs: dict[str, object] = {}
       self.preview_status_text = self.t("preview_idle")
+      self._conv_preview_max_size: tuple[int, int] = (640, 480)
+      self._preview_info_fm: QFontMetrics | None = None
+      self._last_preview_info_text: str = " \n "
 
       # 計時器
       self._eta_timer = QTimer(self)
@@ -2445,6 +2833,10 @@ if not _IS_WORKER_PROCESS:
       self._inline_anim_timer = QTimer(self)
       self._inline_anim_timer.setInterval(80)
       self._inline_anim_timer.timeout.connect(self._tick_inline_anim)
+
+      self._freeze_watchdog_timer = QTimer(self)
+      self._freeze_watchdog_timer.setInterval(2000)
+      self._freeze_watchdog_timer.timeout.connect(self._tick_freeze_watchdog)
 
       self._build_ui()
       self._marquee_overlay = _MarqueeOverlayWidget(self)
@@ -2520,8 +2912,9 @@ if not _IS_WORKER_PROCESS:
           self.queue_view.viewport().update()
       if hasattr(self, "preview_info"):
         self.preview_info.setFont(f)
+        self._preview_info_fm = QFontMetrics(f)
         self.preview_info.setFixedHeight(
-            max(30, QFontMetrics(f).lineSpacing() * 2 + 4)
+            max(30, self._preview_info_fm.lineSpacing() * 2 + 4)
         )
       if hasattr(self, "btn_start_pause"):
         bf = QFont(self.ui_font_family, 11)
@@ -3193,12 +3586,18 @@ if not _IS_WORKER_PROCESS:
       else:
         event.ignore()
 
+    def changeEvent(self, event):
+      if event.type() == QEvent.Type.WindowStateChange:
+        self._window_minimized = bool(self.isMinimized())
+      super().changeEvent(event)
+
     def closeEvent(self, event):
       self._closing = True
       self._mp_prewarm_gen += 1
       self._save_config()
       self._autosave_unfinished_queue()
       self._stop_selection_preview(clear_canvas=False)
+      self._disarm_freeze_watchdog()
       self._preview_timer.stop()
       self._eta_timer.stop()
       self._inline_anim_timer.stop()
@@ -3371,7 +3770,11 @@ if not _IS_WORKER_PROCESS:
         self.btn_preferences.setText(self.t("btn_preferences"))
         self.lbl_overall_prog.setText(self.t("lbl_overall_prog"))
 
-        self.btn_stop.setText(self.t("btn_stop"))
+        self.btn_stop.setText(
+            self.t("btn_stop_scheduled")
+            if (self.is_running and self._stop_after_current)
+            else self.t("btn_stop")
+        )
         if self.is_running:
           self.btn_start_pause.setText(
               self.t("btn_pause" if self.resume_event.is_set() else "btn_resume")
@@ -3604,6 +4007,7 @@ if not _IS_WORKER_PROCESS:
         self.log(self.t("log_toggle_preview", status=st))
 
       if not self.enable_preview:
+        self._preview_timer.stop()
         with self.preview_lock:
           self._latest_preview_frame = None
         self.current_frame_entry = None
@@ -3617,8 +4021,13 @@ if not _IS_WORKER_PROCESS:
       elif self.preview_active:
         self._set_preview_status("preview_loading")
         self._adjust_window_size_for_preview()
+        self._update_conv_preview_max_size()
         self.preview_canvas.clear_frame(self.preview_status_text)
         self._refresh_preview_info_label()
+        if not self._preview_timer.isActive():
+          self._preview_timer.start(
+              max(16, int(round(1000.0 / CONV_PREVIEW_MAX_FPS)))
+          )
 
     def on_toggle_exact_preview(self, checked: bool):
       if self._preview_forced_off or self._updating_ui:
@@ -3636,7 +4045,10 @@ if not _IS_WORKER_PROCESS:
         self.log(self.t("log_toggle_exact", status=st))
       if self.preview_active and self.enable_preview:
         self._adjust_window_size_for_preview()
+        self._update_conv_preview_max_size()
         self._refresh_current_preview_display()
+      else:
+        self._update_conv_preview_max_size()
 
     def on_toggle_upscale_preview(self, checked: bool):
       if self._preview_forced_off or self._updating_ui:
@@ -3653,7 +4065,10 @@ if not _IS_WORKER_PROCESS:
         st = self.t("state_on" if self.upscale_preview else "state_off")
         self.log(self.t("log_toggle_upscale", status=st))
       if self.preview_active and self.enable_preview:
+        self._update_conv_preview_max_size()
         self._refresh_current_preview_display()
+      else:
+        self._update_conv_preview_max_size()
 
     def on_select_encoder(self, key: str):
       if self._updating_ui:
@@ -3786,6 +4201,40 @@ if not _IS_WORKER_PROCESS:
 
       self._call_ui(_append)
 
+    def _tick_freeze_watchdog(self):
+      if not self._freeze_watchdog_active or self._closing:
+        self._disarm_freeze_watchdog()
+        return
+      fh = self._crash_fh
+      if fh is None or getattr(fh, "closed", True):
+        self._disarm_freeze_watchdog()
+        return
+      try:
+        faulthandler.dump_traceback_later(12.0, repeat=True, file=fh)
+      except (AttributeError, OSError, RuntimeError):
+        self._disarm_freeze_watchdog()
+
+    def _arm_freeze_watchdog(self):
+      fh = self._crash_fh
+      if self._closing or fh is None or getattr(fh, "closed", True):
+        return
+      self._freeze_watchdog_active = True
+      if not self._freeze_watchdog_timer.isActive():
+        self._freeze_watchdog_timer.start()
+      try:
+        faulthandler.dump_traceback_later(12.0, repeat=True, file=fh)
+      except (AttributeError, OSError, RuntimeError):
+        self._disarm_freeze_watchdog()
+
+    def _disarm_freeze_watchdog(self):
+      self._freeze_watchdog_active = False
+      if hasattr(self, "_freeze_watchdog_timer") and self._freeze_watchdog_timer.isActive():
+        self._freeze_watchdog_timer.stop()
+      try:
+        faulthandler.cancel_dump_traceback_later()
+      except (AttributeError, OSError, RuntimeError):
+        pass
+
     def set_controls_state(self, running: bool):
       def _update():
         self.is_running = running
@@ -3815,6 +4264,11 @@ if not _IS_WORKER_PROCESS:
           self.btn_start_pause.setEnabled(btn_en)
           self.btn_start_pause.setText(pause_txt)
           self.btn_stop.setEnabled(btn_en)
+          self.btn_stop.setText(
+              self.t("btn_stop_scheduled")
+              if self._stop_after_current
+              else self.t("btn_stop")
+          )
           self._update_queue_toolbar_states()
           if self._preview_forced_off:
             self._updating_ui = True
@@ -3829,6 +4283,7 @@ if not _IS_WORKER_PROCESS:
             self.chk_preview.setEnabled(True)
             self.chk_exact_preview.setEnabled(self.enable_preview)
             self.chk_upscale_preview.setEnabled(self.enable_preview)
+          self._arm_freeze_watchdog()
         else:
           if self._preview_forced_off:
             self._preview_forced_off = False
@@ -3844,8 +4299,10 @@ if not _IS_WORKER_PROCESS:
           self.btn_start_pause.setEnabled(True)
           self.btn_start_pause.setText(self.t("btn_start"))
           self.btn_stop.setEnabled(False)
+          self.btn_stop.setText(self.t("btn_stop"))
           self._update_queue_toolbar_states()
           self._priority_guard.leave_conversion()
+          self._disarm_freeze_watchdog()
 
       self._call_ui(_update)
 
@@ -3875,6 +4332,19 @@ if not _IS_WORKER_PROCESS:
       self._item_id_to_gid = item_to_gid
       self._gid_to_rows = gid_to_rows
       self._gid_to_bounds = gid_to_bounds
+      if (
+          self._stop_marker_after_id is not None
+          and self._stop_marker_after_id not in id_to_row
+      ):
+        self._stop_marker_after_id = None
+
+    def _set_stop_marker_after_id(self, item_id: int | None):
+      if self._stop_marker_after_id == item_id:
+        return
+      self._stop_marker_after_id = item_id
+      if hasattr(self, "queue_view"):
+        self.queue_view.scheduleDelayedItemsLayout()
+        self.queue_view.viewport().update()
 
     def _find_queue_index_by_id(self, item_id: int) -> int | None:
       idx = self._id_to_row.get(item_id)
@@ -4090,13 +4560,20 @@ if not _IS_WORKER_PROCESS:
       y = 0.0
       base_f = float(base_h)
       pad_f = float(pad_h)
+      stop_h = float(QueueItemDelegate.STOP_MARKER_H)
+      stop_id = self._stop_marker_after_id
       for r_idx in range(n):
         top_pad = pad_f if r_idx in first_rows else 0.0
         bot_pad = pad_f if r_idx in last_rows else 0.0
+        stop_pad = (
+            stop_h
+            if (stop_id is not None and self.queue_items[r_idx].item_id == stop_id)
+            else 0.0
+        )
         row_tops.append(y)
         card_tops.append(y + top_pad)
         card_bots.append(y + top_pad + base_f)
-        y += base_f + top_pad + bot_pad
+        y += base_f + top_pad + bot_pad + stop_pad
       return row_tops, card_tops, card_bots, y
 
     def _get_queue_scroll_origin_y(self, row_tops: list[float]) -> float:
@@ -4475,6 +4952,8 @@ if not _IS_WORKER_PROCESS:
             (self._marquee_pending or self._marquee_active)
             and not self.queue_view._drag_pending
             and not self.queue_view._drag_active
+            and not self.queue_view._stop_drag_pending
+            and not self.queue_view._stop_drag_active
         ):
           if not (event.buttons() & Qt.MouseButton.LeftButton):
             self._on_marquee_release(None)
@@ -4491,6 +4970,8 @@ if not _IS_WORKER_PROCESS:
             and (self._marquee_pending or self._marquee_active)
             and not self.queue_view._drag_pending
             and not self.queue_view._drag_active
+            and not self.queue_view._stop_drag_pending
+            and not self.queue_view._stop_drag_active
         ):
           was_active = self._marquee_active
           self._on_marquee_release(_event_global_pos(event))
@@ -4622,6 +5103,21 @@ if not _IS_WORKER_PROCESS:
     def _on_queue_context_menu(self, pos: QPoint):
       self._cancel_marquee_selection(restore_prev=False)
       self.queue_view.cancel_drag()
+      if self.queue_view._hit_stop_divider(pos):
+        menu = QMenu(self)
+        if self.is_running and not self.stop_event.is_set():
+          act_cancel = QAction(self.t("btn_cancel_stop_after"), menu)
+          act_cancel.triggered.connect(self._cancel_stop_after_current)
+          menu.addAction(act_cancel)
+          act_now = QAction(self.t("btn_stop_now"), menu)
+          act_now.triggered.connect(self._execute_immediate_stop)
+          menu.addAction(act_now)
+        else:
+          act_rm = QAction(self.t("menu_remove_stop_divider"), menu)
+          act_rm.triggered.connect(self._remove_stop_divider_idle)
+          menu.addAction(act_rm)
+        menu.exec(self.queue_view.viewport().mapToGlobal(pos))
+        return
       hit_gid = self.queue_view._hit_merge_border_or_badge(pos)
       if hit_gid is not None and hit_gid in self.merge_groups:
         self._select_merge_group_items(hit_gid)
@@ -4900,8 +5396,23 @@ if not _IS_WORKER_PROCESS:
         if new_order == list(range(n)) and not membership_changing:
           return
 
+        old_stop_id = self._stop_marker_after_id
+        old_stop_row = (
+            self._find_queue_index_by_id(old_stop_id)
+            if old_stop_id is not None
+            else None
+        )
         if new_order != list(range(n)):
           self.queue_items = [self.queue_items[i] for i in new_order]
+          # 若原先錨定的中斷線項目本身被拖走，讓中斷線保留在原本槽位；否則跟隨原錨點
+          if (
+              old_stop_id is not None
+              and old_stop_row is not None
+              and old_stop_id in set(moved_ids)
+              and self.queue_items
+          ):
+            kept_row = max(0, min(len(self.queue_items) - 1, old_stop_row))
+            self._stop_marker_after_id = self.queue_items[kept_row].item_id
 
         if batch_active:
           self._batch_tasks = deque(
@@ -4909,6 +5420,9 @@ if not _IS_WORKER_PROCESS:
               for it in self.queue_items
               if it.item_id in queued_ids
           )
+          if self._stop_after_current:
+            self._sync_stop_allowed_ids_locked()
+            self._batch_cond.notify_all()
           reordered_during_run = True
 
       added_to_name: str | None = None
@@ -5892,8 +6406,26 @@ if not _IS_WORKER_PROCESS:
       keep_sel_ids = {
           self.queue_items[r].item_id for r in selected if r not in rem_set
       }
+      if self._stop_marker_after_id is not None:
+        cur_stop_row = self._find_queue_index_by_id(self._stop_marker_after_id)
+        if cur_stop_row is not None and cur_stop_row in rem_set:
+          new_anchor = None
+          for k in range(cur_stop_row - 1, -1, -1):
+            if k not in rem_set:
+              new_anchor = self.queue_items[k].item_id
+              break
+          self._stop_marker_after_id = new_anchor
       for r in reversed(removable_rows):
         del self.queue_items[r]
+      with self._batch_lock:
+        if self._batch_active and self._stop_after_current:
+          self._sync_stop_allowed_ids_locked()
+          new_overall_pct, new_overall_eta = (
+              self._compute_overall_progress_locked(
+                  force_eta=True, snap_eta=True
+              )
+          )
+          self._batch_cond.notify_all()
 
       if new_overall_pct is not None:
         self._apply_overall_progress_ui(
@@ -5935,8 +6467,21 @@ if not _IS_WORKER_PROCESS:
           for r in self._get_selected_file_indices()
           if r not in done_set
       }
+      if self._stop_marker_after_id is not None:
+        cur_stop_row = self._find_queue_index_by_id(self._stop_marker_after_id)
+        if cur_stop_row is not None and cur_stop_row in done_set:
+          new_anchor = None
+          for k in range(cur_stop_row - 1, -1, -1):
+            if k not in done_set:
+              new_anchor = self.queue_items[k].item_id
+              break
+          self._stop_marker_after_id = new_anchor
       for r in reversed(done_rows):
         del self.queue_items[r]
+      with self._batch_lock:
+        if self._batch_active and self._stop_after_current:
+          self._sync_stop_allowed_ids_locked()
+          self._batch_cond.notify_all()
       self._sync_merge_groups_after_queue_change()
       self.queue_model.notify_reset()
       self._select_item_ids(keep_sel_ids)
@@ -6171,6 +6716,7 @@ if not _IS_WORKER_PROCESS:
             can_attach = (
                 self._batch_active
                 and not self.stop_event.is_set()
+                and not self._stop_after_current
                 and (
                     not attach_to_running_batch
                     or batch_gen == self._batch_generation
@@ -6646,23 +7192,44 @@ if not _IS_WORKER_PROCESS:
       done_work = self._batch_encoded_work + sum(
           self._batch_active_done_work.values()
       )
-      rem_work = sum(
-          max(0.0, w - self._batch_active_done_work.get(iid, 0.0))
-          for iid, w in self._batch_item_weights.items()
-      )
+      if self._stop_after_current:
+        allowed_ids = self._batch_stop_allowed_ids or set()
+        allowed_queued_ids = [
+            t[0] for t in self._batch_tasks if t[0] in allowed_ids
+        ]
+        rem_work = sum(
+            max(
+                0.0,
+                self._batch_item_weights.get(iid, 0.0)
+                - self._batch_active_done_work.get(iid, 0.0),
+            )
+            for iid in self._batch_current_item_ids
+        ) + sum(
+            max(0.0, self._batch_item_weights.get(qid, 0.0))
+            for qid in allowed_queued_ids
+        )
+        has_pending_work = (
+            rem_work > 0.0
+            or bool(allowed_queued_ids)
+            or self._active_worker_count > 0
+        )
+      else:
+        rem_work = sum(
+            max(0.0, w - self._batch_active_done_work.get(iid, 0.0))
+            for iid, w in self._batch_item_weights.items()
+        )
+        has_pending_work = (
+            rem_work > 0.0 or bool(self._batch_tasks) or self._active_worker_count > 0
+        )
       total_work = done_work + rem_work
       if total_work > 0.0:
         raw_pct = (done_work * 100.0) / total_work
-        pct = (
-            min(99.9, max(0.0, raw_pct))
-            if (rem_work > 0.0 or self._batch_tasks or self._active_worker_count > 0)
-            else 100.0
-        )
+        pct = min(99.9, max(0.0, raw_pct)) if has_pending_work else 100.0
       else:
         raw_pct = self._batch_processed * 100.0 / max(1, self._batch_total)
         pct = (
             min(99.9, max(0.0, raw_pct))
-            if (self._batch_tasks or self._active_worker_count > 0)
+            if has_pending_work
             else min(100.0, max(0.0, raw_pct))
         )
 
@@ -6761,7 +7328,12 @@ if not _IS_WORKER_PROCESS:
             active_rem_secs.append((w_rem / eff_rate) + est_tail)
             has_any_rate = True
 
-        for t in self._batch_tasks:
+        iter_queued = (
+            [t for t in self._batch_tasks if t[0] in (self._batch_stop_allowed_ids or set())]
+            if self._stop_after_current
+            else self._batch_tasks
+        )
+        for t in iter_queued:
           q_iid = t[0]
           w_q = max(
               0.0,
@@ -6940,7 +7512,9 @@ if not _IS_WORKER_PROCESS:
     def _refresh_preview_info_label(self):
       w = max(120, self.preview_canvas.width())
       if not self.preview_active:
-        self.preview_info.setText(" \n ")
+        if self._last_preview_info_text != " \n ":
+          self._last_preview_info_text = " \n "
+          self.preview_info.setText(" \n ")
         return
       short_name = self._format_display_filename(w)
       fps_label = self.preview_fps_label
@@ -6986,7 +7560,7 @@ if not _IS_WORKER_PROCESS:
           )
         raw_text = f"{short_name}\n{sub}"
 
-      fm = QFontMetrics(self.preview_info.font())
+      fm = self._preview_info_fm or QFontMetrics(self.preview_info.font())
       avail_w = max(80, w - 8)
       lines = raw_text.split("\n")
       elided_lines = [
@@ -6997,9 +7571,29 @@ if not _IS_WORKER_PROCESS:
           )
           for idx, ln in enumerate(lines)
       ]
-      self.preview_info.setText("\n".join(elided_lines))
+      final_txt = "\n".join(elided_lines)
+      if final_txt != self._last_preview_info_text:
+        self._last_preview_info_text = final_txt
+        self.preview_info.setText(final_txt)
+
+    def _update_conv_preview_max_size(self):
+      """於 UI 主執行緒更新轉檔預覽實體像素上限（供背景解碼執行緒無鎖讀取，避免跨執行緒呼叫 Qt）"""
+      if not hasattr(self, "preview_canvas"):
+        return
+      dpr = max(1.0, float(self.preview_canvas.devicePixelRatioF()))
+      if self.exact_preview_size and self.preview_target_size is not None:
+        tw, th = self.preview_target_size
+        pw = min(PREVIEW_MAX_CACHE[0], max(64, int(round(tw * dpr))))
+        ph = min(PREVIEW_MAX_CACHE[1], max(64, int(round(th * dpr))))
+      else:
+        cw = max(180, self.preview_canvas.width())
+        ch = max(140, self.preview_canvas.height())
+        pw = min(PREVIEW_MAX_CACHE[0], max(64, int(round(cw * dpr))))
+        ph = min(PREVIEW_MAX_CACHE[1], max(64, int(round(ch * dpr))))
+      self._conv_preview_max_size = (pw, ph)
 
     def _on_preview_canvas_resized(self, _w: int, _h: int):
+      self._update_conv_preview_max_size()
       self._refresh_preview_info_label()
 
     def _adjust_window_size_for_preview(self):
@@ -7055,7 +7649,7 @@ if not _IS_WORKER_PROCESS:
         return
       src_sz = self._sel_preview_src_size
       if src_sz is None and self.current_frame_entry is not None:
-        src_sz = self.current_frame_entry[1].size
+        src_sz = self.current_frame_entry[1].orig_size
       if src_sz is None:
         return
       new_target = compute_output_dimensions(
@@ -7156,11 +7750,13 @@ if not _IS_WORKER_PROCESS:
             "preview_loading" if self.enable_preview else "preview_disabled"
         )
         self._adjust_window_size_for_preview()
+        self._update_conv_preview_max_size()
         self.preview_canvas.clear_frame(self.preview_status_text)
         self._refresh_preview_info_label()
-        self._preview_timer.start(
-            max(16, int(round(1000.0 / CONV_PREVIEW_MAX_FPS)))
-        )
+        if self.enable_preview:
+          self._preview_timer.start(
+              max(16, int(round(1000.0 / CONV_PREVIEW_MAX_FPS)))
+          )
 
       self._call_ui(_init)
       return session_id
@@ -7338,7 +7934,7 @@ if not _IS_WORKER_PROCESS:
         self._sel_preview_cond.notify_all()
 
     def _tick_preview(self):
-      if not self.preview_active or not self.enable_preview:
+      if not self.preview_active or not self.enable_preview or self._window_minimized:
         return
       if self._preview_mode == "selection" or self.resume_event.is_set():
         latest = None
@@ -7542,6 +8138,7 @@ if not _IS_WORKER_PROCESS:
       last_played_id: int | None = None
       consecutive_failures = 0
       prev_pix_fmt = "bgr0" if sys.byteorder == "little" else "rgb24"
+      sel_reformatter = _make_video_reformatter()
 
       while (
           not self._sel_preview_stop
@@ -8114,6 +8711,8 @@ if not _IS_WORKER_PROCESS:
                         target_fmt=prev_pix_fmt,
                         max_size=PREVIEW_MAX_CACHE,
                         interpolation="BILINEAR",
+                        reformatter=sel_reformatter,
+                        preserve_stride=True,
                     )
                     last_raw_img = raw_im
                     last_pushed_idx = seq_idx
@@ -8188,6 +8787,8 @@ if not _IS_WORKER_PROCESS:
                       target_fmt=prev_pix_fmt,
                       max_size=PREVIEW_MAX_CACHE,
                       interpolation="BILINEAR",
+                      reformatter=sel_reformatter,
+                      preserve_stride=True,
                   )
                   last_raw_img = raw_im
                   end_idx = max(est_n, seq_idx)
@@ -8357,6 +8958,8 @@ if not _IS_WORKER_PROCESS:
                       target_fmt=prev_pix_fmt,
                       max_size=PREVIEW_MAX_CACHE,
                       interpolation="BILINEAR",
+                      reformatter=sel_reformatter,
+                      preserve_stride=True,
                   )
                 cur_out = compute_output_dimensions(
                     src_img_sz[0],
@@ -8493,6 +9096,7 @@ if not _IS_WORKER_PROCESS:
             self._mp_resume_event.clear()
           except Exception:
             pass
+        self._priority_guard.pause_conversion()
         self.btn_start_pause.setText(self.t("btn_resume"))
         self.log(self.t("log_paused"))
       else:
@@ -8518,12 +9122,203 @@ if not _IS_WORKER_PROCESS:
             self._mp_resume_event.set()
           except Exception:
             pass
+        self._priority_guard.resume_conversion()
         self.btn_start_pause.setText(self.t("btn_pause"))
         self.log(self.t("log_resumed"))
 
-    def stop_conversion(self):
-      if not self.is_running:
+    def _snap_stop_slot_around_merge_groups(
+        self,
+        slot: int,
+        min_slot: int = 1,
+        cursor_y: float | None = None,
+        group_mid_y_fn=None,
+    ) -> int:
+      """確保中斷 (Stop) 分隔線絕不落入合併群組內部：遇合併群組時自動越過整組"""
+      n = len(self.queue_items)
+      if n <= 0:
+        return 1
+      eff_min = max(1, min(n, int(min_slot)))
+      s = max(eff_min, min(n, int(slot)))
+      if not self.merge_groups:
+        return s
+
+      for gid in self.merge_groups:
+        g_indices = self._get_merge_group_row_indices(gid)
+        if len(g_indices) < 2:
+          continue
+        g_start, g_end = g_indices[0], g_indices[-1]
+        if g_start < s <= g_end:
+          above_slot = g_start
+          below_slot = min(n, g_end + 1)
+          if above_slot < eff_min:
+            s = below_slot
+          else:
+            go_above = False
+            mid_y = (
+                group_mid_y_fn(g_start, g_end)
+                if (cursor_y is not None and group_mid_y_fn is not None)
+                else None
+            )
+            if mid_y is not None and cursor_y is not None:
+              go_above = cursor_y < mid_y
+            else:
+              go_above = s < ((g_start + g_end + 1) / 2.0)
+            s = above_slot if go_above else below_slot
+          break
+      return max(1, min(n, s))
+
+    def _get_min_stop_marker_slot(self) -> int:
+      """計算中斷 (Stop) 分隔線可拖拉之最上界槽位（轉檔中不可高於任何正在轉檔項目，且越過已啟動之合併群）"""
+      n = len(self.queue_items)
+      if n <= 0:
+        return 1
+      raw_min = 1
+      if self.is_running:
+        with self._batch_lock:
+          active_ids = set(self._batch_current_item_ids)
+        active_rows = [
+            i
+            for i, it in enumerate(self.queue_items)
+            if it.item_id in active_ids or it.status == "processing"
+        ]
+        if active_rows:
+          raw_min = max(active_rows) + 1
+        else:
+          done_rows = [
+              i
+              for i, it in enumerate(self.queue_items)
+              if it.status in ("done", "skipped", "failed")
+          ]
+          if done_rows:
+            raw_min = max(done_rows) + 1
+      raw_min = max(1, min(n, raw_min))
+      # 若最上界落於合併群組內部（例如該群組第 1 檔已開始轉檔，或群組位於第 0 列），強制推進至整組結束後
+      for gid in self.merge_groups:
+        g_indices = self._get_merge_group_row_indices(gid)
+        if len(g_indices) >= 2:
+          g_start, g_end = g_indices[0], g_indices[-1]
+          if g_start < raw_min <= g_end:
+            raw_min = min(n, g_end + 1)
+            break
+      return max(1, min(n, raw_min))
+
+    def _sync_stop_allowed_ids_locked(self) -> None:
+      """依目前 _stop_marker_after_id 更新 _batch_stop_allowed_ids（呼叫端須持有 _batch_lock）"""
+      if not self._stop_after_current:
+        self._batch_stop_allowed_ids = None
         return
+      marker_id = self._stop_marker_after_id
+      if marker_id is None:
+        self._batch_stop_allowed_ids = set(self._batch_current_item_ids)
+        return
+      marker_row = self._find_queue_index_by_id(marker_id)
+      if marker_row is None:
+        self._batch_stop_allowed_ids = set(self._batch_current_item_ids)
+        return
+      allowed = {
+          self.queue_items[i].item_id
+          for i in range(0, min(len(self.queue_items), marker_row + 1))
+      }
+      allowed.update(self._batch_current_item_ids)
+      self._batch_stop_allowed_ids = allowed
+
+    def _has_runnable_task_locked(self) -> bool:
+      """檢查目前佇列中是否仍有允許啟動的待轉項目（呼叫端須持有 _batch_lock）"""
+      if not self._batch_tasks:
+        return False
+      if not self._stop_after_current:
+        return True
+      allowed = self._batch_stop_allowed_ids
+      if not allowed:
+        return False
+      return any(t[0] in allowed for t in self._batch_tasks)
+
+    def _pop_next_runnable_task_locked(self):
+      """依序取出下一筆允許啟動的待轉項目；無可用項目時回傳 None（呼叫端須持有 _batch_lock）"""
+      if not self._batch_tasks:
+        return None
+      if not self._stop_after_current:
+        return self._batch_tasks.popleft()
+      allowed = self._batch_stop_allowed_ids
+      if not allowed:
+        return None
+      for idx, t in enumerate(self._batch_tasks):
+        if t[0] in allowed:
+          if idx == 0:
+            return self._batch_tasks.popleft()
+          del self._batch_tasks[idx]
+          return t
+      return None
+
+    def _resolve_stop_marker_anchor_id(self, active_ids: set[int]) -> int | None:
+      """依目前轉檔中項目（或已完成末項）計算中斷 (Stop) 分隔線應插入之錨點項目 ID（若在合併群組內則自動越過整組）"""
+      n = len(self.queue_items)
+      if n <= 0:
+        return None
+      active_rows = [
+          i
+          for i, it in enumerate(self.queue_items)
+          if it.item_id in active_ids or it.status == "processing"
+      ]
+      if active_rows:
+        raw_slot = max(active_rows) + 1
+      else:
+        done_rows = [
+            i
+            for i, it in enumerate(self.queue_items)
+            if it.status in ("done", "skipped", "failed")
+        ]
+        if not done_rows:
+          return None
+        raw_slot = max(done_rows) + 1
+      eff_slot = self._snap_stop_slot_around_merge_groups(
+          raw_slot, min_slot=raw_slot
+      )
+      return self.queue_items[max(0, min(n - 1, eff_slot - 1))].item_id
+
+    def _move_stop_marker_to_slot(self, target_slot: int):
+      """將清單中的中斷 (Stop) 分隔線移至指定槽位（自動越過合併群並即時同步排程與 ETA）"""
+      n = len(self.queue_items)
+      if n <= 0 or self._stop_marker_after_id is None:
+        return
+      min_slot = self._get_min_stop_marker_slot()
+      eff_slot = self._snap_stop_slot_around_merge_groups(
+          target_slot, min_slot=min_slot
+      )
+      new_anchor_row = max(0, min(n - 1, eff_slot - 1))
+      new_anchor_item = self.queue_items[new_anchor_row]
+      if new_anchor_item.item_id == self._stop_marker_after_id:
+        return
+
+      self._set_stop_marker_after_id(new_anchor_item.item_id)
+      overall_snap: tuple[float, float | None] | None = None
+      with self._batch_lock:
+        if (
+            self._batch_active
+            and self._stop_after_current
+            and not self.stop_event.is_set()
+        ):
+          self._sync_stop_allowed_ids_locked()
+          overall_snap = self._compute_overall_progress_locked(
+              force_eta=True, snap_eta=True
+          )
+          self._batch_cond.notify_all()
+      if overall_snap is not None:
+        self._apply_overall_progress_ui(
+            overall_snap[0], overall_snap[1], active=True
+        )
+      self.log(
+          self.t("log_stop_divider_moved", name=new_anchor_item.display_name)
+      )
+
+    def _remove_stop_divider_idle(self):
+      """待機狀態移除清單中保留的中斷 (Stop) 分隔線"""
+      if self.is_running or self._stop_marker_after_id is None:
+        return
+      self._set_stop_marker_after_id(None)
+      self.log(self.t("log_stop_divider_removed"))
+
+    def _execute_immediate_stop(self):
       self.stop_event.set()
       self.resume_event.set()
       if self._mp_stop_event is not None:
@@ -8538,6 +9333,8 @@ if not _IS_WORKER_PROCESS:
           pass
       now = time.monotonic()
       with self._batch_lock:
+        self._stop_after_current = False
+        self._batch_stop_allowed_ids = None
         if self._batch_pause_started_ts is not None:
           if self._batch_start_ts is not None:
             self._batch_paused_total_sec += max(
@@ -8552,9 +9349,77 @@ if not _IS_WORKER_PROCESS:
             )
           self._batch_pause_started_ts = None
         self._batch_cond.notify_all()
+      self._set_stop_marker_after_id(None)
       self.btn_start_pause.setEnabled(False)
       self.btn_stop.setEnabled(False)
+      self.btn_stop.setText(self.t("btn_stop"))
       self.log(self.t("log_stopping"))
+
+    def _schedule_stop_after_current(self):
+      if not self.is_running or self.stop_event.is_set():
+        return
+      with self._batch_lock:
+        if not self._batch_active:
+          return
+        active_ids = set(self._batch_current_item_ids)
+        active_cnt = max(len(active_ids), self._active_worker_count)
+      anchor_id = self._resolve_stop_marker_anchor_id(active_ids)
+      self._set_stop_marker_after_id(anchor_id)
+      with self._batch_lock:
+        if not self._batch_active:
+          return
+        self._stop_after_current = True
+        self._sync_stop_allowed_ids_locked()
+        overall_snap = self._compute_overall_progress_locked(
+            force_eta=True, snap_eta=True
+        )
+        self._batch_cond.notify_all()
+      self._apply_overall_progress_ui(
+          overall_snap[0], overall_snap[1], active=True
+      )
+      self.btn_stop.setText(self.t("btn_stop_scheduled"))
+      self.log(self.t("log_stop_after_current", count=max(1, active_cnt)))
+
+    def _cancel_stop_after_current(self):
+      if not self.is_running or self.stop_event.is_set():
+        return
+      with self._batch_lock:
+        if not self._stop_after_current:
+          return
+        self._stop_after_current = False
+        self._batch_stop_allowed_ids = None
+        overall_snap = self._compute_overall_progress_locked(
+            force_eta=True, snap_eta=True
+        )
+        self._batch_cond.notify_all()
+      self._set_stop_marker_after_id(None)
+      self._apply_overall_progress_ui(
+          overall_snap[0], overall_snap[1], active=True
+      )
+      self.btn_stop.setText(self.t("btn_stop"))
+      self.log(self.t("log_stop_after_current_cancelled"))
+
+    def stop_conversion(self):
+      if not self.is_running or self.stop_event.is_set():
+        return
+      with self._batch_lock:
+        already_scheduled = bool(self._stop_after_current)
+        active_cnt = max(
+            len(self._batch_current_item_ids), self._active_worker_count, 1
+        )
+      dlg = StopConversionDialog(
+          self, active_count=active_cnt, already_scheduled=already_scheduled
+      )
+      if dlg.exec() != int(QDialog.DialogCode.Accepted) or not dlg.choice:
+        return
+      if not self.is_running or self.stop_event.is_set():
+        return
+      if dlg.choice == "immediate":
+        self._execute_immediate_stop()
+      elif dlg.choice == "after_current":
+        self._schedule_stop_after_current()
+      elif dlg.choice == "cancel_scheduled":
+        self._cancel_stop_after_current()
 
     def start_conversion(self):
       if self.is_running:
@@ -8771,6 +9636,23 @@ if not _IS_WORKER_PROCESS:
       self.target_res_keep_aspect = keep_aspect
       self.stop_event.clear()
       self.resume_event.set()
+      initial_stop_scheduled = False
+      initial_stop_anchor_name = ""
+      if self._stop_marker_after_id is not None:
+        m_row = self._find_queue_index_by_id(self._stop_marker_after_id)
+        if m_row is not None:
+          snapped_slot = self._snap_stop_slot_around_merge_groups(
+              m_row + 1, min_slot=1
+          )
+          m_row = max(0, min(len(self.queue_items) - 1, snapped_slot - 1))
+          has_pending_above = any(r <= m_row for r in selected_for_batch)
+          has_pending_below = any(r > m_row for r in selected_for_batch)
+          if has_pending_above and has_pending_below:
+            self._set_stop_marker_after_id(self.queue_items[m_row].item_id)
+            initial_stop_scheduled = True
+            initial_stop_anchor_name = self.queue_items[m_row].display_name
+      if not initial_stop_scheduled:
+        self._set_stop_marker_after_id(None)
 
       self._cancel_marquee_selection(restore_prev=False)
       self.queue_view.cancel_drag()
@@ -8796,6 +9678,7 @@ if not _IS_WORKER_PROCESS:
       else:
         self._preview_forced_off = False
         self.enable_preview = self._user_enable_preview
+        self._update_conv_preview_max_size()
         with self.preview_lock:
           self._preview_owner_item_id = None
 
@@ -8884,6 +9767,8 @@ if not _IS_WORKER_PROCESS:
         self._batch_ema_rate = None
         self._batch_last_eta_ts = 0.0
         self._batch_last_eta_sec = None
+        self._stop_after_current = initial_stop_scheduled
+        self._sync_stop_allowed_ids_locked()
         self._batch_active = True
 
       self._apply_overall_progress_ui(0.0, None, active=True)
@@ -8891,6 +9776,13 @@ if not _IS_WORKER_PROCESS:
       self._mp_prewarm_gen += 1
       self.set_controls_state(running=True)
       self._priority_guard.enter_conversion()
+      if initial_stop_scheduled and initial_stop_anchor_name:
+        self.log(
+            self.t(
+                "log_start_with_stop_divider",
+                name=initial_stop_anchor_name,
+            )
+        )
 
       threading.Thread(
           target=self._run_batch,
@@ -9121,12 +10013,18 @@ if not _IS_WORKER_PROCESS:
       src_norm = _norm_path_key(webp_path)
       base_norm = _norm_path_key(base_mp4)
 
+      # 磁碟 exists() 檢查一律置於 _batch_lock 之外，避免磁碟或防毒掃描停頓連帶阻塞 UI 主執行緒
+      try:
+        base_on_disk = base_mp4.exists()
+      except OSError:
+        base_on_disk = False
+
       with self._batch_lock:
         base_is_protected = (
             base_norm == src_norm or base_norm in self._batch_source_paths
         )
         base_reserved = base_key in self._reserved_output_paths
-        base_exists = base_mp4.exists() or base_reserved or base_is_protected
+        base_exists = base_on_disk or base_reserved or base_is_protected
 
         if conflict_policy == "skip":
           if base_exists:
@@ -9134,67 +10032,48 @@ if not _IS_WORKER_PROCESS:
           self._reserved_output_paths.add(base_key)
           return base_mp4, base_key, False
 
-        if conflict_policy == "rename":
-          if not base_exists:
-            self._reserved_output_paths.add(base_key)
-            return base_mp4, base_key, False
-          num = 1
-          while True:
-            cand = base_mp4.parent / f"{base_mp4.stem}({num}){base_mp4.suffix}"
-            try:
-              ck = cand.resolve()
-            except OSError:
-              ck = cand
-            cn = _norm_path_key(cand)
+        if conflict_policy == "rename" and not base_exists:
+          self._reserved_output_paths.add(base_key)
+          return base_mp4, base_key, False
+
+        if (
+            conflict_policy != "rename"
+            and not (replace_original_mp4 and base_exists)
+            and not (not replace_original_mp4 and (base_is_protected or base_reserved))
+        ):
+          self._reserved_output_paths.add(base_key)
+          return base_mp4, base_key, False
+
+      need_staging = (
+          conflict_policy != "rename" and replace_original_mp4 and base_exists
+      )
+      num = 1
+      while True:
+        if need_staging:
+          cand = webp_path.parent / f".{webp_path.stem}.replacing_{num}.mp4"
+          was_ren = False
+        else:
+          cand = base_mp4.parent / f"{base_mp4.stem}({num}){base_mp4.suffix}"
+          was_ren = True
+        try:
+          ck = cand.resolve()
+        except OSError:
+          ck = cand
+        cn = _norm_path_key(cand)
+        try:
+          cand_on_disk = cand.exists()
+        except OSError:
+          cand_on_disk = False
+        if not cand_on_disk:
+          with self._batch_lock:
             if (
-                not cand.exists()
-                and ck not in self._reserved_output_paths
+                ck not in self._reserved_output_paths
                 and cn not in self._batch_source_paths
-                and cn != src_norm
+                and (need_staging or cn != src_norm)
             ):
               self._reserved_output_paths.add(ck)
-              return cand, ck, True
-            num += 1
-
-        if replace_original_mp4 and base_exists:
-          num = 1
-          while True:
-            cand = webp_path.parent / f".{webp_path.stem}.replacing_{num}.mp4"
-            try:
-              ck = cand.resolve()
-            except OSError:
-              ck = cand
-            cn = _norm_path_key(cand)
-            if (
-                not cand.exists()
-                and ck not in self._reserved_output_paths
-                and cn not in self._batch_source_paths
-            ):
-              self._reserved_output_paths.add(ck)
-              return cand, ck, False
-            num += 1
-
-        if not replace_original_mp4 and (base_is_protected or base_reserved):
-          num = 1
-          while True:
-            cand = base_mp4.parent / f"{base_mp4.stem}({num}){base_mp4.suffix}"
-            try:
-              ck = cand.resolve()
-            except OSError:
-              ck = cand
-            cn = _norm_path_key(cand)
-            if (
-                not cand.exists()
-                and ck not in self._reserved_output_paths
-                and cn not in self._batch_source_paths
-                and cn != src_norm
-            ):
-              self._reserved_output_paths.add(ck)
-              return cand, ck, True
-            num += 1
-
-        self._reserved_output_paths.add(base_key)
-        return base_mp4, base_key, False
+              return cand, ck, was_ren
+        num += 1
 
     def _reserve_merge_output_path(
         self, desired_mp4: Path, conflict_policy: str
@@ -9203,33 +10082,40 @@ if not _IS_WORKER_PROCESS:
         base_key = desired_mp4.resolve()
       except OSError:
         base_key = desired_mp4
+      try:
+        base_on_disk = desired_mp4.exists()
+      except OSError:
+        base_on_disk = False
+
       with self._batch_lock:
-        base_exists = desired_mp4.exists() or (
-            base_key in self._reserved_output_paths
-        )
+        base_exists = base_on_disk or (base_key in self._reserved_output_paths)
         if conflict_policy == "skip":
           if base_exists:
             return None, None, False
           self._reserved_output_paths.add(base_key)
           return desired_mp4, base_key, False
-        if conflict_policy == "rename":
-          if not base_exists:
-            self._reserved_output_paths.add(base_key)
-            return desired_mp4, base_key, False
-          suf = desired_mp4.suffix or ".mp4"
-          num = 1
-          while True:
-            cand = desired_mp4.parent / f"{desired_mp4.stem}({num}){suf}"
-            try:
-              ck = cand.resolve()
-            except OSError:
-              ck = cand
-            if not cand.exists() and ck not in self._reserved_output_paths:
+        if conflict_policy != "rename" or not base_exists:
+          self._reserved_output_paths.add(base_key)
+          return desired_mp4, base_key, False
+
+      suf = desired_mp4.suffix or ".mp4"
+      num = 1
+      while True:
+        cand = desired_mp4.parent / f"{desired_mp4.stem}({num}){suf}"
+        try:
+          ck = cand.resolve()
+        except OSError:
+          ck = cand
+        try:
+          cand_on_disk = cand.exists()
+        except OSError:
+          cand_on_disk = False
+        if not cand_on_disk:
+          with self._batch_lock:
+            if ck not in self._reserved_output_paths:
               self._reserved_output_paths.add(ck)
               return cand, ck, True
-            num += 1
-        self._reserved_output_paths.add(base_key)
-        return desired_mp4, base_key, False
+        num += 1
 
     def _execute_merge_group(
         self,
@@ -9552,20 +10438,24 @@ if not _IS_WORKER_PROCESS:
         def _batch_worker(slot_idx: int):
           while True:
             with self._batch_lock:
-              while not self.stop_event.is_set() and not self._batch_tasks:
+              while not self.stop_event.is_set() and not self._has_runnable_task_locked():
                 if self._active_worker_count > 0:
                   self._batch_cond.wait(timeout=0.2)
                 else:
                   break
-              if self.stop_event.is_set() or not self._batch_tasks:
+              if self.stop_event.is_set() or not self._has_runnable_task_locked():
                 if self._active_worker_count == 0:
                   self._batch_active = False
                   self._batch_cond.notify_all()
                 return
               ae_pop = self._advance_worker_clock_locked(time.monotonic())
-              item_id, webp_path, _det_fps, cached_durs = (
-                  self._batch_tasks.popleft()
-              )
+              next_task = self._pop_next_runnable_task_locked()
+              if next_task is None:
+                if self._active_worker_count == 0:
+                  self._batch_active = False
+                  self._batch_cond.notify_all()
+                return
+              item_id, webp_path, _det_fps, cached_durs = next_task
               self._batch_current_item_ids.add(item_id)
               self._batch_item_start_ae[item_id] = ae_pop
               self._active_worker_count += 1
@@ -9768,7 +10658,7 @@ if not _IS_WORKER_PROCESS:
                       on_progress=lambda pct, fps, work: self._report_item_progress(
                           item_id, percent=pct, fps_val=fps, completed_work=work
                       ),
-                      is_preview_enabled=lambda: self.enable_preview,
+                      is_preview_enabled=lambda: self.enable_preview and not self._window_minimized,
                       on_claim_preview=lambda nm, sz: self._try_claim_preview(
                           item_id, nm, sz
                       ),
@@ -9790,6 +10680,7 @@ if not _IS_WORKER_PROCESS:
                       on_metrics=lambda m: self._record_item_perf_metrics(
                           item_id, m
                       ),
+                      get_preview_max_size=lambda: self._conv_preview_max_size,
                   )
 
                 try:
@@ -10023,11 +10914,26 @@ if not _IS_WORKER_PROCESS:
         for w in workers:
           w.join()
 
+        with self._batch_lock:
+          stop_after_flag = bool(self._stop_after_current)
+          allowed_snap = (
+              set(self._batch_stop_allowed_ids)
+              if self._batch_stop_allowed_ids is not None
+              else None
+          )
+
         if not self.stop_event.is_set():
           leftover: list[dict] = []
           with self._batch_lock:
             for mg in self._batch_merge_groups.values():
-              if not mg["triggered"]:
+              if mg["triggered"]:
+                continue
+              if stop_after_flag and (
+                  allowed_snap is None
+                  or not all(iid in allowed_snap for iid in mg["item_ids"])
+              ):
+                continue
+              if True:
                 mg["triggered"] = True
                 leftover.append({
                     "id": mg["id"],
@@ -10065,6 +10971,10 @@ if not _IS_WORKER_PROCESS:
         now_done = time.monotonic()
         with self._batch_lock:
           self._batch_active = False
+          stop_after_flag = bool(self._stop_after_current)
+          remaining_unstarted = len(self._batch_tasks)
+          done_work_final = self._batch_encoded_work
+          rem_work_final = sum(self._batch_item_weights.values())
           success_cnt = self._batch_success_count
           skipped_cnt = self._batch_skipped_count
           merged_cnt = self._batch_merged_count
@@ -10073,13 +10983,28 @@ if not _IS_WORKER_PROCESS:
           total_elapsed = self._get_batch_wall_elapsed_locked(now_done)
 
         aborted_b = self.stop_event.is_set()
+        stopped_after_cur = (not aborted_b) and stop_after_flag
         elapsed_str = format_elapsed(total_elapsed)
         progress_finished = True
-        self._call_ui(
-            lambda done=not aborted_b, el=(
-                None if aborted_b else total_elapsed
-            ): self._finish_overall_progress_ui(done, elapsed_sec=el)
-        )
+        if stopped_after_cur and remaining_unstarted > 0:
+          tot_w_all = done_work_final + rem_work_final
+          stopped_pct = (
+              min(99.9, max(0.0, (done_work_final * 100.0) / tot_w_all))
+              if tot_w_all > 0.0
+              else (success_cnt * 100.0 / max(1, final_total))
+          )
+          self._call_ui(
+              lambda sp=stopped_pct: (
+                  setattr(self, "_overall_progress_pct", sp),
+                  self._finish_overall_progress_ui(False, elapsed_sec=None),
+              )
+          )
+        else:
+          self._call_ui(
+              lambda done=not aborted_b, el=(
+                  None if aborted_b else total_elapsed
+              ): self._finish_overall_progress_ui(done, elapsed_sec=el)
+          )
         if aborted_b:
           if skipped_cnt > 0:
             self.log(
@@ -10094,6 +11019,26 @@ if not _IS_WORKER_PROCESS:
             self.log(
                 self.t(
                     "log_batch_aborted", success=success_cnt, total=final_total
+                )
+            )
+        elif stopped_after_cur:
+          if skipped_cnt > 0:
+            self.log(
+                self.t(
+                    "log_batch_stopped_after_current_skip",
+                    success=success_cnt,
+                    skipped=skipped_cnt,
+                    total=final_total,
+                    elapsed=elapsed_str,
+                )
+            )
+          else:
+            self.log(
+                self.t(
+                    "log_batch_stopped_after_current",
+                    success=success_cnt,
+                    total=final_total,
+                    elapsed=elapsed_str,
                 )
             )
         else:
@@ -10112,6 +11057,8 @@ if not _IS_WORKER_PROCESS:
         self._priority_guard.leave_conversion()
         with self._batch_lock:
           self._batch_active = False
+          self._stop_after_current = False
+          self._batch_stop_allowed_ids = None
           self._batch_current_item_ids.clear()
           self._reserved_output_paths.clear()
           self._batch_source_paths.clear()
@@ -10202,12 +11149,16 @@ def main() -> int:
       if not loaded_icon.isNull():
         app_icon = loaded_icon
         app.setWindowIcon(app_icon)
-    window = WebPConverterQtWindow()
+    window = WebPConverterQtWindow(crash_fh=crash_fh)
     if app_icon is not None:
       window.setWindowIcon(app_icon)
     window.show()
     return int(app.exec())
   finally:
+    try:
+      faulthandler.cancel_dump_traceback_later()
+    except Exception:
+      pass
     try:
       faulthandler.disable()
     except Exception:
