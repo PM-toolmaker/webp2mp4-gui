@@ -66,14 +66,18 @@ def is_av_loaded() -> bool:
   return _AV_LOADED
 
 
-_IS_WORKER_PROCESS = multiprocessing.current_process().name != "MainProcess"
+_IS_WORKER_PROCESS = (
+    multiprocessing.current_process().name != "MainProcess"
+    or "--multiprocessing-fork" in sys.argv
+)
 
-APP_VERSION = "v1.3.1"
+APP_VERSION = "v1.3.2"
 
 PREVIEW_MAX_CACHE = (3840, 2160)
 PREVIEW_MAX_FPS = 60  # 待機動畫預覽播放與畫面更新上限（60 FPS）
 CONV_PREVIEW_MAX_FPS = 8  # 轉檔中預覽推送上限（8 Hz，兼顧監看流暢度與編碼吞吐量）
-DECODE_QUEUE_MAXSIZE = 8  # 單檔解碼/編碼雙執行緒管線緩衝上限
+DECODE_QUEUE_MAXSIZE = 16  # 單檔解碼/編碼雙執行緒管線預設緩衝上限（依解析度與並行數動態調整）
+FPS_DISPLAY_WINDOW_SEC = 2.0  # 即時轉檔 FPS 滑動視窗秒數（吸收 GOP／前瞻波動，不影響 ETA）
 SCALE_INTERPOLATION = "LANCZOS"  # 轉檔縮放與色度轉換插值演算法（Lanczos 保留邊緣銳利度）
 AUTO_CROP_PIXEL_THRESHOLD = 18  # 自動裁剪：RGB 最大通道值超過此值視為有效畫面像素（抗壓縮雜訊）
 AUTO_CROP_MEAN_THRESHOLD = 12  # 自動裁剪：單列／單行平均亮度低於此值且有效像素比例不足時判定為黑框
@@ -88,6 +92,34 @@ WORKER_SPAWN_STAGGER_SEC = 0.035  # 子行程並發啟動錯峰間隔（秒）
 DRIVE_WAKE_FRESH_SEC = 15.0  # 磁碟活躍快取有效秒數（期內免重複喚醒探測）
 DRIVE_WAKE_NOTIFY_DELAY_SEC = 0.35  # 探測超過此秒數即顯示「磁碟喚醒中」提示
 DRIVE_WAKE_TIMEOUT_SEC = 25.0  # 休眠磁碟喚醒與暫態錯誤重試上限（秒）
+# 大檔非同步背景預讀／落盤動態分級緩衝（總預算採雙槽乒乓配置，AVIO 端小塊無阻塞取用）
+LARGE_IO_AVIO_READ_BYTES = 1 * 1024 * 1024
+LARGE_IO_AVIO_WRITE_BYTES = 1 * 1024 * 1024
+LARGE_IO_READ_TIERS: tuple[tuple[int, int], ...] = (
+    (512 * 1024 * 1024, 64 * 1024 * 1024),
+    (256 * 1024 * 1024, 32 * 1024 * 1024),
+    (128 * 1024 * 1024, 16 * 1024 * 1024),
+    (32 * 1024 * 1024, 8 * 1024 * 1024),
+    (16 * 1024 * 1024, 4 * 1024 * 1024),
+)
+LARGE_IO_READ_MAX_BY_WORKERS: dict[int, int] = {
+    1: 64 * 1024 * 1024,
+    2: 32 * 1024 * 1024,
+    3: 16 * 1024 * 1024,
+    4: 16 * 1024 * 1024,
+}
+LARGE_IO_AUDIO_READ_MAX_BYTES = 2 * 1024 * 1024
+LARGE_IO_WRITE_TIERS: tuple[tuple[int, int], ...] = (
+    (1024 * 1024 * 1024, 16 * 1024 * 1024),
+    (256 * 1024 * 1024, 8 * 1024 * 1024),
+    (16 * 1024 * 1024, 4 * 1024 * 1024),
+)
+LARGE_IO_WRITE_MAX_BY_WORKERS: dict[int, int] = {
+    1: 16 * 1024 * 1024,
+    2: 8 * 1024 * 1024,
+    3: 4 * 1024 * 1024,
+    4: 4 * 1024 * 1024,
+}
 
 DEFAULT_GEOMETRY = "1220x600"
 DEFAULT_QUEUE_WIDTH = 250
@@ -279,6 +311,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "lbl_overall_prog": "整體進度:",
         "prog_eta_fmt": "{pct}% | 剩餘約 {eta}",
         "prog_initializing": "初始化中...",
+        "prog_avg_fps_short": "均",
         "prog_done_elapsed_fmt": "100% | 總耗時 {elapsed}",
         "btn_save_queue": "💾 儲存清單",
         "btn_load_queue": "📂 讀取清單",
@@ -383,9 +416,9 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "log_cannot_remove_processing": "  [提示] 正在轉檔中的項目無法移除.",
         "log_remove_skip_processing_note": " (保留正在轉檔中項目)",
         "log_removed_during_run": "  [移除項目] 已自清單移除 {count} 個項目{skip_note}",
-        "log_saved_queue": "  [儲存清單] 已儲存 {count} 個檔案與預讀資訊至: {path}",
-        "log_miss_note_paren": " (略過 {count} 個不存在的檔案)",
-        "log_loaded_queue": "  [讀取清單] 已載入 {count} 個檔案{miss_note}: {path}",
+        "log_saved_queue": "  ✔ 已儲存清單 ({count} 筆): {path}",
+        "log_miss_note_paren": " (略過 {count} 個不存在)",
+        "log_loaded_queue": "  ✔ 已讀取清單 ({count} 筆{miss_note}): {path}",
         "log_miss_note_comma": ", 略過 {count} 個已不存在的檔案",
         "log_autoload_done": "[自動還原] 已讀入前次未完成清單 (共 {count} 個檔案{miss_note}).",
         "log_drop_dups_only": "  [提示] 拖放的 {count} 個檔案已在清單中, 略過重複項目.",
@@ -408,16 +441,18 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "mode_cfr_static": "CFR {fps} FPS (靜態圖, 改用指定 FPS)",
         "mode_cfr": "CFR {fps} FPS",
         "mode_video_src": "沿用來源 ({fps} FPS)",
-        "log_file_spec": "  -> 解析度: {src_w}x{src_h} -> {dst_w}x{dst_h} ({size_desc}) | 輸出模式: {mode}",
-        "log_auto_crop_detected": "  -> 自動裁剪: {src_w}x{src_h} -> {crop_w}x{crop_h} (上:{top} 下:{bottom} 左:{left} 右:{right})",
-        "log_auto_crop_none": "  -> 自動裁剪: 未偵測到黑框, 維持原畫面",
+        "log_file_spec": "  {src_w}x{src_h} → {dst_w}x{dst_h} ({size_desc}) | {mode}",
+        "log_auto_crop_detected": "  裁剪 {src_w}x{src_h} → {crop_w}x{crop_h} (上:{top} 下:{bottom} 左:{left} 右:{right})",
+        "log_auto_crop_none": "  裁剪: 無黑框",
         "log_audio_transcode_compat": "  [提示] 來源音訊 ({codec}) 與 MP4 不相容, 自動轉碼為 AAC {kbps} kbps.",
+        "log_audio_sync_gap": "  [音訊同步] 於 {ts}s 偵測到 {gap_ms}ms 音訊缺口，已補齊靜音維持 VFR 同步.",
+        "log_audio_sync_trim": "  [音訊同步] 偵測到來源音訊總長超出視訊 {drift_ms}ms，已裁切尾端維持同步.",
         "log_skipped_corrupt_packets": "  [提示] 已略過來源損壞封包 ({detail}), 其餘內容正常完成轉檔.",
         "corrupt_pkt_video": "視訊 {count} 個",
         "corrupt_pkt_audio": "音訊 {count} 個",
-        "log_delete_skip_same_file": "  -> 目標檔已覆蓋原檔, 略過刪除原檔: {name}",
-        "log_renamed_back_source": "  -> 完成檔已更名為原檔名: {path}",
-        "log_rename_back_warn": "  [警告] 無法將完成檔更名為原檔名 ({name}): {err}",
+        "log_delete_skip_same_file": "  已覆蓋原檔 (略過刪除): {name}",
+        "log_renamed_back_source": "  ✔ {path} (已覆蓋原檔名)",
+        "log_rename_back_warn": "  [警告] 無法更名為原檔名 ({name}): {err}",
         "log_no_webp_batch": "找不到任何待轉檔的支援檔案.",
         "fps_desc_vfr": "自動沿用原檔延遲 VFR (備援 {fps} FPS)",
         "fps_desc_cfr": "{fps} FPS (CFR)",
@@ -425,19 +460,20 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "log_ffmpeg_args_note": " | 自訂參數: {args}",
         "log_encoder_effective": "  -> 實際編碼參數: {codec} | {params}",
         "log_encoder_ignored_opts": "  [警告] 編碼器 ({codec}) 未套用／忽略以下參數: {ignored}",
-        "log_batch_start": "共 {total} 個檔案, 編碼器 {encoder} / preset={preset} / 同時轉檔 {workers} / {fps_desc} / {size_desc}{ffmpeg_note} 開始轉檔 (刪原檔: {del_status} / 預覽: {prev_status}; 轉檔中可隨時拖放新增檔案)...\n",
-        "log_processing_file": "[{idx}/{total}] 處理中: {name}",
-        "log_missing_source": "  [錯誤] 找不到來源檔案 (可能已被移動或刪除): {path}",
-        "log_aborted_file": "  -> 已中斷並清除未完成檔案: {name}",
-        "log_done_file": "  -> 完成: {path}",
-        "log_deleted_source": "  -> 已刪除原檔: {name}",
-        "log_deleted_source_recycle": "  -> 已將原檔移至資源回收筒: {name}",
-        "log_deleted_source_virtual": "  -> 原檔位於虛擬磁碟 ({reason}), 已永久刪除原檔: {name}",
+        "log_batch_start": "▶ 開始轉檔 ({total} 檔) | {encoder} ({preset}) | 並行 {workers} | {fps_desc} | {size_desc}{ffmpeg_note}\n  刪原檔: {del_status} | 預覽: {prev_status}",
+        "log_processing_file": "[{idx}/{total}] ▶ {name}",
+        "log_missing_source": "  [錯誤] 找不到來源檔: {path}",
+        "log_aborted_file": "  ⏹ 已中斷並清除: {name}",
+        "log_done_file": "  ✔ {path}",
+        "log_avg_fps_note": " | 均 {fps} FPS",
+        "log_deleted_source": "  🗑 已刪除原檔: {name}",
+        "log_deleted_source_recycle": "  🗑 已移至回收筒: {name}",
+        "log_deleted_source_virtual": "  🗑 虛擬磁碟({reason})已刪除: {name}",
         "log_delete_warn": "  [警告] 無法刪除原檔 ({name}): {err}",
         "log_convert_err": "  [錯誤] 轉檔失敗: {err}",
-        "log_skipped_exists": "  -> 已略過 (目標檔已存在): {name}",
-        "log_renamed_output": "  -> 目標檔已存在, 改存為: {name}",
-        "log_overwrite_mp4_target": "  -> 目標檔已存在, 將覆蓋 (保留原檔): {name}",
+        "log_skipped_exists": "  ⏭ 已略過 (目標已存在): {name}",
+        "log_renamed_output": "  改存為: {name}",
+        "log_overwrite_mp4_target": "  將覆蓋目標 (保留原檔): {name}",
         "log_batch_aborted": "\n轉檔已中斷! 已完成 {success} / {total} 個檔案.",
         "log_batch_aborted_skip": "\n轉檔已中斷! 成功 {success} / 略過 {skipped} / 共 {total} 個檔案.",
         "log_batch_finished": "\n全部處理完成! 成功 {success} / {total} 個檔案 (總耗時: {elapsed}).",
@@ -449,7 +485,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "log_merge_group_dissolved": "  [提示] 因檔案順序異動或移除, 已自動解除 {count} 個合併群組.",
         "log_merge_start": "  [開始合併] 依序合併 {count} 個檔案 -> {name}...",
         "log_merge_reencode": "  [提示] 來源編碼參數不一致, 自動改採重新編碼合併: {name}",
-        "log_merge_done": "  -> 合併完成: {path}",
+        "log_merge_done": "  ✔ 合併完成: {path}",
         "log_merge_deleted_parts": "  -> 已刪除 {count} 個合併來源單檔 MP4.",
         "log_merge_skipped_exists": "  -> 合併已略過 (目標檔已存在): {name}",
         "log_merge_renamed_output": "  -> 合併目標檔已存在, 改存為: {name}",
@@ -483,19 +519,18 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "menu_text_paste": "貼上",
         "menu_text_delete": "刪除",
         "menu_text_select_all": "全選",
+        "menu_log_open_file": "▶ 開啟檔案",
+        "menu_log_copy_path": "📋 複製完整路徑",
+        "menu_log_clear": "🧹 清空紀錄",
+        "msg_open_file_err": "無法開啟檔案:\n{err}",
         "preview_waking_drive": "磁碟喚醒中，請稍候... ({drive})",
         "log_waking_drive": "  [提示] 磁碟 ({drive}) 正在喚醒中，等待就緒後繼續讀取...",
         "log_drive_wake_timeout": "  [警告] 磁碟 ({drive}) 喚醒逾時或目前無法存取: {path}",
         "btn_stop_scheduled": "中斷 (排程中)",
         "queue_stop_divider": "⏹ 中斷 (Stop)",
-        "dlg_stop_title": "中斷轉檔",
-        "dlg_stop_prompt": "目前有 {count} 個檔案正在轉檔中，請選擇中斷方式：",
-        "dlg_stop_hint": "• 立即中斷：立刻停止並清除未完成暫存檔\n• 目前轉檔後中斷：等目前轉檔中工作全部完成後再中斷，並在清單中插入中斷 (Stop) 分隔線",
-        "dlg_stop_scheduled_prompt": "已排程於目前 {count} 個轉檔工作完成後中斷。",
         "btn_stop_now": "立即中斷",
         "btn_stop_after_current": "目前轉檔後中斷",
         "btn_cancel_stop_after": "取消排程中斷 (繼續轉檔)",
-        "dlg_stop_close": "關閉",
         "log_stop_after_current": "  [排程中斷] 已插入中斷 (Stop) 分隔線，將於目前 {count} 個轉檔工作完成後中斷...",
         "log_stop_after_current_cancelled": "  [取消排程中斷] 已移除中斷 (Stop) 分隔線，繼續轉檔後續佇列.",
         "log_batch_stopped_after_current": "\n已在目前轉檔工作完成後中斷! 成功 {success} / {total} 個檔案 (總耗時: {elapsed}).",
@@ -561,6 +596,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "lbl_overall_prog": "总体进度:",
         "prog_eta_fmt": "{pct}% | 剩余约 {eta}",
         "prog_initializing": "初始化中...",
+        "prog_avg_fps_short": "均",
         "prog_done_elapsed_fmt": "100% | 总耗时 {elapsed}",
         "btn_save_queue": "💾 保存列表",
         "btn_load_queue": "📂 读取列表",
@@ -665,9 +701,9 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "log_cannot_remove_processing": "  [提示] 正在转码中的项目无法移除.",
         "log_remove_skip_processing_note": " (保留正在转码中项目)",
         "log_removed_during_run": "  [移除项目] 已从列表移除 {count} 个项目{skip_note}",
-        "log_saved_queue": "  [保存列表] 已保存 {count} 个文件与预读信息至: {path}",
-        "log_miss_note_paren": " (跳过 {count} 个不存在的文件)",
-        "log_loaded_queue": "  [读取列表] 已载入 {count} 个文件{miss_note}: {path}",
+        "log_saved_queue": "  ✔ 已保存列表 ({count} 项): {path}",
+        "log_miss_note_paren": " (跳过 {count} 个不存在)",
+        "log_loaded_queue": "  ✔ 已读取列表 ({count} 项{miss_note}): {path}",
         "log_miss_note_comma": ", 跳过 {count} 个已不存在的文件",
         "log_autoload_done": "[自动还原] 已读入上次未完成列表 (共 {count} 个文件{miss_note}).",
         "log_drop_dups_only": "  [提示] 拖放的 {count} 个文件已在列表中, 跳过重复项目.",
@@ -690,16 +726,18 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "mode_cfr_static": "CFR {fps} FPS (静态图, 改用指定 FPS)",
         "mode_cfr": "CFR {fps} FPS",
         "mode_video_src": "沿用源帧率 ({fps} FPS)",
-        "log_file_spec": "  -> 分辨率: {src_w}x{src_h} -> {dst_w}x{dst_h} ({size_desc}) | 输出模式: {mode}",
-        "log_auto_crop_detected": "  -> 自动裁剪: {src_w}x{src_h} -> {crop_w}x{crop_h} (上:{top} 下:{bottom} 左:{left} 右:{right})",
-        "log_auto_crop_none": "  -> 自动裁剪: 未检测到黑边, 保持原画面",
+        "log_file_spec": "  {src_w}x{src_h} → {dst_w}x{dst_h} ({size_desc}) | {mode}",
+        "log_auto_crop_detected": "  裁剪 {src_w}x{src_h} → {crop_w}x{crop_h} (上:{top} 下:{bottom} 左:{left} 右:{right})",
+        "log_auto_crop_none": "  裁剪: 无黑边",
         "log_audio_transcode_compat": "  [提示] 源音频 ({codec}) 与 MP4 不兼容, 自动转码为 AAC {kbps} kbps.",
+        "log_audio_sync_gap": "  [音频同步] 于 {ts}s 检测到 {gap_ms}ms 音频缺口，已补齐静音维持 VFR 同步.",
+        "log_audio_sync_trim": "  [音频同步] 检测到源音频总长超出视频 {drift_ms}ms，已裁剪尾端维持同步.",
         "log_skipped_corrupt_packets": "  [提示] 已跳过源损坏数据包 ({detail}), 其余内容正常完成转码.",
         "corrupt_pkt_video": "视频 {count} 个",
         "corrupt_pkt_audio": "音频 {count} 个",
-        "log_delete_skip_same_file": "  -> 目标文件已覆盖原文件, 跳过删除原文件: {name}",
-        "log_renamed_back_source": "  -> 完成文件已更名为原文件名: {path}",
-        "log_rename_back_warn": "  [警告] 无法将完成文件更名为原文件名 ({name}): {err}",
+        "log_delete_skip_same_file": "  已覆盖原文件 (跳过删除): {name}",
+        "log_renamed_back_source": "  ✔ {path} (已覆盖原文件名)",
+        "log_rename_back_warn": "  [警告] 无法更名为原文件名 ({name}): {err}",
         "log_no_webp_batch": "找不到任何待转码的支持文件.",
         "fps_desc_vfr": "自动沿用原文件延迟 VFR (备用 {fps} FPS)",
         "fps_desc_cfr": "{fps} FPS (CFR)",
@@ -707,19 +745,20 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "log_ffmpeg_args_note": " | 自定义参数: {args}",
         "log_encoder_effective": "  -> 实际编码参数: {codec} | {params}",
         "log_encoder_ignored_opts": "  [警告] 编码器 ({codec}) 未应用／忽略以下参数: {ignored}",
-        "log_batch_start": "共 {total} 个文件, 编码器 {encoder} / preset={preset} / 同时转码 {workers} / {fps_desc} / {size_desc}{ffmpeg_note} 开始转码 (删原文件: {del_status} / 预览: {prev_status}; 转码中可随时拖放新增文件)...\n",
-        "log_processing_file": "[{idx}/{total}] 处理中: {name}",
-        "log_missing_source": "  [错误] 找不到源文件 (可能已被移动或删除): {path}",
-        "log_aborted_file": "  -> 已中断并清除未完成文件: {name}",
-        "log_done_file": "  -> 完成: {path}",
-        "log_deleted_source": "  -> 已删除原文件: {name}",
-        "log_deleted_source_recycle": "  -> 已将原文件移至回收站: {name}",
-        "log_deleted_source_virtual": "  -> 原文件位于虚拟磁盘 ({reason}), 已永久删除原文件: {name}",
+        "log_batch_start": "▶ 开始转码 ({total} 个) | {encoder} ({preset}) | 并行 {workers} | {fps_desc} | {size_desc}{ffmpeg_note}\n  删原文件: {del_status} | 预览: {prev_status}",
+        "log_processing_file": "[{idx}/{total}] ▶ {name}",
+        "log_missing_source": "  [错误] 找不到源文件: {path}",
+        "log_aborted_file": "  ⏹ 已中断并清除: {name}",
+        "log_done_file": "  ✔ {path}",
+        "log_avg_fps_note": " | 均 {fps} FPS",
+        "log_deleted_source": "  🗑 已删除原文件: {name}",
+        "log_deleted_source_recycle": "  🗑 已移至回收站: {name}",
+        "log_deleted_source_virtual": "  🗑 虚拟磁盘({reason})已删除: {name}",
         "log_delete_warn": "  [警告] 无法删除原文件 ({name}): {err}",
         "log_convert_err": "  [错误] 转码失败: {err}",
-        "log_skipped_exists": "  -> 已跳过 (目标文件已存在): {name}",
-        "log_renamed_output": "  -> 目标文件已存在, 改存为: {name}",
-        "log_overwrite_mp4_target": "  -> 目标文件已存在, 将覆盖 (保留原文件): {name}",
+        "log_skipped_exists": "  ⏭ 已跳过 (目标已存在): {name}",
+        "log_renamed_output": "  改存为: {name}",
+        "log_overwrite_mp4_target": "  将覆盖目标 (保留原文件): {name}",
         "log_batch_aborted": "\n转码已中断! 已完成 {success} / {total} 个文件.",
         "log_batch_aborted_skip": "\n转码已中断! 成功 {success} / 跳过 {skipped} / 共 {total} 个文件.",
         "log_batch_finished": "\n全部处理完成! 成功 {success} / {total} 个文件 (总耗时: {elapsed}).",
@@ -731,7 +770,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "log_merge_group_dissolved": "  [提示] 因文件顺序变更或移除, 已自动解除 {count} 个合并分组.",
         "log_merge_start": "  [开始合并] 依序合并 {count} 个文件 -> {name}...",
         "log_merge_reencode": "  [提示] 源编码参数不一致, 自动改用重新编码合并: {name}",
-        "log_merge_done": "  -> 合并完成: {path}",
+        "log_merge_done": "  ✔ 合并完成: {path}",
         "log_merge_deleted_parts": "  -> 已删除 {count} 个合并来源单文件 MP4.",
         "log_merge_skipped_exists": "  -> 合并已跳过 (目标文件已存在): {name}",
         "log_merge_renamed_output": "  -> 合并目标文件已存在, 改存为: {name}",
@@ -765,19 +804,18 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "menu_text_paste": "粘贴",
         "menu_text_delete": "删除",
         "menu_text_select_all": "全选",
+        "menu_log_open_file": "▶ 打开文件",
+        "menu_log_copy_path": "📋 复制完整路径",
+        "menu_log_clear": "🧹 清空记录",
+        "msg_open_file_err": "无法打开文件:\n{err}",
         "preview_waking_drive": "磁盘唤醒中，请稍候... ({drive})",
         "log_waking_drive": "  [提示] 磁盘 ({drive}) 正在唤醒中，等待就绪后继续读取...",
         "log_drive_wake_timeout": "  [警告] 磁盘 ({drive}) 唤醒超时或当前无法访问: {path}",
         "btn_stop_scheduled": "中断 (排程中)",
         "queue_stop_divider": "⏹ 中断 (Stop)",
-        "dlg_stop_title": "中断转码",
-        "dlg_stop_prompt": "当前有 {count} 个文件正在转码中，请选择中断方式：",
-        "dlg_stop_hint": "• 立即中断：立刻停止并清除未完成临时文件\n• 当前转码后中断：等当前转码中任务全部完成后再中断，并在列表中插入中断 (Stop) 分隔线",
-        "dlg_stop_scheduled_prompt": "已排程于当前 {count} 个转码任务完成后中断。",
         "btn_stop_now": "立即中断",
         "btn_stop_after_current": "当前转码后中断",
         "btn_cancel_stop_after": "取消排程中断 (继续转码)",
-        "dlg_stop_close": "关闭",
         "log_stop_after_current": "  [排程中断] 已插入中断 (Stop) 分隔线，将于当前 {count} 个转码任务完成后中断...",
         "log_stop_after_current_cancelled": "  [取消排程中断] 已移除中断 (Stop) 分隔线，继续转码后续队列.",
         "log_batch_stopped_after_current": "\n已在当前转码任务完成后中断! 成功 {success} / {total} 个文件 (总耗时: {elapsed}).",
@@ -843,6 +881,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "lbl_overall_prog": "Overall:",
         "prog_eta_fmt": "{pct}% | ETA {eta}",
         "prog_initializing": "Initializing...",
+        "prog_avg_fps_short": "Avg ",
         "prog_done_elapsed_fmt": "100% | Elapsed {elapsed}",
         "btn_save_queue": "💾 Save List",
         "btn_load_queue": "📂 Load List",
@@ -947,9 +986,9 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "log_cannot_remove_processing": "  [Info] Item(s) currently converting cannot be removed.",
         "log_remove_skip_processing_note": " (kept currently converting item(s))",
         "log_removed_during_run": "  [Queue Removed] Removed {count} item(s) from list{skip_note}",
-        "log_saved_queue": "  [Save List] Saved {count} item(s) with metadata to: {path}",
-        "log_miss_note_paren": " (skipped {count} missing file(s))",
-        "log_loaded_queue": "  [Load List] Loaded {count} file(s){miss_note}: {path}",
+        "log_saved_queue": "  ✔ Saved list ({count}): {path}",
+        "log_miss_note_paren": " ({count} missing)",
+        "log_loaded_queue": "  ✔ Loaded list ({count}{miss_note}): {path}",
         "log_miss_note_comma": ", skipped {count} missing file(s)",
         "log_autoload_done": "[Auto-restore] Loaded previous unfinished list ({count} file(s){miss_note}).",
         "log_drop_dups_only": "  [Info] All {count} dropped file(s) are already in the list.",
@@ -972,16 +1011,18 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "mode_cfr_static": "CFR {fps} FPS (static image, using fallback FPS)",
         "mode_cfr": "CFR {fps} FPS",
         "mode_video_src": "Source ({fps} FPS)",
-        "log_file_spec": "  -> Resolution: {src_w}x{src_h} -> {dst_w}x{dst_h} ({size_desc}) | Mode: {mode}",
-        "log_auto_crop_detected": "  -> Auto Crop: {src_w}x{src_h} -> {crop_w}x{crop_h} (T:{top} B:{bottom} L:{left} R:{right})",
-        "log_auto_crop_none": "  -> Auto Crop: No black bars detected, keeping full frame",
+        "log_file_spec": "  {src_w}x{src_h} → {dst_w}x{dst_h} ({size_desc}) | {mode}",
+        "log_auto_crop_detected": "  Crop {src_w}x{src_h} → {crop_w}x{crop_h} (T:{top} B:{bottom} L:{left} R:{right})",
+        "log_auto_crop_none": "  Crop: no black bars",
         "log_audio_transcode_compat": "  [Info] Source audio ({codec}) is not MP4-compatible; transcoding to AAC {kbps} kbps.",
+        "log_audio_sync_gap": "  [A/V Sync] Detected {gap_ms}ms audio gap at {ts}s; inserted silence for VFR sync.",
+        "log_audio_sync_trim": "  [A/V Sync] Audio exceeded video by {drift_ms}ms; trimmed tail for sync.",
         "log_skipped_corrupt_packets": "  [Info] Skipped corrupt source packet(s) ({detail}) and completed conversion.",
         "corrupt_pkt_video": "video: {count}",
         "corrupt_pkt_audio": "audio: {count}",
-        "log_delete_skip_same_file": "  -> Output replaced source file; skipping source deletion: {name}",
-        "log_renamed_back_source": "  -> Renamed output file to original name: {path}",
-        "log_rename_back_warn": "  [Warning] Could not rename output to original name ({name}): {err}",
+        "log_delete_skip_same_file": "  Replaced source (skip delete): {name}",
+        "log_renamed_back_source": "  ✔ {path} (replaced source)",
+        "log_rename_back_warn": "  [Warning] Rename failed ({name}): {err}",
         "log_no_webp_batch": "No pending media files found.",
         "fps_desc_vfr": "Source VFR (fallback {fps} FPS)",
         "fps_desc_cfr": "{fps} FPS (CFR)",
@@ -989,19 +1030,20 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "log_ffmpeg_args_note": " | Custom args: {args}",
         "log_encoder_effective": "  -> Effective encoder args: {codec} | {params}",
         "log_encoder_ignored_opts": "  [Warning] Encoder ({codec}) ignored unrecognized option(s): {ignored}",
-        "log_batch_start": "Starting conversion of {total} file(s), encoder={encoder} / preset={preset} / parallel {workers} / {fps_desc} / {size_desc}{ffmpeg_note} (delete source: {del_status} / preview: {prev_status}; drop files anytime to append)...\n",
-        "log_processing_file": "[{idx}/{total}] Processing: {name}",
-        "log_missing_source": "  [Error] Source file not found (moved or deleted): {path}",
-        "log_aborted_file": "  -> Aborted and removed incomplete file: {name}",
-        "log_done_file": "  -> Done: {path}",
-        "log_deleted_source": "  -> Deleted source: {name}",
-        "log_deleted_source_recycle": "  -> Moved source to Recycle Bin: {name}",
-        "log_deleted_source_virtual": "  -> Source on virtual drive ({reason}), permanently deleted: {name}",
+        "log_batch_start": "▶ Start ({total} files) | {encoder} ({preset}) | x{workers} | {fps_desc} | {size_desc}{ffmpeg_note}\n  Delete src: {del_status} | Preview: {prev_status}",
+        "log_processing_file": "[{idx}/{total}] ▶ {name}",
+        "log_missing_source": "  [Error] Missing source: {path}",
+        "log_aborted_file": "  ⏹ Aborted: {name}",
+        "log_done_file": "  ✔ {path}",
+        "log_avg_fps_note": " | Avg {fps} FPS",
+        "log_deleted_source": "  🗑 Deleted source: {name}",
+        "log_deleted_source_recycle": "  🗑 Recycled source: {name}",
+        "log_deleted_source_virtual": "  🗑 Virtual({reason}) deleted: {name}",
         "log_delete_warn": "  [Warning] Could not delete source ({name}): {err}",
         "log_convert_err": "  [Error] Conversion failed: {err}",
-        "log_skipped_exists": "  -> Skipped (target already exists): {name}",
-        "log_renamed_output": "  -> Target exists, saving as: {name}",
-        "log_overwrite_mp4_target": "  -> Target exists, overwriting (source protected): {name}",
+        "log_skipped_exists": "  ⏭ Skipped (exists): {name}",
+        "log_renamed_output": "  Save as: {name}",
+        "log_overwrite_mp4_target": "  Overwrite target (source kept): {name}",
         "log_batch_aborted": "\nConversion aborted! Completed {success} / {total} file(s).",
         "log_batch_aborted_skip": "\nConversion aborted! Succeeded: {success} / Skipped: {skipped} / Total: {total}.",
         "log_batch_finished": "\nAll done! Succeeded: {success} / {total} file(s) (Elapsed: {elapsed}).",
@@ -1013,7 +1055,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "log_merge_group_dissolved": "  [Info] Auto-unmerged {count} group(s) due to item change or removal.",
         "log_merge_start": "  [Merging] Merging {count} file(s) in order -> {name}...",
         "log_merge_reencode": "  [Info] Codec parameters differ, falling back to re-encode merge: {name}",
-        "log_merge_done": "  -> Merged: {path}",
+        "log_merge_done": "  ✔ Merged: {path}",
         "log_merge_deleted_parts": "  -> Deleted {count} intermediate part MP4 file(s).",
         "log_merge_skipped_exists": "  -> Merge skipped (target already exists): {name}",
         "log_merge_renamed_output": "  -> Merge target exists, saving as: {name}",
@@ -1047,19 +1089,18 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "menu_text_paste": "Paste",
         "menu_text_delete": "Delete",
         "menu_text_select_all": "Select All",
+        "menu_log_open_file": "▶ Open File",
+        "menu_log_copy_path": "📋 Copy Full Path",
+        "menu_log_clear": "🧹 Clear Log",
+        "msg_open_file_err": "Failed to open file:\n{err}",
         "preview_waking_drive": "Waking up drive ({drive}), please wait...",
         "log_waking_drive": "  [Info] Drive ({drive}) is waking up; waiting for it to become ready...",
         "log_drive_wake_timeout": "  [Warning] Timed out waiting for drive ({drive}) to wake up: {path}",
         "btn_stop_scheduled": "Stop (Queued)",
         "queue_stop_divider": "⏹ Stop",
-        "dlg_stop_title": "Stop Conversion",
-        "dlg_stop_prompt": "{count} file(s) are currently converting. Choose how to stop:",
-        "dlg_stop_hint": "• Stop Immediately: abort right now and remove incomplete temp files\n• Stop After Current: finish all active file(s) first and insert a Stop divider in the queue",
-        "dlg_stop_scheduled_prompt": "Scheduled to stop after the current {count} active conversion(s) finish.",
         "btn_stop_now": "Stop Immediately",
         "btn_stop_after_current": "Stop After Current",
         "btn_cancel_stop_after": "Cancel Stop (Continue)",
-        "dlg_stop_close": "Close",
         "log_stop_after_current": "  [Stop Scheduled] Inserted Stop divider; will stop after the current {count} conversion(s) finish...",
         "log_stop_after_current_cancelled": "  [Stop Cancelled] Removed Stop divider; continuing remaining queue.",
         "log_batch_stopped_after_current": "\nStopped after current conversion(s) finished! Succeeded: {success} / {total} file(s) (Elapsed: {elapsed}).",
@@ -1125,6 +1166,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "lbl_overall_prog": "全体の進捗:",
         "prog_eta_fmt": "{pct}% | 残り約 {eta}",
         "prog_initializing": "初期化中...",
+        "prog_avg_fps_short": "平均",
         "prog_done_elapsed_fmt": "100% | 所要時間 {elapsed}",
         "btn_save_queue": "💾 リスト保存",
         "btn_load_queue": "📂 リスト読込",
@@ -1229,9 +1271,9 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "log_cannot_remove_processing": "  [情報] 変換中の項目は削除できません.",
         "log_remove_skip_processing_note": " (変換中の項目は保持)",
         "log_removed_during_run": "  [リスト削除] リストから {count} 件を削除しました{skip_note}",
-        "log_saved_queue": "  [リスト保存] {count} 件と事前情報を保存しました: {path}",
-        "log_miss_note_paren": " (存在しない {count} 件をスキップ)",
-        "log_loaded_queue": "  [リスト読込] {count} 件を読み込みました{miss_note}: {path}",
+        "log_saved_queue": "  ✔ リスト保存 ({count} 件): {path}",
+        "log_miss_note_paren": " (不在 {count} 件)",
+        "log_loaded_queue": "  ✔ リスト読込 ({count} 件{miss_note}): {path}",
         "log_miss_note_comma": ", 存在しない {count} 件をスキップ",
         "log_autoload_done": "[自動復元] 前回の未完了リストを読み込みました (計 {count} 件{miss_note}).",
         "log_drop_dups_only": "  [情報] ドロップされた {count} 件は既にリストにあります.",
@@ -1254,16 +1296,18 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "mode_cfr_static": "CFR {fps} FPS (静止画のため指定 FPS を使用)",
         "mode_cfr": "CFR {fps} FPS",
         "mode_video_src": "元フレームレート維持 ({fps} FPS)",
-        "log_file_spec": "  -> 解像度: {src_w}x{src_h} -> {dst_w}x{dst_h} ({size_desc}) | 出力モード: {mode}",
-        "log_auto_crop_detected": "  -> 自動トリミング: {src_w}x{src_h} -> {crop_w}x{crop_h} (上:{top} 下:{bottom} 左:{left} 右:{right})",
-        "log_auto_crop_none": "  -> 自動トリミング: 黒帯なし、元のサイズを維持",
+        "log_file_spec": "  {src_w}x{src_h} → {dst_w}x{dst_h} ({size_desc}) | {mode}",
+        "log_auto_crop_detected": "  トリミング {src_w}x{src_h} → {crop_w}x{crop_h} (上:{top} 下:{bottom} 左:{left} 右:{right})",
+        "log_auto_crop_none": "  トリミング: 黒帯なし",
         "log_audio_transcode_compat": "  [情報] 元の音声 ({codec}) は MP4 非互換のため AAC {kbps} kbps で再エンコードします.",
+        "log_audio_sync_gap": "  [音ズレ補正] {ts}s で {gap_ms}ms の音声欠落を検出し、無音を補完して VFR 同期を維持しました.",
+        "log_audio_sync_trim": "  [音ズレ補正] 音声長が映像より {drift_ms}ms 超過したため末尾を調整しました.",
         "log_skipped_corrupt_packets": "  [情報] ソースの破損パケット ({detail}) をスキップして変換を完了しました.",
         "corrupt_pkt_video": "映像 {count} 件",
         "corrupt_pkt_audio": "音声 {count} 件",
-        "log_delete_skip_same_file": "  -> 元ファイルを上書きしたため削除をスキップしました: {name}",
-        "log_renamed_back_source": "  -> 変換後ファイルを元のファイル名に変更しました: {path}",
-        "log_rename_back_warn": "  [警告] 変換後ファイルを元のファイル名に変更できませんでした ({name}): {err}",
+        "log_delete_skip_same_file": "  元ファイル上書き (削除スキップ): {name}",
+        "log_renamed_back_source": "  ✔ {path} (元ファイル名に置換)",
+        "log_rename_back_warn": "  [警告] リネーム失敗 ({name}): {err}",
         "log_no_webp_batch": "変換対象の対応ファイルが見つかりません.",
         "fps_desc_vfr": "元フレーム遅延 VFR (予備 {fps} FPS)",
         "fps_desc_cfr": "{fps} FPS (CFR)",
@@ -1271,19 +1315,20 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "log_ffmpeg_args_note": " | カスタム引数: {args}",
         "log_encoder_effective": "  -> 実際のエンコード引数: {codec} | {params}",
         "log_encoder_ignored_opts": "  [警告] エンコーダ ({codec}) で無視された引数: {ignored}",
-        "log_batch_start": "計 {total} 件のファイルを変換開始, エンコーダ={encoder} / preset={preset} / 同時変換 {workers} / {fps_desc} / {size_desc}{ffmpeg_note} (元削除: {del_status} / プレビュー: {prev_status}; 変換中もファイル追加可能)...\n",
-        "log_processing_file": "[{idx}/{total}] 処理中: {name}",
-        "log_missing_source": "  [エラー] 元ファイルが見つかりません (移動または削除済みの可能性): {path}",
-        "log_aborted_file": "  -> 中止して未完了ファイルを削除しました: {name}",
-        "log_done_file": "  -> 完了: {path}",
-        "log_deleted_source": "  -> 元ファイルを削除しました: {name}",
-        "log_deleted_source_recycle": "  -> 元ファイルをゴミ箱へ移動しました: {name}",
-        "log_deleted_source_virtual": "  -> 仮想ドライブ上の元ファイル ({reason}) を完全に削除しました: {name}",
+        "log_batch_start": "▶ 変換開始 ({total} 件) | {encoder} ({preset}) | 同時 {workers} | {fps_desc} | {size_desc}{ffmpeg_note}\n  元削除: {del_status} | プレビュー: {prev_status}",
+        "log_processing_file": "[{idx}/{total}] ▶ {name}",
+        "log_missing_source": "  [エラー] 元ファイル不在: {path}",
+        "log_aborted_file": "  ⏹ 中止: {name}",
+        "log_done_file": "  ✔ {path}",
+        "log_avg_fps_note": " | 平均 {fps} FPS",
+        "log_deleted_source": "  🗑 元削除: {name}",
+        "log_deleted_source_recycle": "  🗑 ごみ箱へ移動: {name}",
+        "log_deleted_source_virtual": "  🗑 仮想ドライブ({reason})削除: {name}",
         "log_delete_warn": "  [警告] 元ファイルを削除できませんでした ({name}): {err}",
         "log_convert_err": "  [エラー] 変換失敗: {err}",
-        "log_skipped_exists": "  -> スキップ (出力先が既に存在): {name}",
-        "log_renamed_output": "  -> 出力先が存在するため別名保存: {name}",
-        "log_overwrite_mp4_target": "  -> 出力先が存在するため上書きします (元ファイル保護): {name}",
+        "log_skipped_exists": "  ⏭ スキップ (既存): {name}",
+        "log_renamed_output": "  別名保存: {name}",
+        "log_overwrite_mp4_target": "  上書き保存 (元ファイル保護): {name}",
         "log_batch_aborted": "\n変換を中止しました! 完了: {success} / {total} 件.",
         "log_batch_aborted_skip": "\n変換を中止しました! 成功: {success} / スキップ: {skipped} / 計 {total} 件.",
         "log_batch_finished": "\nすべて完了しました! 成功: {success} / {total} 件 (所要時間: {elapsed}).",
@@ -1295,7 +1340,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "log_merge_group_dissolved": "  [情報] 並び替えまたは削除により {count} 件の結合グループを自動解除しました.",
         "log_merge_start": "  [結合開始] {count} 件を順番に結合中 -> {name}...",
         "log_merge_reencode": "  [情報] コーデック設定が異なるため再エンコードで結合します: {name}",
-        "log_merge_done": "  -> 結合完了: {path}",
+        "log_merge_done": "  ✔ 結合完了: {path}",
         "log_merge_deleted_parts": "  -> 結合元の単体 MP4 を {count} 件削除しました.",
         "log_merge_skipped_exists": "  -> 結合をスキップ (出力先が既に存在): {name}",
         "log_merge_renamed_output": "  -> 結合先が存在するため別名保存: {name}",
@@ -1329,19 +1374,18 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "menu_text_paste": "貼り付け",
         "menu_text_delete": "削除",
         "menu_text_select_all": "すべて選択",
+        "menu_log_open_file": "▶ ファイルを開く",
+        "menu_log_copy_path": "📋 フルパスをコピー",
+        "menu_log_clear": "🧹 ログをクリア",
+        "msg_open_file_err": "ファイルを開けませんでした:\n{err}",
         "preview_waking_drive": "ドライブ ({drive}) を起動中、お待ちください...",
         "log_waking_drive": "  [情報] ドライブ ({drive}) がスリープ復帰中です。準備完了まで待機します...",
         "log_drive_wake_timeout": "  [警告] ドライブ ({drive}) の復帰がタイムアウトしたかアクセスできません: {path}",
         "btn_stop_scheduled": "中止 (予約中)",
         "queue_stop_divider": "⏹ 中断 (Stop)",
-        "dlg_stop_title": "変換の中止",
-        "dlg_stop_prompt": "現在 {count} 件のファイルを変換中です。中止方法を選択してください：",
-        "dlg_stop_hint": "• 今すぐ中止：直ちに停止して未完了の一時ファイルを削除します\n• 現在の変換後に中止：変換中の処理がすべて完了してから停止し、リストに中断 (Stop) 区切り線を挿入します",
-        "dlg_stop_scheduled_prompt": "現在の {count} 件の変換完了後に中止するよう予約されています。",
         "btn_stop_now": "今すぐ中止",
         "btn_stop_after_current": "現在の変換後に中止",
         "btn_cancel_stop_after": "中止予約を解除 (続行)",
-        "dlg_stop_close": "閉じる",
         "log_stop_after_current": "  [中止予約] 中断 (Stop) 区切り線を挿入しました。現在の {count} 件の変換完了後に中止します...",
         "log_stop_after_current_cancelled": "  [中止予約解除] 中断 (Stop) 区切り線を削除し、残りの変換を続行します.",
         "log_batch_stopped_after_current": "\n現在の変換完了後に中止しました! 成功: {success} / {total} 件 (所要時間: {elapsed}).",
@@ -3478,6 +3522,821 @@ def delete_source_file(
   return done_result
 
 
+class _ManagedAVContainer:
+  """綁定 PyAV 容器與底層大緩衝檔案物件，確保無論 context manager 或手動 close() 皆先關容器再完整沖刷關閉檔案句柄"""
+
+  __slots__ = ("_container", "_file_obj", "_closed")
+
+  def __init__(self, container, file_obj):
+    self._container = container
+    self._file_obj = file_obj
+    self._closed = False
+
+  def __enter__(self):
+    return self
+
+  def __exit__(self, exc_type, exc_val, exc_tb):
+    self.close()
+    return False
+
+  def close(self) -> None:
+    if self._closed:
+      return
+    self._closed = True
+    container_exc: BaseException | None = None
+    try:
+      if self._container is not None:
+        self._container.close()
+    except BaseException as exc:
+      container_exc = exc
+    finally:
+      fh = self._file_obj
+      self._file_obj = None
+      self._container = None
+      if fh is not None:
+        fh_exc: BaseException | None = None
+        try:
+          if hasattr(fh, "writable") and fh.writable():
+            fh.flush()
+        except BaseException as exc:
+          fh_exc = exc
+        finally:
+          try:
+            fh.close()
+          except BaseException as exc:
+            if fh_exc is None:
+              fh_exc = exc
+        if container_exc is None and fh_exc is not None:
+          raise fh_exc
+    if container_exc is not None:
+      raise container_exc
+
+  def __getattr__(self, name: str):
+    return getattr(self._container, name)
+
+
+def _safe_file_size(file_path: Path) -> int | None:
+  """安全取得檔案位元組大小（失敗回傳 None）"""
+  try:
+    return int(file_path.stat().st_size)
+  except OSError:
+    return None
+
+
+def _write_all_raw(raw_fh, data) -> int:
+  """保證無緩衝 RawIO 將所有位元組完整寫出（處理作業系統偶發短寫入）"""
+  mv = memoryview(data)
+  total = len(mv)
+  written = 0
+  while written < total:
+    n = raw_fh.write(mv[written:])
+    if n is None or n <= 0:
+      raise OSError("Short write on unbuffered output stream")
+    written += n
+  return written
+
+
+def _compute_decode_queue_size(
+    width: int, height: int, worker_count: int = 1
+) -> int:
+  """依輸出解析度與並行數動態調整解碼／編碼管線佇列深度，兼顧平順吞吐與記憶體上限"""
+  area = max(1, int(width) * int(height))
+  w = max(1, int(worker_count))
+  if area <= 1920 * 1080:
+    return 24 if w <= 2 else 16
+  if area <= 2560 * 1440:
+    return 16 if w <= 2 else 12
+  return 12 if w <= 2 else 8
+
+
+class _AsyncPrefetchReader:
+  """背景非同步大塊預讀檔案包裝器：
+  - 開檔與隨機跳轉（如 MP4 讀取檔尾 moov）期間採輕量小塊直讀，零浪費預讀
+  - 進入順序解封裝後自動啟用背景執行緒雙槽乒乓預讀（單檔最高 2×32MB=64MB、4 檔併行 2×8MB=16MB）
+  - FFmpeg AVIO 以 1MB 小塊從記憶體切片取用，縮短 GIL 持有時間並消除同步補讀造成的 FPS 腰斬抖動
+  """
+
+  def __init__(
+      self,
+      raw_fh,
+      chunk_size: int,
+      avio_buf_size: int = LARGE_IO_AVIO_READ_BYTES,
+      file_size: int | None = None,
+      max_chunks: int = 2,
+  ):
+    self._raw = raw_fh
+    self._chunk_size = max(256 * 1024, int(chunk_size))
+    self._avio_buf_size = max(64 * 1024, min(int(avio_buf_size), self._chunk_size))
+    self._max_chunks = max(2, int(max_chunks))
+    if file_size is not None and file_size >= 0:
+      self._file_size = int(file_size)
+    else:
+      try:
+        self._file_size = int(os.fstat(raw_fh.fileno()).st_size)
+      except (OSError, AttributeError, ValueError):
+        cur = raw_fh.tell()
+        self._file_size = int(raw_fh.seek(0, os.SEEK_END))
+        raw_fh.seek(cur, os.SEEK_SET)
+
+    self._io_lock = threading.Lock()
+    self._state_lock = threading.Lock()
+    self._cond = threading.Condition(self._state_lock)
+
+    self._pos: int = 0
+    self._raw_pos: int = 0
+    self._gen: int = 0
+    self._chunks: deque[tuple[int, bytes]] = deque()
+    self._prev_chunk: tuple[int, bytes] | None = None
+    self._seq_bytes: int = 0
+    self._seq_trigger_bytes: int = self._avio_buf_size * 2
+    self._prefetch_enabled: bool = False
+    self._prefetch_step: int = 0
+    self._seek_miss_count: int = 0
+    self._prefetch_disabled_by_seeks: bool = False
+    self._next_fetch_pos: int = 0
+    self._eof_reached: bool = False
+    self._eof_offset: int = self._file_size
+    self._err: BaseException | None = None
+    self._closed: bool = False
+    self._thread: threading.Thread | None = None
+
+  def _ensure_thread_locked(self) -> None:
+    if self._thread is None and not self._closed:
+      t = threading.Thread(
+          target=self._prefetch_worker,
+          name="webp2mp4-async-reader",
+          daemon=True,
+      )
+      self._thread = t
+      t.start()
+
+  def _next_prefetch_chunk_size_locked(self) -> int:
+    """漸進放大預讀塊（首塊 4MB -> 16MB -> 目標塊大小），降低起步延遲且避免誤判短讀浪費"""
+    step = self._prefetch_step
+    self._prefetch_step = step + 1
+    if step == 0:
+      return min(self._chunk_size, 4 * 1024 * 1024)
+    if step == 1:
+      return min(self._chunk_size, 16 * 1024 * 1024)
+    return self._chunk_size
+
+  def _prefetch_worker(self) -> None:
+    while True:
+      with self._cond:
+        while not self._closed:
+          if (
+              self._prefetch_enabled
+              and not self._eof_reached
+              and self._err is None
+              and len(self._chunks) < self._max_chunks
+          ):
+            break
+          self._cond.wait(timeout=0.1)
+        if self._closed:
+          return
+        my_gen = self._gen
+        fetch_pos = self._next_fetch_pos
+        read_len = self._next_prefetch_chunk_size_locked()
+
+      data = b""
+      read_err: BaseException | None = None
+      with self._io_lock:
+        with self._state_lock:
+          if self._closed or self._gen != my_gen or not self._prefetch_enabled:
+            continue
+        try:
+          if self._raw_pos != fetch_pos:
+            self._raw.seek(fetch_pos, os.SEEK_SET)
+            self._raw_pos = fetch_pos
+          raw_data = self._raw.read(read_len)
+          data = raw_data if raw_data else b""
+          self._raw_pos = fetch_pos + len(data)
+        except BaseException as exc:
+          read_err = exc
+
+      with self._cond:
+        if self._closed:
+          return
+        if self._gen != my_gen:
+          continue
+        if read_err is not None:
+          self._err = read_err
+          self._eof_reached = True
+        elif not data:
+          self._eof_reached = True
+          self._eof_offset = fetch_pos
+        else:
+          self._chunks.append((fetch_pos, data))
+          self._next_fetch_pos = fetch_pos + len(data)
+        self._cond.notify_all()
+
+  def _read_some(self, max_bytes: int) -> bytes:
+    if max_bytes == 0:
+      return b""
+    while True:
+      direct_pos: int | None = None
+      direct_len: int = 0
+      direct_gen: int = 0
+      with self._cond:
+        if self._closed:
+          raise ValueError("I/O operation on closed file.")
+        if self._err is not None:
+          raise self._err
+
+        # 若剛微幅往回跳至上一塊快取，直接命中避免清空預讀管線
+        if self._prev_chunk is not None:
+          p_start, p_data = self._prev_chunk
+          if p_start <= self._pos < p_start + len(p_data):
+            off = self._pos - p_start
+            take = min(max_bytes, len(p_data) - off)
+            out = p_data[off : off + take]
+            self._pos += take
+            self._seq_bytes += take
+            return out
+
+        # 清理已被越過的前段快取塊（保留最後 1 塊供輕微回跳命中）
+        while self._chunks:
+          c_start, c_data = self._chunks[0]
+          if self._pos >= c_start + len(c_data):
+            self._prev_chunk = self._chunks.popleft()
+            self._cond.notify_all()
+          else:
+            break
+
+        # 命中記憶體快取：直接切片回傳，零磁碟等待
+        if self._chunks:
+          c_start, c_data = self._chunks[0]
+          if c_start <= self._pos < c_start + len(c_data):
+            off = self._pos - c_start
+            take = min(max_bytes, len(c_data) - off)
+            out = c_data[off : off + take]
+            self._pos += take
+            self._seq_bytes += take
+            if self._pos >= c_start + len(c_data):
+              self._prev_chunk = self._chunks.popleft()
+              self._cond.notify_all()
+            return out
+
+        if self._eof_reached and self._pos >= self._eof_offset:
+          return b""
+
+        if self._prefetch_enabled:
+          if not self._chunks and self._next_fetch_pos != self._pos:
+            self._gen += 1
+            self._next_fetch_pos = self._pos
+            self._eof_reached = False
+            self._cond.notify_all()
+          self._ensure_thread_locked()
+          self._cond.wait(timeout=0.05)
+          continue
+
+        # 尚未確認進入連續解封裝前，以小塊同步直讀避免對檔尾 moov 探測造成預讀浪費
+        direct_pos = self._pos
+        direct_len = max(1, min(max_bytes, self._avio_buf_size))
+        direct_gen = self._gen
+
+      with self._io_lock:
+        with self._state_lock:
+          if self._closed:
+            raise ValueError("I/O operation on closed file.")
+          if self._gen != direct_gen or self._pos != direct_pos:
+            continue
+        if self._raw_pos != direct_pos:
+          self._raw.seek(direct_pos, os.SEEK_SET)
+          self._raw_pos = direct_pos
+        raw_data = self._raw.read(direct_len)
+        data = raw_data if raw_data else b""
+        self._raw_pos = direct_pos + len(data)
+
+      with self._cond:
+        if self._closed:
+          raise ValueError("I/O operation on closed file.")
+        if self._gen != direct_gen or self._pos != direct_pos:
+          continue
+        if not data:
+          self._eof_reached = True
+          self._eof_offset = direct_pos
+          return b""
+        self._pos += len(data)
+        self._seq_bytes += len(data)
+        if (
+            not self._prefetch_disabled_by_seeks
+            and self._seq_bytes >= self._seq_trigger_bytes
+            and self._pos < self._file_size
+        ):
+          self._prefetch_enabled = True
+          self._prefetch_step = 0
+          self._next_fetch_pos = self._pos
+          self._eof_reached = False
+          self._ensure_thread_locked()
+          self._cond.notify_all()
+        return data
+
+  def read(self, size: int | None = -1) -> bytes:
+    if size is None or size < 0:
+      parts: list[bytes] = []
+      while True:
+        chunk = self._read_some(self._avio_buf_size)
+        if not chunk:
+          break
+        parts.append(chunk)
+      return b"".join(parts)
+    if size == 0:
+      return b""
+    return self._read_some(int(size))
+
+  def seek(self, offset: int, whence: int = os.SEEK_SET) -> int:
+    off = int(offset)
+    with self._cond:
+      if self._closed:
+        raise ValueError("I/O operation on closed file.")
+      if whence == os.SEEK_SET:
+        target = off
+      elif whence == os.SEEK_CUR:
+        if off == 0:
+          return self._pos
+        target = self._pos + off
+      elif whence == os.SEEK_END:
+        target = self._file_size + off
+      else:
+        raise ValueError(f"Invalid whence: {whence}")
+      if target < 0:
+        raise OSError(errno.EINVAL, "Invalid seek offset")
+      if target == self._pos:
+        return self._pos
+
+      # 若跳轉目標仍在已預讀的記憶體視窗（含前 1 塊）內，直接重用快取不中斷預讀管線
+      hit_cache = False
+      if self._prev_chunk is not None:
+        p_start, p_data = self._prev_chunk
+        if p_start <= target < p_start + len(p_data):
+          hit_cache = True
+      if not hit_cache:
+        for idx, (c_start, c_data) in enumerate(self._chunks):
+          if c_start <= target < c_start + len(c_data):
+            for _ in range(idx):
+              self._prev_chunk = self._chunks.popleft()
+            hit_cache = True
+            break
+
+      self._pos = target
+      if hit_cache:
+        self._cond.notify_all()
+        return self._pos
+
+      # 跳出快取視窗：若已啟用預讀後反覆發生大跨距隨機跳轉（非交錯 MP4），停用大塊預讀防止磁碟抖動
+      if self._prefetch_enabled:
+        self._seek_miss_count += 1
+        if self._seek_miss_count >= 4:
+          self._prefetch_disabled_by_seeks = True
+      self._gen += 1
+      self._chunks.clear()
+      self._prev_chunk = None
+      self._seq_bytes = 0
+      self._prefetch_enabled = False
+      self._prefetch_step = 0
+      self._next_fetch_pos = target
+      self._eof_reached = False
+      self._cond.notify_all()
+      return self._pos
+
+  def tell(self) -> int:
+    with self._state_lock:
+      if self._closed:
+        raise ValueError("I/O operation on closed file.")
+      return self._pos
+
+  def readable(self) -> bool:
+    return True
+
+  def writable(self) -> bool:
+    return False
+
+  def seekable(self) -> bool:
+    return True
+
+  def flush(self) -> None:
+    pass
+
+  @property
+  def closed(self) -> bool:
+    return self._closed
+
+  def close(self) -> None:
+    with self._cond:
+      if self._closed:
+        return
+      self._closed = True
+      self._gen += 1
+      self._chunks.clear()
+      self._prev_chunk = None
+      self._cond.notify_all()
+      thread = self._thread
+      self._thread = None
+
+    if thread is not None and thread.is_alive():
+      thread.join(timeout=10.0)
+
+    if self._io_lock.acquire(timeout=2.0):
+      try:
+        self._raw.close()
+      finally:
+        self._io_lock.release()
+    else:
+      try:
+        self._raw.close()
+      except OSError:
+        pass
+
+
+class _AsyncBufferedWriter:
+  """背景非同步批次落盤檔案包裝器：
+  - 順序寫入累積至 chunk_size 後交由獨立背景執行緒完整寫出，編碼迴圈不等待磁碟落盤
+  - tell() 與無位移 seek(0, SEEK_CUR) 採 O(1) 邏輯位址回傳，絕不打斷 MP4 movenc 的批次聚合
+  - 發生實際跳轉（如 MP4 結尾回寫 mdat 大小）、讀取、flush() 或 close() 時先完整排空佇列確保資料一致
+  """
+
+  def __init__(
+      self,
+      raw_fh,
+      chunk_size: int,
+      max_pending: int = 2,
+  ):
+    self._raw = raw_fh
+    self._chunk_size = max(256 * 1024, int(chunk_size))
+    self._max_pending = max(1, int(max_pending))
+
+    self._io_lock = threading.Lock()
+    self._state_lock = threading.Lock()
+    self._cond = threading.Condition(self._state_lock)
+
+    self._cur_buf = bytearray()
+    self._pending: deque[bytes] = deque()
+    self._writer_busy: bool = False
+    self._logical_pos: int = 0
+    self._logical_end: int = 0
+    self._err: BaseException | None = None
+    self._closed: bool = False
+    self._thread: threading.Thread | None = None
+
+  def _ensure_thread_locked(self) -> None:
+    if self._thread is None and not self._closed:
+      t = threading.Thread(
+          target=self._writer_worker,
+          name="webp2mp4-async-writer",
+          daemon=True,
+      )
+      self._thread = t
+      t.start()
+
+  def _writer_worker(self) -> None:
+    while True:
+      with self._cond:
+        while not self._pending and not self._closed:
+          self._cond.wait(timeout=0.1)
+        if not self._pending:
+          if self._closed:
+            return
+          continue
+        chunk = self._pending.popleft()
+        self._writer_busy = True
+        self._cond.notify_all()
+
+      write_err: BaseException | None = None
+      try:
+        with self._io_lock:
+          _write_all_raw(self._raw, chunk)
+      except BaseException as exc:
+        write_err = exc
+
+      with self._cond:
+        self._writer_busy = False
+        if write_err is not None:
+          if self._err is None:
+            self._err = write_err
+          self._pending.clear()
+          self._cond.notify_all()
+          return
+        self._cond.notify_all()
+
+  def _drain_sync(self) -> None:
+    """將目前暫存與背景待寫佇列完整排空至實體檔案（跳轉、讀取、flush、close 前呼叫）"""
+    with self._cond:
+      if self._err is not None:
+        raise self._err
+      if self._cur_buf:
+        if self._thread is None and not self._pending and not self._writer_busy:
+          # 尚未啟用背景寫入執行緒的短尾段，直接同步寫出避免額外開執行緒
+          tail = bytes(self._cur_buf)
+          self._cur_buf.clear()
+          self._state_lock.release()
+          try:
+            with self._io_lock:
+              _write_all_raw(self._raw, tail)
+          finally:
+            self._state_lock.acquire()
+          return
+        self._pending.append(bytes(self._cur_buf))
+        self._cur_buf.clear()
+        self._ensure_thread_locked()
+        self._cond.notify_all()
+      while (self._pending or self._writer_busy) and self._err is None:
+        self._cond.wait(timeout=0.05)
+      if self._err is not None:
+        raise self._err
+
+  def write(self, data) -> int:
+    mv = memoryview(data)
+    n = len(mv)
+    if n == 0:
+      return 0
+
+    in_place = False
+    with self._cond:
+      if self._closed:
+        raise ValueError("I/O operation on closed file.")
+      if self._err is not None:
+        raise self._err
+      if self._logical_pos < self._logical_end:
+        in_place = True
+      else:
+        self._cur_buf.extend(mv)
+        self._logical_pos += n
+        self._logical_end = self._logical_pos
+        if len(self._cur_buf) >= self._chunk_size:
+          while len(self._pending) >= self._max_pending and self._err is None:
+            self._cond.wait(timeout=0.05)
+          if self._err is not None:
+            raise self._err
+          self._pending.append(bytes(self._cur_buf))
+          self._cur_buf.clear()
+          self._ensure_thread_locked()
+          self._cond.notify_all()
+        return n
+
+    if in_place:
+      self._drain_sync()
+      with self._io_lock:
+        written = _write_all_raw(self._raw, mv)
+      with self._state_lock:
+        self._logical_pos += written
+        if self._logical_pos > self._logical_end:
+          self._logical_end = self._logical_pos
+      return written
+    return n
+
+  def read(self, size: int = -1) -> bytes:
+    if self._closed:
+      raise ValueError("I/O operation on closed file.")
+    self._drain_sync()
+    with self._io_lock:
+      raw_data = self._raw.read(size)
+      data = raw_data if raw_data else b""
+    with self._state_lock:
+      self._logical_pos += len(data)
+    return data
+
+  def seek(self, offset: int, whence: int = os.SEEK_SET) -> int:
+    off = int(offset)
+    with self._state_lock:
+      if self._closed:
+        raise ValueError("I/O operation on closed file.")
+      if self._err is not None:
+        raise self._err
+      if whence == os.SEEK_CUR and off == 0:
+        return self._logical_pos
+      if whence == os.SEEK_SET and off == self._logical_pos:
+        return self._logical_pos
+      if (
+          whence == os.SEEK_END
+          and off == 0
+          and self._logical_pos == self._logical_end
+      ):
+        return self._logical_pos
+
+    self._drain_sync()
+    with self._io_lock:
+      new_pos = int(self._raw.seek(off, whence))
+    with self._state_lock:
+      self._logical_pos = new_pos
+      if new_pos > self._logical_end:
+        self._logical_end = new_pos
+    return new_pos
+
+  def tell(self) -> int:
+    with self._state_lock:
+      if self._closed:
+        raise ValueError("I/O operation on closed file.")
+      if self._err is not None:
+        raise self._err
+      return self._logical_pos
+
+  def flush(self) -> None:
+    if self._closed:
+      return
+    self._drain_sync()
+    with self._io_lock:
+      self._raw.flush()
+
+  def writable(self) -> bool:
+    return True
+
+  def readable(self) -> bool:
+    return True
+
+  def seekable(self) -> bool:
+    return True
+
+  @property
+  def closed(self) -> bool:
+    return self._closed
+
+  def close(self) -> None:
+    drain_err: BaseException | None = None
+    with self._state_lock:
+      if self._closed:
+        return
+    try:
+      self._drain_sync()
+    except BaseException as exc:
+      drain_err = exc
+    with self._cond:
+      self._closed = True
+      self._cond.notify_all()
+      thread = self._thread
+      self._thread = None
+    if thread is not None and thread.is_alive():
+      thread.join(timeout=15.0)
+    raw_err: BaseException | None = None
+    try:
+      with self._io_lock:
+        try:
+          self._raw.flush()
+        finally:
+          self._raw.close()
+    except BaseException as exc:
+      raw_err = exc
+    if drain_err is not None:
+      raise drain_err
+    if self._err is not None:
+      raise self._err
+    if raw_err is not None:
+      raise raw_err
+
+
+def _compute_read_io_buffer_size(
+    file_path: Path,
+    file_size: int | None = None,
+    worker_count: int = 1,
+    max_bytes: int | None = None,
+) -> int:
+  """依來源檔案大小與並行數決定非同步預讀總記憶體預算（單檔最高 64MB、2 檔 32MB、3～4 檔 16MB）；小於門檻回傳 0"""
+  sz = _safe_file_size(file_path) if file_size is None else int(file_size)
+  if sz is None or sz <= 0:
+    return 0
+  buf_bytes = 0
+  for threshold, tier_bytes in LARGE_IO_READ_TIERS:
+    if sz >= threshold:
+      buf_bytes = tier_bytes
+      break
+  if buf_bytes <= 0:
+    return 0
+  w_key = max(1, min(4, int(worker_count)))
+  cap = LARGE_IO_READ_MAX_BY_WORKERS.get(w_key, 16 * 1024 * 1024)
+  if max_bytes is not None and max_bytes > 0:
+    cap = min(cap, int(max_bytes))
+  return min(buf_bytes, cap)
+
+
+def _compute_write_io_buffer_size(
+    ref_source_bytes: int | None,
+    worker_count: int = 1,
+    max_bytes: int | None = None,
+) -> int:
+  """依參考來源總容量與並行數決定非同步落盤總緩衝預算（單檔最高 16MB、2 檔 8MB、3～4 檔 4MB）；小於門檻回傳 0"""
+  if ref_source_bytes is None or ref_source_bytes <= 0:
+    return 0
+  buf_bytes = 0
+  for threshold, tier_bytes in LARGE_IO_WRITE_TIERS:
+    if ref_source_bytes >= threshold:
+      buf_bytes = tier_bytes
+      break
+  if buf_bytes <= 0:
+    return 0
+  w_key = max(1, min(4, int(worker_count)))
+  cap = LARGE_IO_WRITE_MAX_BY_WORKERS.get(w_key, 4 * 1024 * 1024)
+  if max_bytes is not None and max_bytes > 0:
+    cap = min(cap, int(max_bytes))
+  return min(buf_bytes, cap)
+
+
+def _container_opts_has_faststart(options: dict[str, str] | None) -> bool:
+  """檢查輸出容器選項是否啟用 faststart（movenc shift_data 需實體路徑二次開檔，不可走自訂 PyIO）"""
+  if not options:
+    return False
+  for k, v in options.items():
+    if str(k).lower() == "movflags" and "faststart" in str(v).lower():
+      return True
+  return False
+
+
+def _open_av_input_buffered(
+    file_path: Path,
+    format: str | None = None,
+    options: dict[str, str] | None = None,
+    file_size: int | None = None,
+    worker_count: int = 1,
+    max_bytes: int | None = None,
+):
+  """大檔非同步背景大塊預讀：雙槽乒乓總預算不變（單檔 2×32MB、4 檔 2×8MB），AVIO 端以 1MB 無阻塞切片取用，失敗回退字串路徑"""
+  open_kwargs: dict[str, object] = {"mode": "r"}
+  if format is not None:
+    open_kwargs["format"] = format
+  if options:
+    open_kwargs["options"] = options
+
+  total_budget = _compute_read_io_buffer_size(
+      file_path,
+      file_size=file_size,
+      worker_count=worker_count,
+      max_bytes=max_bytes,
+  )
+  if total_budget <= 0:
+    return av.open(str(file_path), **open_kwargs)
+
+  chunk_size = max(512 * 1024, total_budget // 2)
+  avio_buf = min(LARGE_IO_AVIO_READ_BYTES, chunk_size)
+  raw_fh = open(file_path, "rb", buffering=0)
+  reader = _AsyncPrefetchReader(
+      raw_fh,
+      chunk_size=chunk_size,
+      avio_buf_size=avio_buf,
+      file_size=file_size,
+      max_chunks=2,
+  )
+  try:
+    container = av.open(reader, buffer_size=avio_buf, **open_kwargs)
+    return _ManagedAVContainer(container, reader)
+  except (FileNotFoundError, PermissionError, IsADirectoryError):
+    try:
+      reader.close()
+    except OSError:
+      pass
+    raise
+  except Exception:
+    try:
+      reader.close()
+    except OSError:
+      pass
+    return av.open(str(file_path), **open_kwargs)
+
+
+def _open_av_output_buffered(
+    output_path: Path,
+    format: str = "mp4",
+    options: dict[str, str] | None = None,
+    ref_source_bytes: int | None = None,
+    worker_count: int = 1,
+    max_bytes: int | None = None,
+):
+  """大檔非同步背景批次落盤：非 faststart 且達門檻時由背景執行緒分批寫出（單檔 2×8MB、4 檔 2×2MB），失敗回退字串路徑"""
+  open_kwargs: dict[str, object] = {"mode": "w", "format": format}
+  if options:
+    open_kwargs["options"] = options
+
+  total_budget = (
+      0
+      if _container_opts_has_faststart(options)
+      else _compute_write_io_buffer_size(
+          ref_source_bytes,
+          worker_count=worker_count,
+          max_bytes=max_bytes,
+      )
+  )
+  if total_budget <= 0:
+    return av.open(str(output_path), **open_kwargs)
+
+  chunk_size = max(512 * 1024, total_budget // 2)
+  avio_buf = min(LARGE_IO_AVIO_WRITE_BYTES, chunk_size)
+  raw_fh = open(output_path, "w+b", buffering=0)
+  writer = _AsyncBufferedWriter(raw_fh, chunk_size=chunk_size, max_pending=2)
+  try:
+    container = av.open(writer, buffer_size=avio_buf, **open_kwargs)
+    return _ManagedAVContainer(container, writer)
+  except (PermissionError, IsADirectoryError):
+    try:
+      writer.close()
+    except OSError:
+      pass
+    raise
+  except Exception:
+    try:
+      writer.close()
+    except OSError:
+      pass
+    return av.open(str(output_path), **open_kwargs)
+
+
 def _extract_packed_plane_bytes(av_frame, bpp: int) -> bytes:
   """從 packed 格式 VideoFrame (rgb24 / bgr0 / rgba) 擷取無 padding 之緊湊像素位元組"""
   w = int(av_frame.width)
@@ -4395,6 +5254,17 @@ def _clear_aspect_ratio(obj) -> None:
       pass
 
 
+def _reset_frame_pict_type(frame) -> None:
+  """清除來源解碼影格殘留之 pict_type（設為 AV_PICTURE_TYPE_NONE=0），避免 Intel QSV (hevc_qsv) 誤判 FrameType 報錯"""
+  if frame is None:
+    return
+  try:
+    if getattr(frame, "pict_type", 0):
+      frame.pict_type = 0
+  except (AttributeError, TypeError, ValueError):
+    pass
+
+
 def _add_configured_video_stream(
     container,
     codec_name: str,
@@ -4513,12 +5383,42 @@ def _parse_cached_hw_encoders(
   return parsed, (av_ver if isinstance(av_ver, str) else "")
 
 
+def _has_win32_system_dll(dll_name: str) -> bool:
+  """僅以 SearchPathW 檢查系統路徑是否存在指定 DLL（不載入模組，缺漏時 0ms 跳過無效硬體探測）"""
+  if sys.platform != "win32":
+    return True
+  try:
+    k32 = ctypes.WinDLL("kernel32", use_last_error=False)
+    k32.SearchPathW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.LPCWSTR,
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.LPWSTR,
+        ctypes.POINTER(wintypes.LPWSTR),
+    ]
+    k32.SearchPathW.restype = wintypes.DWORD
+    return bool(k32.SearchPathW(None, dll_name, None, 0, None, None))
+  except (OSError, AttributeError, ValueError):
+    return True
+
+
 def _probe_single_hw_encoder(encoder_key: str) -> dict[str, object] | None:
   """實際開啟硬體編碼器並試編 2 幀測試畫面，確認系統硬體與驅動真正可用"""
-  _ensure_av()
   spec = ENCODER_SPECS.get(encoder_key)
   if not spec:
     return None
+  if sys.platform == "win32":
+    is_64 = sys.maxsize > 2**32
+    if encoder_key == "nvenc" and not _has_win32_system_dll(
+        "nvEncodeAPI64.dll" if is_64 else "nvEncodeAPI.dll"
+    ):
+      return None
+    if encoder_key == "amf" and not _has_win32_system_dll(
+        "amfrt64.dll" if is_64 else "amfrt32.dll"
+    ):
+      return None
+  _ensure_av()
   codec_name = str(spec["codec"])
 
   try:
@@ -4552,6 +5452,10 @@ def _probe_single_hw_encoder(encoder_key: str) -> dict[str, object] | None:
       "not found",
       "not initialized",
       "function not implemented",
+      "generic error in an external library",
+      "operation not permitted",
+      "unknown error",
+      "failed to create",
   )
 
   for pix_fmt, minimal_opts in attempts:
@@ -5617,6 +6521,7 @@ def _convert_single_video_core(
   """單檔影片 (MP4 / WebM) 重編 H.265 核心：不重掃 FPS，依標頭延用來源幀率並同步處理音訊軌"""
   t_task_start = time.monotonic()
   had_pause = False
+  paused_total_sec = 0.0
   t_first_frame: float | None = None
   t_last_frame: float | None = None
   encoded_frame_count = 0
@@ -5625,6 +6530,7 @@ def _convert_single_video_core(
   session_id: int | None = None
   container_opts = extract_custom_container_options(custom_ffmpeg_args)
   entered_encoder = False
+  src_file_size = _safe_file_size(video_path)
 
   try:
     # 僅讀取容器標頭資訊（不掃描全檔影格）
@@ -5670,12 +6576,24 @@ def _convert_single_video_core(
       in_audio_codec = ""
       in_audio_sr = 48000
       in_audio_channels = 2
+      probe_v_start_sec: float | None = None
+      probe_a_start_sec: float | None = None
+      try:
+        if getattr(p_vs, "start_time", None) is not None and getattr(p_vs, "time_base", None):
+          probe_v_start_sec = float(p_vs.start_time * p_vs.time_base)
+      except Exception:
+        probe_v_start_sec = None
       if has_audio:
         p_as = probe_in.streams.audio[0]
         acc = p_as.codec_context
         in_audio_codec = str(getattr(acc, "name", "") or "").lower()
         in_audio_sr = int(getattr(acc, "sample_rate", 48000) or 48000)
         in_audio_channels = int(getattr(acc, "channels", 2) or 2)
+        try:
+          if getattr(p_as, "start_time", None) is not None and getattr(p_as, "time_base", None):
+            probe_a_start_sec = float(p_as.start_time * p_as.time_base)
+        except Exception:
+          probe_a_start_sec = None
 
       crop_box: tuple[int, int, int, int] | None = None
       eff_src_w, eff_src_h = src_w, src_h
@@ -5801,10 +6719,13 @@ def _convert_single_video_core(
     actual_item_work = frame_pixels * float(max(1, est_frames))
     on_actual_work(actual_item_work)
 
-    # 雙佇列生產者－消費者管線：視訊與音訊分離緩衝，避免音訊交錯區塊堵死視訊編碼管線
-    video_queue: queue.Queue = queue.Queue(maxsize=max(DECODE_QUEUE_MAXSIZE, 8))
+    # 雙佇列生產者－消費者管線：視訊與音訊分離緩衝，依解析度與並行數動態加深解碼佇列吸收瞬時波動
+    decode_q_size = _compute_decode_queue_size(width, height, worker_count=worker_count)
+    video_queue: queue.Queue = queue.Queue(maxsize=decode_q_size)
     audio_queue: queue.Queue = queue.Queue(maxsize=512)
     producer_stop = threading.Event()
+    shared_origin_lock = threading.Lock()
+    shared_origin_state: list[tuple[float, int, int] | None] = [None]
     min_preview_interval = 1.0 / CONV_PREVIEW_MAX_FPS
     need_resize = (eff_src_w != width) or (eff_src_h != height)
     out_vtb = (
@@ -5850,7 +6771,9 @@ def _convert_single_video_core(
       _prev_fmt = "bgr0" if sys.platform == "win32" else "rgb24"
       try:
         emitted_any_v = False
-        with av.open(str(video_path), mode="r") as in_c:
+        with _open_av_input_buffered(
+            video_path, file_size=src_file_size, worker_count=worker_count
+        ) as in_c:
           in_vs = in_c.streams.video[0]
           try:
             in_vs.thread_type = "AUTO"
@@ -5906,14 +6829,20 @@ def _convert_single_video_core(
                 if frm_pts is not None and cached_ftb_den > 0:
                   raw_sec = (frm_pts * cached_ftb_num) / cached_ftb_den
                   if origin_sec is None:
-                    if abs(raw_sec) > 0.5:
-                      origin_sec = raw_sec
-                      origin_num = frm_pts * cached_ftb_num
-                      origin_den = cached_ftb_den
-                    else:
-                      origin_sec = 0.0
-                      origin_num = 0
-                      origin_den = 1
+                    with shared_origin_lock:
+                      shared_val = shared_origin_state[0]
+                      if shared_val is not None:
+                        origin_sec, origin_num, origin_den = shared_val
+                      else:
+                        if abs(raw_sec) > 0.5:
+                          origin_sec = raw_sec
+                          origin_num = frm_pts * cached_ftb_num
+                          origin_den = cached_ftb_den
+                        else:
+                          origin_sec = 0.0
+                          origin_num = 0
+                          origin_den = 1
+                        shared_origin_state[0] = (origin_sec, origin_num, origin_den)
                   rel_sec = raw_sec - origin_sec
                   if rel_sec < 0.0:
                     rel_sec = 0.0
@@ -5950,7 +6879,7 @@ def _convert_single_video_core(
                   emitted_here = 0
                   while (
                       rel_sec + cfr_half_step >= prod_cfr_idx * cfr_step_sec
-                      and emitted_here < 120
+                      and emitted_here < 1800
                   ):
                     prod_cfr_idx += 1
                     emitted_here += 1
@@ -6116,14 +7045,20 @@ def _convert_single_video_core(
                 raw_pts = pkt.pts if pkt.pts is not None else raw_dts
                 if origin_sec is None and raw_dts is not None and ptb is not None:
                   raw_a_sec = (raw_dts * ptb.numerator) / ptb.denominator
-                  if abs(raw_a_sec) > 0.5:
-                    origin_sec = raw_a_sec
-                    origin_num = raw_dts * ptb.numerator
-                    origin_den = ptb.denominator
-                  else:
-                    origin_sec = 0.0
-                    origin_num = 0
-                    origin_den = 1
+                  with shared_origin_lock:
+                    shared_val = shared_origin_state[0]
+                    if shared_val is not None:
+                      origin_sec, origin_num, origin_den = shared_val
+                    else:
+                      if abs(raw_a_sec) > 0.5:
+                        origin_sec = raw_a_sec
+                        origin_num = raw_dts * ptb.numerator
+                        origin_den = ptb.denominator
+                      else:
+                        origin_sec = 0.0
+                        origin_num = 0
+                        origin_den = 1
+                      shared_origin_state[0] = (origin_sec, origin_num, origin_den)
                 shift_ticks = (
                     int(round((origin_sec or 0.0) * ptb.denominator / ptb.numerator))
                     if (ptb is not None and origin_sec)
@@ -6211,8 +7146,13 @@ def _convert_single_video_core(
             else None
         )
         try:
-          open_kwargs = {"options": container_opts} if container_opts else {}
-          with av.open(str(temp_mp4), mode="w", format="mp4", **open_kwargs) as container:
+          with _open_av_output_buffered(
+              temp_mp4,
+              format="mp4",
+              options=container_opts,
+              ref_source_bytes=src_file_size,
+              worker_count=worker_count,
+          ) as container:
             v_stream = _add_configured_video_stream(
                 container,
                 codec_name,
@@ -6270,7 +7210,6 @@ def _convert_single_video_core(
               audio_enc_done = False
 
             encode_start_ts: float | None = None
-            paused_total_sec = 0.0
             fps_samples: deque[tuple[float, int]] = deque()
             last_fps_push_ts = 0.0
             fps_push_interval = 0.25
@@ -6278,6 +7217,11 @@ def _convert_single_video_core(
             last_v_pts: int | None = None
             last_v_mux_dts: int | None = None
             last_a_mux_dts: int | None = None
+            v_timeline_lock = threading.Lock()
+            v_timeline_end_sec: float = 0.0
+            v_timeline_eof: bool = False
+            local_v_end_sec: float = 0.0
+            v_timeline_sync_cnt: int = 0
             cfr_out_idx = 0
             cfr_tb = Fraction(1, max(1, fallback_fps))
             pending_v = first_v_item
@@ -6307,6 +7251,34 @@ def _convert_single_video_core(
               assert audio_resampler is not None
               assert encoded_audio_queue is not None
               worker_skipped_a = 0
+              emitted_samples = 0
+              a_origin_sec: float | None = None
+              gap_logged = False
+              trimmed_early = False
+              a_out_tb = Fraction(1, out_sr)
+              eff_aac_frame_size = aac_frame_size or 1024
+              cur_resampler = audio_resampler
+              resampler_in_sig: tuple[str, int, str, int] | None = None
+
+              def _audio_frame_sig(afrm) -> tuple[str, int, str, int]:
+                fmt_obj = getattr(afrm, "format", None)
+                fmt_n = str(getattr(fmt_obj, "name", fmt_obj) or "")
+                sr_n = int(getattr(afrm, "sample_rate", 0) or 0)
+                lay_obj = getattr(afrm, "layout", None)
+                lay_n = str(getattr(lay_obj, "name", lay_obj) or "")
+                nb_ch = getattr(lay_obj, "nb_channels", None)
+                if isinstance(nb_ch, int):
+                  ch_n = nb_ch
+                else:
+                  raw_ch = getattr(lay_obj, "channels", None)
+                  if isinstance(raw_ch, (tuple, list)):
+                    ch_n = len(raw_ch)
+                  elif isinstance(raw_ch, int):
+                    ch_n = raw_ch
+                  else:
+                    af_ch = getattr(afrm, "channels", 0)
+                    ch_n = len(af_ch) if isinstance(af_ch, (tuple, list)) else int(af_ch or 0)
+                return (fmt_n, sr_n, lay_n, ch_n)
 
               def _put_enc_audio(aitem) -> bool:
                 while True:
@@ -6330,20 +7302,75 @@ def _convert_single_video_core(
                     return out_astream.encode()
                 return out_astream.encode()
 
-              def _emit_resampled(rfrms) -> bool:
+              def _emit_silence_samples(num_samples: int) -> bool:
+                nonlocal emitted_samples
+                rem = int(num_samples)
+                while rem > 0:
+                  if stop_event.is_set() or audio_enc_stop.is_set():
+                    return False
+                  chunk = min(eff_aac_frame_size, rem)
+                  sfrm = _create_silent_audio_frame(chunk, out_sr, out_lay)
+                  sfrm.pts = emitted_samples
+                  sfrm.time_base = a_out_tb
+                  emitted_samples += chunk
+                  rem -= chunk
+                  for apkt in _encode_audio_frame_safe(sfrm):
+                    if not _put_enc_audio(("aenc", apkt)):
+                      return False
+                return True
+
+              def _emit_resampled(rfrms, max_samples_limit: int | None = None) -> bool:
+                nonlocal emitted_samples
                 for rfrm in rfrms:
                   if stop_event.is_set() or audio_enc_stop.is_set():
                     return False
-                  rfrm.pts = None
+                  ns = int(getattr(rfrm, "samples", 0) or 0)
+                  if max_samples_limit is not None:
+                    if emitted_samples >= max_samples_limit:
+                      return True
+                    if ns > 0 and emitted_samples + ns > max_samples_limit:
+                      keep = max(0, max_samples_limit - emitted_samples)
+                      if keep <= 0:
+                        return True
+                      trimmed = _create_silent_audio_frame(keep, out_sr, out_lay)
+                      for pi, p_src in enumerate(rfrm.planes):
+                        if pi < len(trimmed.planes):
+                          trimmed.planes[pi].update(bytes(p_src)[: keep * 4])
+                      rfrm = trimmed
+                      ns = keep
+                  rfrm.pts = emitted_samples
+                  rfrm.time_base = a_out_tb
+                  emitted_samples += max(0, ns)
                   for apkt in _encode_audio_frame_safe(rfrm):
                     if not _put_enc_audio(("aenc", apkt)):
                       return False
                 return True
 
+              def _flush_and_reset_resampler() -> bool:
+                nonlocal cur_resampler, resampler_in_sig
+                if resampler_in_sig is not None:
+                  try:
+                    flushed = _normalize_resampled_frames(cur_resampler.resample(None))
+                  except ValueError:
+                    flushed = []
+                  if flushed and not _emit_resampled(flushed):
+                    return False
+                  cur_resampler = _create_aac_audio_resampler(
+                      out_lay, out_sr, frame_size=eff_aac_frame_size
+                  )
+                  resampler_in_sig = None
+                return True
+
               try:
-                with av.open(str(video_path), mode="r") as a_in:
+                with _open_av_input_buffered(
+                    video_path,
+                    file_size=src_file_size,
+                    worker_count=worker_count,
+                    max_bytes=LARGE_IO_AUDIO_READ_MAX_BYTES,
+                ) as a_in:
                   if a_in.streams.audio:
                     a_in_stream = a_in.streams.audio[0]
+                    a_tb_s = a_in_stream.time_base or Fraction(1, out_sr)
                     for apkt_in in a_in.demux(a_in_stream):
                       while not resume_event.is_set():
                         if stop_event.is_set() or audio_enc_stop.is_set():
@@ -6359,27 +7386,139 @@ def _convert_single_video_core(
                       for afrm in a_frames:
                         if stop_event.is_set() or audio_enc_stop.is_set():
                           return
-                        if not _emit_resampled(
-                            _normalize_resampled_frames(
-                                audio_resampler.resample(afrm)
-                            )
-                        ):
+                        ftb_a = afrm.time_base or a_tb_s
+                        pts_a = afrm.pts
+                        if pts_a is not None and ftb_a is not None:
+                          frm_sec = float(pts_a * ftb_a)
+                          if a_origin_sec is None:
+                            with shared_origin_lock:
+                              shared_origin_val = shared_origin_state[0]
+                              if shared_origin_val is not None:
+                                a_origin_sec = shared_origin_val[0]
+                              else:
+                                if probe_v_start_sec is not None and probe_a_start_sec is not None:
+                                  a_origin_sec = min(probe_v_start_sec, probe_a_start_sec)
+                                else:
+                                  a_origin_sec = frm_sec if abs(frm_sec) > 0.5 else 0.0
+                                shared_origin_state[0] = (a_origin_sec, 0, 1)
+                          rel_a_sec = frm_sec - a_origin_sec
+                          if rel_a_sec > 0.0:
+                            expected_samples = int(round(rel_a_sec * out_sr))
+                            gap_samples = expected_samples - emitted_samples
+                            # 僅在缺口超過 30ms（避免 AAC priming 誤差）且小於 30s（防異常跳號）時先沖刷 FIFO 再補靜音
+                            if int(out_sr * 0.03) < gap_samples < out_sr * 30:
+                              if not _flush_and_reset_resampler():
+                                return
+                              gap_samples = expected_samples - emitted_samples
+                              if int(out_sr * 0.03) < gap_samples < out_sr * 30:
+                                if not gap_logged:
+                                  gap_logged = True
+                                  on_log(
+                                      tr(
+                                          lang,
+                                          "log_audio_sync_gap",
+                                          ts=f"{rel_a_sec:.1f}",
+                                          gap_ms=int(round(gap_samples * 1000.0 / out_sr)),
+                                      )
+                                  )
+                                if not _emit_silence_samples(gap_samples):
+                                  return
+                        cur_sig = _audio_frame_sig(afrm)
+                        if resampler_in_sig is not None and cur_sig != resampler_in_sig:
+                          if not _flush_and_reset_resampler():
+                            return
+                        try:
+                          res_list = _normalize_resampled_frames(
+                              cur_resampler.resample(afrm)
+                          )
+                        except ValueError:
+                          if not _flush_and_reset_resampler():
+                            return
+                          res_list = _normalize_resampled_frames(
+                              cur_resampler.resample(afrm)
+                          )
+                        resampler_in_sig = cur_sig
+                        # 接近影片尾端時檢查視訊時間軸，避免超長音訊在送入編碼器前未及裁切
+                        cur_cap: int | None = None
+                        a_sec_now = emitted_samples / float(out_sr)
+                        near_tail = (
+                            dur_sec is None
+                            or dur_sec <= 0.0
+                            or a_sec_now >= max(0.0, dur_sec - 1.0)
+                        )
+                        if near_tail:
+                          while not stop_event.is_set() and not audio_enc_stop.is_set():
+                            with v_timeline_lock:
+                              v_eof_chk = v_timeline_eof
+                              v_end_chk = v_timeline_end_sec
+                            if v_eof_chk:
+                              if v_end_chk > 0.0:
+                                cur_cap = int(round((v_end_chk + 0.08) * out_sr))
+                              break
+                            if a_sec_now <= (v_end_chk + 0.5):
+                              break
+                            time.sleep(0.03)
+                          if stop_event.is_set() or audio_enc_stop.is_set():
+                            return
+                        if not _emit_resampled(res_list, max_samples_limit=cur_cap):
                           return
+                        if cur_cap is not None and emitted_samples >= cur_cap:
+                          trimmed_early = True
+                          break
+                      if trimmed_early:
+                        break
 
                 if stop_event.is_set() or audio_enc_stop.is_set():
                   return
-                if not _emit_resampled(
-                    _normalize_resampled_frames(audio_resampler.resample(None))
-                ):
-                  return
+                # 等待視訊時間軸走完，避免長 VFR / CFR 影片在尾端因音訊多出數秒而漸進失步
+                while not stop_event.is_set() and not audio_enc_stop.is_set():
+                  with v_timeline_lock:
+                    v_eof_now = v_timeline_eof
+                    v_end_now = v_timeline_end_sec
+                  if v_eof_now or (emitted_samples / float(out_sr)) <= (v_end_now + 0.5):
+                    break
+                  time.sleep(0.05)
+                with v_timeline_lock:
+                  v_end_final = v_timeline_end_sec
+                max_samples_cap: int | None = None
+                if v_end_final > 0.0:
+                  est_tail_sec = emitted_samples / float(out_sr)
+                  if trimmed_early or (est_tail_sec - v_end_final) > 0.08:
+                    max_samples_cap = int(round(v_end_final * out_sr))
+                    drift_ms_val = max(
+                        80,
+                        int(round(max(0.0, est_tail_sec - v_end_final) * 1000.0)),
+                    )
+                    on_log(
+                        tr(
+                            lang,
+                            "log_audio_sync_trim",
+                            drift_ms=drift_ms_val,
+                        )
+                    )
+                if resampler_in_sig is not None and not trimmed_early:
+                  try:
+                    tail_res = _normalize_resampled_frames(cur_resampler.resample(None))
+                  except ValueError:
+                    tail_res = []
+                  if not _emit_resampled(
+                      tail_res,
+                      max_samples_limit=max_samples_cap,
+                  ):
+                    return
                 for apkt in _flush_audio_encoder_safe():
                   if not _put_enc_audio(("aenc", apkt)):
                     return
                 _put_enc_audio(("aeof", worker_skipped_a))
               except Exception as aexc:
+                wrapped_aexc = (
+                    aexc
+                    if isinstance(aexc, _SourceDecodeError)
+                    else _SourceDecodeError(f"Audio transcode error: {aexc}")
+                )
                 while not audio_enc_stop.is_set() and not stop_event.is_set():
                   try:
-                    encoded_audio_queue.put(("aerror", aexc), timeout=0.05)
+                    encoded_audio_queue.put(("aerror", wrapped_aexc), timeout=0.05)
                     break
                   except queue.Full:
                     try:
@@ -6512,6 +7651,7 @@ def _convert_single_video_core(
 
                 # kind == "vframe"
                 _, frame_idx, yuv_frame, pts_ticks, cfr_emit_count, preview_img = item
+                _reset_frame_pict_type(yuv_frame)
                 if preserve_source_pts:
                   if pts_ticks is None:
                     pts_ticks = (
@@ -6524,6 +7664,9 @@ def _convert_single_video_core(
                   last_v_pts = pts_ticks
                   yuv_frame.pts = pts_ticks
                   yuv_frame.time_base = out_vtb
+                  cur_v_end = float((pts_ticks + default_v_dur) * out_vtb)
+                  if cur_v_end > local_v_end_sec:
+                    local_v_end_sec = cur_v_end
                   _mux_video_packets(v_stream.encode(yuv_frame))
                 else:
                   # 目標 CFR 模式：依解碼端預先算好的槽位數輸出影格
@@ -6532,6 +7675,15 @@ def _convert_single_video_core(
                     yuv_frame.time_base = cfr_tb
                     cfr_out_idx += 1
                     _mux_video_packets(v_stream.encode(yuv_frame))
+                  cur_v_end = float(cfr_out_idx * cfr_tb)
+                  if cur_v_end > local_v_end_sec:
+                    local_v_end_sec = cur_v_end
+                v_timeline_sync_cnt += 1
+                if v_timeline_sync_cnt >= 16:
+                  v_timeline_sync_cnt = 0
+                  with v_timeline_lock:
+                    if local_v_end_sec > v_timeline_end_sec:
+                      v_timeline_end_sec = local_v_end_sec
 
                 # 確保視訊編碼器於首幀完成開啟並產生參數後，才啟動背景音訊執行緒或封裝預讀音訊，避免搶開標頭競態
                 if not audio_started:
@@ -6549,6 +7701,7 @@ def _convert_single_video_core(
                   encode_start_ts = now
                   fps_samples.append((0.0, frame_idx))
                   fps_update = None
+                  avg_fps_update = None
                 else:
                   if encode_start_ts is None:
                     encode_start_ts = now
@@ -6559,10 +7712,11 @@ def _convert_single_video_core(
                   fps_samples.append((active_elapsed, frame_idx))
                   while (
                       len(fps_samples) > 2
-                      and (active_elapsed - fps_samples[1][0]) >= 1.0
+                      and (active_elapsed - fps_samples[1][0]) >= FPS_DISPLAY_WINDOW_SEC
                   ):
                     fps_samples.popleft()
                   fps_update = None
+                  avg_fps_update = None
                   if (
                       frame_idx == 2
                       or frame_idx >= est_frames
@@ -6573,6 +7727,8 @@ def _convert_single_video_core(
                     if win_dt >= 0.001 and win_df > 0:
                       last_fps_push_ts = now
                       fps_update = win_df / win_dt
+                    if active_elapsed >= 0.001:
+                      avg_fps_update = frame_idx / active_elapsed
 
                 denom = max(est_frames, frame_idx + 1)
                 pct_val = min(99.0, max(1.0, frame_idx * 100.0 / max(1, denom)))
@@ -6588,6 +7744,7 @@ def _convert_single_video_core(
                       pct_update,
                       fps_update,
                       min(actual_item_work, float(frame_idx) * frame_pixels),
+                      avg_fps_update,
                   )
 
                 if (
@@ -6611,6 +7768,10 @@ def _convert_single_video_core(
                   _start_audio_after_first_video()
                 _drain_audio_queue()
                 _mux_video_packets(v_stream.encode())
+                with v_timeline_lock:
+                  if local_v_end_sec > v_timeline_end_sec:
+                    v_timeline_end_sec = local_v_end_sec
+                  v_timeline_eof = True
                 if encoded_audio_queue is not None:
                   while not audio_enc_done and not stop_event.is_set():
                     try:
@@ -6737,8 +7898,14 @@ def _convert_single_video_core(
   if on_metrics is not None and t_first_frame is not None and t_last_frame is not None:
     t_task_end = time.monotonic()
     head_s = max(0.0, t_first_frame - t_task_start)
-    enc_s = max(0.0, t_last_frame - t_first_frame)
+    enc_s = max(0.0, (t_last_frame - t_first_frame) - paused_total_sec)
     tail_s = max(0.0, t_task_end - t_last_frame)
+    total_active_s = max(0.001, (t_task_end - t_task_start) - paused_total_sec)
+    avg_fps_val = (
+        (encoded_frame_count / enc_s)
+        if (encoded_frame_count >= 2 and enc_s >= 0.001)
+        else (encoded_frame_count / total_active_s)
+    )
     is_long_v = (
         (dur_sec is not None and dur_sec >= ETA_LONG_VIDEO_SEC)
         or encoded_frame_count >= ETA_LONG_VIDEO_FRAMES
@@ -6756,6 +7923,7 @@ def _convert_single_video_core(
           "head_sec": head_s,
           "encode_sec": enc_s,
           "tail_sec": tail_s,
+          "avg_fps": avg_fps_val,
           "auto_crop": bool(auto_crop),
           "had_custom_args": bool(custom_ffmpeg_args and custom_ffmpeg_args.strip()),
           "had_pause": bool(had_pause),
@@ -6809,21 +7977,65 @@ def _is_pyav_webp_anim_supported() -> bool:
   return _PYAV_WEBP_ANIM_SUPPORTED
 
 
-def _open_pyav_webp_anim(webp_path: Path):
+def _open_pyav_webp_anim(
+    webp_path: Path,
+    large_buffer: bool = False,
+    file_size: int | None = None,
+    worker_count: int = 1,
+):
   """以 FFmpeg 原生 webp_anim 開啟動態 WebP（停用循環且保留透明通道以利統一合成純黑底）"""
+  opts = {"ignore_loop": "1", "usebgcolor": "0"}
+  if large_buffer:
+    try:
+      return _open_av_input_buffered(
+          webp_path,
+          format="webp_anim",
+          options=opts,
+          file_size=file_size,
+          worker_count=worker_count,
+      )
+    except TypeError:
+      return _open_av_input_buffered(
+          webp_path,
+          format="webp_anim",
+          file_size=file_size,
+          worker_count=worker_count,
+      )
   try:
     return av.open(
         str(webp_path),
         mode="r",
         format="webp_anim",
-        options={"ignore_loop": "1", "usebgcolor": "0"},
+        options=opts,
     )
   except TypeError:
     return av.open(str(webp_path), mode="r", format="webp_anim")
 
 
-def _open_pyav_image_container(img_path: Path, is_anim_hint: bool | None = None):
+def _open_pyav_image_container(
+    img_path: Path,
+    is_anim_hint: bool | None = None,
+    large_buffer: bool = False,
+    file_size: int | None = None,
+    worker_count: int = 1,
+):
   """純 PyAV 開啟靜態或動態圖片容器（webp_anim / 靜態 webp / gif / apng / png），停用自動循環"""
+  def _open_in(fmt: str | None = None, opts: dict[str, str] | None = None):
+    if large_buffer:
+      return _open_av_input_buffered(
+          img_path,
+          format=fmt,
+          options=opts,
+          file_size=file_size,
+          worker_count=worker_count,
+      )
+    kw: dict[str, object] = {"mode": "r"}
+    if fmt is not None:
+      kw["format"] = fmt
+    if opts:
+      kw["options"] = opts
+    return av.open(str(img_path), **kw)
+
   ext = img_path.suffix.lower()
   if ext == ".webp":
     try_anim = (
@@ -6833,34 +8045,29 @@ def _open_pyav_image_container(img_path: Path, is_anim_hint: bool | None = None)
     )
     if try_anim and _is_pyav_webp_anim_supported():
       try:
-        return _open_pyav_webp_anim(img_path)
+        return _open_pyav_webp_anim(
+            img_path,
+            large_buffer=large_buffer,
+            file_size=file_size,
+            worker_count=worker_count,
+        )
       except Exception:
         pass
-    return av.open(str(img_path), mode="r")
+    return _open_in()
 
   if ext == ".gif":
     try:
-      return av.open(
-          str(img_path),
-          mode="r",
-          format="gif",
-          options={"ignore_loop": "1"},
-      )
+      return _open_in(fmt="gif", opts={"ignore_loop": "1"})
     except Exception:
-      return av.open(str(img_path), mode="r")
+      return _open_in()
 
   if ext == ".apng" or (ext == ".png" and (is_anim_hint or is_apng_file(img_path))):
     try:
-      return av.open(
-          str(img_path),
-          mode="r",
-          format="apng",
-          options={"ignore_loop": "1"},
-      )
+      return _open_in(fmt="apng", opts={"ignore_loop": "1"})
     except Exception:
-      return av.open(str(img_path), mode="r")
+      return _open_in()
 
-  return av.open(str(img_path), mode="r")
+  return _open_in()
 
 
 def _probe_image_with_pyav(
@@ -7312,6 +8519,7 @@ def _convert_single_webp_core(
     )
   t_task_start = time.monotonic()
   had_pause = False
+  paused_total_sec = 0.0
   t_first_frame: float | None = None
   t_last_frame: float | None = None
   encoded_frame_count = 0
@@ -7320,6 +8528,7 @@ def _convert_single_webp_core(
   session_id: int | None = None
   container_opts = extract_custom_container_options(custom_ffmpeg_args)
   entered_encoder = False
+  src_file_size = _safe_file_size(webp_path)
 
   pyav_img_in = None
   try:
@@ -7349,7 +8558,13 @@ def _convert_single_webp_core(
         len(hdr_durs) > 1
         or (cached_durations is not None and len(cached_durations) > 1)
     )
-    pyav_img_in = _open_pyav_image_container(webp_path, is_anim_hint=is_anim_hint)
+    pyav_img_in = _open_pyav_image_container(
+        webp_path,
+        is_anim_hint=is_anim_hint,
+        large_buffer=True,
+        file_size=src_file_size,
+        worker_count=worker_count,
+    )
     if not pyav_img_in.streams.video:
       raise _SourceDecodeError(f"No video/image stream in {webp_path.name}")
     init_vs = pyav_img_in.streams.video[0]
@@ -7467,7 +8682,9 @@ def _convert_single_webp_core(
       on_actual_work(actual_item_work)
 
       # 生產者－消費者雙執行緒管線：全程使用 PyAV / FFmpeg C 層管線解碼（WebP / GIF / APNG / PNG）
-      frame_queue: queue.Queue = queue.Queue(maxsize=DECODE_QUEUE_MAXSIZE)
+      frame_queue: queue.Queue = queue.Queue(
+          maxsize=_compute_decode_queue_size(width, height, worker_count=worker_count)
+      )
       producer_stop = threading.Event()
       min_preview_interval = 1.0 / CONV_PREVIEW_MAX_FPS
       base_img_w = max(2, (src_w // 2) * 2)
@@ -7788,8 +9005,13 @@ def _convert_single_webp_core(
         if not aborted and first_item is not None and first_item[0] == "frame":
           entered_encoder = True
           # 先寫入 .mp4.tmp 暫存檔並明確指定 format="mp4"，完成後再原子取代目標檔
-          open_kwargs = {"options": container_opts} if container_opts else {}
-          with av.open(str(temp_mp4), mode="w", format="mp4", **open_kwargs) as container:
+          with _open_av_output_buffered(
+              temp_mp4,
+              format="mp4",
+              options=container_opts,
+              ref_source_bytes=src_file_size,
+              worker_count=worker_count,
+          ) as container:
             stream = _add_configured_video_stream(
                 container,
                 codec_name,
@@ -7808,7 +9030,6 @@ def _convert_single_webp_core(
               stream.codec_context.time_base = ms_tb
 
             encode_start_ts: float | None = None
-            paused_total_sec = 0.0
             fps_samples: deque[tuple[float, int]] = deque()
             last_fps_push_ts = 0.0
             fps_push_interval = 0.25
@@ -7862,6 +9083,7 @@ def _convert_single_webp_core(
                 # 清除 webp_anim 來源解封裝殘留之毫秒 PTS，維持標準 CFR 連續幀序
                 yuv_frame.pts = None
 
+              _reset_frame_pict_type(yuv_frame)
               if omit_aspect_ratio:
                 _clear_aspect_ratio(yuv_frame)
               enc_pkts = stream.encode(yuv_frame)
@@ -7889,6 +9111,7 @@ def _convert_single_webp_core(
                 encode_start_ts = now
                 fps_samples.append((0.0, 1))
                 fps_update = None
+                avg_fps_update = None
               else:
                 if encode_start_ts is None:
                   encode_start_ts = now
@@ -7899,11 +9122,12 @@ def _convert_single_webp_core(
                 fps_samples.append((active_elapsed, frame_idx))
                 while (
                     len(fps_samples) > 2
-                    and (active_elapsed - fps_samples[1][0]) >= 1.0
+                    and (active_elapsed - fps_samples[1][0]) >= FPS_DISPLAY_WINDOW_SEC
                 ):
                   fps_samples.popleft()
 
                 fps_update = None
+                avg_fps_update = None
                 if (
                     frame_idx == 2
                     or frame_idx == total_frames
@@ -7914,6 +9138,8 @@ def _convert_single_webp_core(
                   if win_dt >= 0.001 and win_df > 0:
                     last_fps_push_ts = now
                     fps_update = win_df / win_dt
+                  if active_elapsed >= 0.001:
+                    avg_fps_update = frame_idx / active_elapsed
 
               # 第 1 幀起即至少顯示 1%（不再卡在 0%），長動畫依精確比例平滑推進
               if total_frames <= 1:
@@ -7932,6 +9158,7 @@ def _convert_single_webp_core(
                     pct_update,
                     fps_update,
                     min(actual_item_work, float(frame_idx) * frame_pixels),
+                    avg_fps_update,
                 )
 
               if (
@@ -8036,8 +9263,14 @@ def _convert_single_webp_core(
   if on_metrics is not None and t_first_frame is not None and t_last_frame is not None:
     t_task_end = time.monotonic()
     head_s = max(0.0, t_first_frame - t_task_start)
-    enc_s = max(0.0, t_last_frame - t_first_frame)
+    enc_s = max(0.0, (t_last_frame - t_first_frame) - paused_total_sec)
     tail_s = max(0.0, t_task_end - t_last_frame)
+    total_active_s = max(0.001, (t_task_end - t_task_start) - paused_total_sec)
+    avg_fps_val = (
+        (encoded_frame_count / enc_s)
+        if (encoded_frame_count >= 2 and enc_s >= 0.001)
+        else (encoded_frame_count / total_active_s)
+    )
     est_dur_s = (
         (sum(vfr_durations) / 1000.0)
         if (use_vfr and vfr_durations)
@@ -8060,6 +9293,7 @@ def _convert_single_webp_core(
           "head_sec": head_s,
           "encode_sec": enc_s,
           "tail_sec": tail_s,
+          "avg_fps": avg_fps_val,
           "auto_crop": False,
           "had_custom_args": bool(custom_ffmpeg_args and custom_ffmpeg_args.strip()),
           "had_pause": bool(had_pause),
@@ -8120,8 +9354,8 @@ def _mp_conversion_worker_main(
             stop_event=mp_stop_event,
             on_log=lambda text: conn.send(("log", text)),
             on_actual_work=lambda w: conn.send(("actual_work", w)),
-            on_progress=lambda pct, fps, work: conn.send(
-                ("progress", pct, fps, work)
+            on_progress=lambda pct, fps, work, avg_fps=None: conn.send(
+                ("progress", pct, fps, work, avg_fps)
             ),
             hw_init_lock=mp_hw_init_lock,
             hw_last_init=mp_hw_last_init,
@@ -8397,12 +9631,14 @@ def _merge_mp4_stream_copy(
     target_sr: int = 48000,
     target_layout: str = "stereo",
     omit_aspect_ratio: bool = False,
+    worker_count: int = 1,
 ) -> bool:
   """無損高速串流拷貝合併多支相容 MP4（支援純視訊、同規格音訊無損拷貝，或混搭 WebP+MP4 時無損視訊＋補靜音 AAC 合併）"""
   a_common_tb = Fraction(1, 90000)
   next_clip_start_dts = 0
   last_mux_dts: int | None = None
   last_a_mux_dts: int | None = None
+  total_merge_bytes = sum((_safe_file_size(p) or 0) for p in mp4_paths)
 
   with av.open(str(mp4_paths[0]), mode="r") as first_in:
     if not first_in.streams.video:
@@ -8417,7 +9653,12 @@ def _merge_mp4_stream_copy(
     first_vtb = Fraction(first_vtb_raw) if first_vtb_raw is not None else None
     first_vrate = _extract_video_stream_rate(first_vs, container=first_in)
     common_tb = _select_exact_video_timebase(first_vtb, first_vrate)
-    with av.open(str(temp_mp4), mode="w", format="mp4") as out_container:
+    with _open_av_output_buffered(
+        temp_mp4,
+        format="mp4",
+        ref_source_bytes=total_merge_bytes,
+        worker_count=worker_count,
+    ) as out_container:
       out_stream = _add_remux_stream(out_container, first_vs)
       if omit_aspect_ratio:
         _clear_aspect_ratio(out_stream)
@@ -8440,7 +9681,10 @@ def _merge_mp4_stream_copy(
         if stop_event.is_set():
           return False
 
-        with av.open(str(clip_path), mode="r") as in_container:
+        clip_size = _safe_file_size(clip_path)
+        with _open_av_input_buffered(
+            clip_path, file_size=clip_size, worker_count=worker_count
+        ) as in_container:
           if not in_container.streams.video:
             continue
           in_vs = in_container.streams.video[0]
@@ -8514,7 +9758,12 @@ def _merge_mp4_stream_copy(
         # 另開讀取處理該支片段音訊（確保從時間點 0 完整讀取音訊軌）
         clip_dur_sec = max(0.0, float((clip_end_ts - next_clip_start_dts) * common_tb))
         if copy_audio and out_astream is not None:
-          with av.open(str(clip_path), mode="r") as a_in:
+          with _open_av_input_buffered(
+              clip_path,
+              file_size=clip_size,
+              worker_count=worker_count,
+              max_bytes=LARGE_IO_AUDIO_READ_MAX_BYTES,
+          ) as a_in:
             if a_in.streams.audio:
               in_as = a_in.streams.audio[0]
               a_stream_tb = in_as.time_base or Fraction(1, 48000)
@@ -8567,7 +9816,12 @@ def _merge_mp4_stream_copy(
                     int(round(a_end_90k * a_common_tb / common_tb)),
                 )
         elif aac_audio_merge and out_astream is not None:
-          with av.open(str(clip_path), mode="r") as a_in:
+          with _open_av_input_buffered(
+              clip_path,
+              file_size=clip_size,
+              worker_count=worker_count,
+              max_bytes=LARGE_IO_AUDIO_READ_MAX_BYTES,
+          ) as a_in:
             last_a_mux_dts, a_dur_sec = _emit_clip_aac_audio_aligned(
                 a_in,
                 out_container,
@@ -8641,8 +9895,14 @@ def _merge_mp4_reencode(
   last_mux_dts: int | None = None
   last_a_mux_dts: int | None = None
 
-  open_kwargs = {"options": container_opts} if container_opts else {}
-  with av.open(str(temp_mp4), mode="w", format="mp4", **open_kwargs) as out_container:
+  total_merge_bytes = sum((_safe_file_size(p) or 0) for p in mp4_paths)
+  with _open_av_output_buffered(
+      temp_mp4,
+      format="mp4",
+      options=container_opts,
+      ref_source_bytes=total_merge_bytes,
+      worker_count=worker_count,
+  ) as out_container:
     stream = _add_configured_video_stream(
         out_container,
         codec_name,
@@ -8670,7 +9930,10 @@ def _merge_mp4_reencode(
       if stop_event.is_set():
         return False
       clip_start_ms = pts_ms
-      with av.open(str(clip_path), mode="r") as in_container:
+      clip_size = _safe_file_size(clip_path)
+      with _open_av_input_buffered(
+          clip_path, file_size=clip_size, worker_count=worker_count
+      ) as in_container:
         if not in_container.streams.video:
           continue
         in_vs = in_container.streams.video[0]
@@ -8694,6 +9957,7 @@ def _merge_mp4_reencode(
               format=target_pix_fmt,
               interpolation=SCALE_INTERPOLATION,
           )
+          _reset_frame_pict_type(reformatted)
           if omit_aspect_ratio:
             _clear_aspect_ratio(reformatted)
           reformatted.pts = pts_ms
@@ -8736,7 +10000,12 @@ def _merge_mp4_reencode(
 
       if include_audio and out_astream is not None and not stop_event.is_set():
         clip_dur_sec = max(0.0, (pts_ms - clip_start_ms) / 1000.0)
-        with av.open(str(clip_path), mode="r") as a_in:
+        with _open_av_input_buffered(
+            clip_path,
+            file_size=clip_size,
+            worker_count=worker_count,
+            max_bytes=LARGE_IO_AUDIO_READ_MAX_BYTES,
+        ) as a_in:
           last_a_mux_dts, a_dur_sec = _emit_clip_aac_audio_aligned(
               a_in,
               out_container,
@@ -8810,6 +10079,7 @@ def merge_mp4_files_core(
             target_sr=merge_plan["target_sr"],
             target_layout=merge_plan["target_layout"],
             omit_aspect_ratio=omit_aspect_ratio,
+            worker_count=worker_count,
         )
         used_stream_copy = True
       except Exception:

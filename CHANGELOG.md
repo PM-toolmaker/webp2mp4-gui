@@ -6,6 +6,18 @@
 
 ## English
 
+### [v1.3.2] - 2026-12-30
+
+#### Changed
+- Replaced the stop mode dialog with an inline expandable Stop button for quicker switching between immediate stop and stopping after current jobs finish.
+- Live preview pane now automatically collapses when preview is turned off or disabled during parallel conversion, and expands back within screen bounds when re-enabled.
+
+#### Fixed
+- Fixed an issue where Intel QSV could fail on certain files and fall back to CPU encoding.
+- Fixed an issue where closing the app while maximized with the preview pane collapsed could restore an abnormal window width on next launch.
+
+---
+
 ### [v1.3.1] - 2026-12-28
 
 #### Added
@@ -47,6 +59,18 @@
 ---
 
 ## 正體中文
+
+### [v1.3.2] - 2026-12-30
+
+#### 變更
+- 將中斷選擇視窗改為原位展開式中斷按鈕，可更直覺地選擇「立即中斷」或「目前轉檔後中斷」。
+- 關閉即時預覽或多檔並行轉檔時自動收合右側預覽區，重新開啟時自動展開並維持在螢幕可視範圍內。
+
+#### 修正
+- 修正 Intel QSV 編碼部分檔案時可能失敗並自動改用 CPU 編碼的問題。
+- 修正視窗最大化且預覽區收合時關閉程式，下次開啟還原視窗寬度異常的問題。
+
+---
 
 ### [v1.3.1] - 2026-12-28
 

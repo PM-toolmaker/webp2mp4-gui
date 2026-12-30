@@ -2,6 +2,12 @@
 
 from __future__ import annotations
 
+import multiprocessing
+
+# 打包版子行程必須於匯入 PySide6 與核心模組前攔截，避免每個背景工作行程重複載入整套 Qt DLL
+if __name__ == "__main__":
+  multiprocessing.freeze_support()
+
 import bisect
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
@@ -11,7 +17,6 @@ import faulthandler
 from fractions import Fraction
 import json
 import math
-import multiprocessing
 import os
 from pathlib import Path
 import re
@@ -175,6 +180,7 @@ class QueueItem:
   status: str = "pending"
   progress_pct: float = -1.0  # < 0 表示初始化中
   progress_fps: float | None = None
+  progress_avg_fps: float | None = None
 
 
 def _setup_crash_diagnostics():
@@ -257,6 +263,9 @@ if not _IS_WORKER_PROCESS:
       QPen,
       QPixmap,
       QShortcut,
+      QTextBlockUserData,
+      QTextCharFormat,
+      QTextCursor,
   )
   from PySide6.QtWidgets import (
       QAbstractButton,
@@ -289,30 +298,114 @@ if not _IS_WORKER_PROCESS:
       QStyledItemDelegate,
       QStyle,
       QStyleFactory,
+      QToolTip,
       QVBoxLayout,
       QWidget,
   )
 
   _QT_FONT_FAMILY_CACHE: dict[str, str] = {}
 
+  def _win32_is_font_installed(face_name: str) -> bool | None:
+    """透過 Win32 GDI EnumFontFamiliesExW 單點檢查指定字型是否已安裝（免全系統字型枚舉）"""
+    if sys.platform != "win32":
+      return None
+    try:
+      from ctypes import wintypes
+
+      class _LOGFONTW(ctypes.Structure):
+        _fields_ = [
+            ("lfHeight", ctypes.c_int32),
+            ("lfWidth", ctypes.c_int32),
+            ("lfEscapement", ctypes.c_int32),
+            ("lfOrientation", ctypes.c_int32),
+            ("lfWeight", ctypes.c_int32),
+            ("lfItalic", ctypes.c_ubyte),
+            ("lfUnderline", ctypes.c_ubyte),
+            ("lfStrikeOut", ctypes.c_ubyte),
+            ("lfCharSet", ctypes.c_ubyte),
+            ("lfOutPrecision", ctypes.c_ubyte),
+            ("lfClipPrecision", ctypes.c_ubyte),
+            ("lfQuality", ctypes.c_ubyte),
+            ("lfPitchAndFamily", ctypes.c_ubyte),
+            ("lfFaceName", ctypes.c_wchar * 32),
+        ]
+
+      user32 = ctypes.WinDLL("user32", use_last_error=False)
+      gdi32 = ctypes.WinDLL("gdi32", use_last_error=False)
+      user32.GetDC.argtypes = [wintypes.HWND]
+      user32.GetDC.restype = wintypes.HDC
+      user32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
+      user32.ReleaseDC.restype = ctypes.c_int
+      enum_cb_t = ctypes.WINFUNCTYPE(
+          ctypes.c_int,
+          ctypes.c_void_p,
+          ctypes.c_void_p,
+          wintypes.DWORD,
+          ctypes.c_ssize_t,
+      )
+      gdi32.EnumFontFamiliesExW.argtypes = [
+          wintypes.HDC,
+          ctypes.POINTER(_LOGFONTW),
+          enum_cb_t,
+          ctypes.c_ssize_t,
+          wintypes.DWORD,
+      ]
+      gdi32.EnumFontFamiliesExW.restype = ctypes.c_int
+
+      hdc = user32.GetDC(None)
+      if not hdc:
+        return None
+      found = False
+
+      def _on_font(_lpelfe, _lpntme, _font_type, _lparam):
+        nonlocal found
+        found = True
+        return 0
+
+      cb = enum_cb_t(_on_font)
+      try:
+        lf = _LOGFONTW()
+        lf.lfCharSet = 1  # DEFAULT_CHARSET
+        lf.lfFaceName = face_name[:31]
+        gdi32.EnumFontFamiliesExW(hdc, ctypes.byref(lf), cb, 0, 0)
+      finally:
+        user32.ReleaseDC(None, hdc)
+      return found
+    except (OSError, AttributeError, ValueError):
+      return None
+
+
   def resolve_qt_font_family(lang: str = DEFAULT_LANGUAGE) -> str:
-    """依語系挑選系統已安裝之統一字型（免全系統重掃，快取結果）"""
+    """依語系挑選系統已安裝之統一字型（Windows 採單點查詢免掃全系統字型表，並快取結果）"""
     cached = _QT_FONT_FAMILY_CACHE.get(lang)
     if cached is not None:
       return cached
     candidates = LANG_FONT_CANDIDATES.get(
         lang, LANG_FONT_CANDIDATES[DEFAULT_LANGUAGE]
     )
-    try:
-      available = {f.lower(): f for f in QFontDatabase.families()}
-    except Exception:
-      available = {}
     resolved = None
-    for cand in candidates:
-      hit = available.get(cand.lower())
-      if hit is not None:
-        resolved = hit
-        break
+    if sys.platform == "win32":
+      win32_ok = True
+      for cand in candidates:
+        hit = _win32_is_font_installed(cand)
+        if hit is True:
+          resolved = cand
+          break
+        if hit is None:
+          win32_ok = False
+          break
+      if resolved is None and win32_ok:
+        resolved = candidates[0]
+    if resolved is None:
+      try:
+        available = {f.lower(): f for f in QFontDatabase.families()}
+      except (RuntimeError, OSError):
+        available = {}
+      for cand in candidates:
+        hit_name = available.get(cand.lower())
+        if hit_name is not None:
+          resolved = hit_name
+          break
     if resolved is None:
       resolved = candidates[0]
     _QT_FONT_FAMILY_CACHE[lang] = resolved
@@ -346,6 +439,213 @@ if not _IS_WORKER_PROCESS:
     def _on_invoke(self, fn):
       if callable(fn):
         fn()
+
+
+  class _LogBlockData(QTextBlockUserData):
+    """紀錄區單行隱藏資料：保存完整檔案路徑供游標懸停提示與右鍵開啟使用"""
+
+    def __init__(self, path: Path | None = None):
+      super().__init__()
+      self.path: Path | None = path
+
+
+  class LogViewerWidget(QPlainTextEdit):
+    """強化版執行紀錄區：支援分層色彩、只顯示檔名＋懸停完整路徑 Tooltip、右鍵開啟檔案／資料夾與清空紀錄"""
+
+    _LEVEL_STYLES: dict[str, tuple[str, bool]] = {
+        "header": ("#005fb8", True),
+        "success": ("#0f8a2c", False),
+        "warn": ("#b26a00", False),
+        "error": ("#c62828", True),
+        "detail": ("#666666", False),
+        "sep": ("#bcbcbc", False),
+        "info": ("#1f2328", False),
+    }
+
+    def __init__(self, window: "WebPConverterQtWindow", parent: QWidget | None = None):
+      super().__init__(parent)
+      self._win = window
+      self.setReadOnly(True)
+      self.viewport().setMouseTracking(True)
+      self._formats: dict[str, QTextCharFormat] = {}
+      for lvl, (hex_col, is_bold) in self._LEVEL_STYLES.items():
+        fmt = QTextCharFormat()
+        fmt.setForeground(QBrush(QColor(hex_col)))
+        if is_bold:
+          fmt.setFontWeight(QFont.Weight.Bold)
+        self._formats[lvl] = fmt
+
+    def _infer_level(self, text: str) -> str:
+      s = text.strip()
+      if not s:
+        return "info"
+      if s.startswith("─"):
+        return "sep"
+      if any(tag in s for tag in ("[錯誤]", "[错误]", "[Error]", "[エラー]")):
+        return "error"
+      if any(
+          tag in s
+          for tag in (
+              "[警告]",
+              "[Warning]",
+              "[音訊同步]",
+              "[音频同步]",
+              "[A/V Sync]",
+              "[音ズレ補正]",
+              "⏭",
+              "⏹",
+              "無法編碼此檔案",
+              "无法编码此文件",
+              "falling back to CPU",
+              "CPU に切り替え",
+              "[已暫停]",
+              "[已暂停]",
+              "[Paused]",
+              "[一時停止]",
+              "[中斷中]",
+              "[中断中]",
+              "[Stopping]",
+              "[中止中]",
+              "[排程中斷]",
+              "[排程中断]",
+              "[Stop Scheduled]",
+              "[中止予約]",
+          )
+      ):
+        return "warn"
+      if (
+          s.startswith("✔")
+          or any(
+              kw in s
+              for kw in (
+                  "全部處理完成",
+                  "全部处理完成",
+                  "All done!",
+                  "すべて完了しました",
+              )
+          )
+      ):
+        return "success"
+      if s.startswith("▶") or (s.startswith("[") and "] ▶" in s):
+        return "header"
+      if text.startswith("  "):
+        return "detail"
+      return "info"
+
+    def append_entry(
+        self,
+        message: str,
+        level: str | None = None,
+        path: Path | str | None = None,
+    ):
+      resolved_path = Path(path) if path is not None else None
+      lines = str(message).splitlines() or [""]
+      doc = self.document()
+      cursor = QTextCursor(doc)
+      cursor.movePosition(QTextCursor.MoveOperation.End)
+      is_empty_doc = doc.isEmpty()
+
+      for idx, line in enumerate(lines):
+        if not is_empty_doc or idx > 0:
+          cursor.insertBlock()
+        eff_level = (
+            level
+            if (level is not None and not (idx > 0 and line.startswith("  ") and level == "header"))
+            else self._infer_level(line)
+        )
+        fmt = self._formats.get(eff_level, self._formats["info"])
+        cursor.setCharFormat(fmt)
+        cursor.insertText(line)
+        if resolved_path is not None and line.strip():
+          cursor.block().setUserData(_LogBlockData(resolved_path))
+
+      sb = self.verticalScrollBar()
+      if sb is not None:
+        sb.setValue(sb.maximum())
+
+    def _path_at_pos(self, pos: QPoint) -> Path | None:
+      tc = self.cursorForPosition(pos)
+      blk = tc.block()
+      if blk.isValid():
+        ud = blk.userData()
+        if isinstance(ud, _LogBlockData) and ud.path is not None:
+          return ud.path
+      return None
+
+    def viewportEvent(self, event):
+      if event.type() == QEvent.Type.ToolTip:
+        target = self._path_at_pos(event.pos())
+        if target is not None:
+          QToolTip.showText(event.globalPos(), str(target), self.viewport())
+        else:
+          QToolTip.hideText()
+        return True
+      return super().viewportEvent(event)
+
+    def contextMenuEvent(self, event):
+      pos = event.pos()
+      target = self._path_at_pos(pos)
+      if target is None:
+        blk = self.textCursor().block()
+        if blk.isValid():
+          ud = blk.userData()
+          if isinstance(ud, _LogBlockData) and ud.path is not None:
+            target = ud.path
+
+      menu = QMenu(self)
+      has_path = target is not None
+      has_sel = self.textCursor().hasSelection()
+      has_text = not self.document().isEmpty()
+
+      act_open_file = QAction(self._win.t("menu_log_open_file"), menu)
+      act_open_file.setEnabled(has_path)
+      if target is not None:
+        act_open_file.triggered.connect(
+            lambda _checked=False, p=target: self._win._open_file_for_path(p)
+        )
+      menu.addAction(act_open_file)
+
+      act_open_dir = QAction(self._win.t("menu_open_folder"), menu)
+      act_open_dir.setEnabled(has_path)
+      if target is not None:
+        act_open_dir.triggered.connect(
+            lambda _checked=False, p=target: self._win._open_folder_for_path(p)
+        )
+      menu.addAction(act_open_dir)
+
+      act_copy_path = QAction(self._win.t("menu_log_copy_path"), menu)
+      act_copy_path.setEnabled(has_path)
+      if target is not None:
+        act_copy_path.triggered.connect(
+            lambda _checked=False, p=target: self._copy_path(p)
+        )
+      menu.addAction(act_copy_path)
+
+      menu.addSeparator()
+
+      act_copy = QAction(self._win.t("menu_text_copy"), menu)
+      act_copy.setEnabled(has_sel)
+      act_copy.triggered.connect(self.copy)
+      menu.addAction(act_copy)
+
+      act_sel_all = QAction(self._win.t("menu_text_select_all"), menu)
+      act_sel_all.setEnabled(has_text)
+      act_sel_all.triggered.connect(self.selectAll)
+      menu.addAction(act_sel_all)
+
+      menu.addSeparator()
+
+      act_clear = QAction(self._win.t("menu_log_clear"), menu)
+      act_clear.setEnabled(has_text)
+      act_clear.triggered.connect(self.clear)
+      menu.addAction(act_clear)
+
+      menu.exec(event.globalPos())
+
+    def _copy_path(self, target: Path):
+      cb = QApplication.clipboard()
+      if cb is not None:
+        cb.setText(str(target))
 
 
   class _MarqueeOverlayWidget(QWidget):
@@ -403,10 +703,20 @@ if not _IS_WORKER_PROCESS:
       self._percent: float = 0.0
       self._label_text: str | None = None
       self._font_family: str = "Microsoft JhengHei UI"
+      self._cached_font: QFont | None = None
+      self._cached_fm: QFontMetrics | None = None
+      self._rebuild_font_cache()
+
+    def _rebuild_font_cache(self):
+      f = QFont(self._font_family, 9)
+      f.setBold(True)
+      self._cached_font = f
+      self._cached_fm = QFontMetrics(f)
 
     def set_font_family(self, family: str):
       if family != self._font_family:
         self._font_family = family
+        self._rebuild_font_cache()
         self.update()
 
     def set_progress(self, percent: float | int, label_text: str | None = None):
@@ -440,9 +750,10 @@ if not _IS_WORKER_PROCESS:
         painter.setPen(QColor("#bcbcbc"))
         painter.drawRect(r.adjusted(0, 0, -1, -1))
 
-        font = QFont(self._font_family, 9)
-        font.setBold(True)
-        painter.setFont(font)
+        if self._cached_font is None or self._cached_fm is None:
+          self._rebuild_font_cache()
+        assert self._cached_font is not None and self._cached_fm is not None
+        painter.setFont(self._cached_font)
         painter.setPen(QColor("#111111"))
         text = (
             self._label_text
@@ -450,7 +761,7 @@ if not _IS_WORKER_PROCESS:
             else f"{int(round(self._percent))}%"
         )
         avail_w = max(16, r.width() - 8)
-        elided = QFontMetrics(font).elidedText(
+        elided = self._cached_fm.elidedText(
             text, Qt.TextElideMode.ElideRight, avail_w
         )
         painter.drawText(r, Qt.AlignmentFlag.AlignCenter, elided)
@@ -926,6 +1237,7 @@ if not _IS_WORKER_PROCESS:
       self._badge_font: QFont | None = None
       self._name_fm: QFontMetrics | None = None
       self._info_fm: QFontMetrics | None = None
+      self._prog_fm: QFontMetrics | None = None
       self._badge_fm: QFontMetrics | None = None
       self._name_h: int = 18
       self._info_h: int = 16
@@ -953,6 +1265,7 @@ if not _IS_WORKER_PROCESS:
       bf.setBold(True)
       nfm = QFontMetrics(nf)
       ifm = QFontMetrics(inf)
+      pfm = QFontMetrics(pf)
       bfm = QFontMetrics(bf)
       self._name_font = nf
       self._info_font = inf
@@ -960,6 +1273,7 @@ if not _IS_WORKER_PROCESS:
       self._badge_font = bf
       self._name_fm = nfm
       self._info_fm = ifm
+      self._prog_fm = pfm
       self._badge_fm = bfm
       self._name_h = nfm.height() + 2
       self._info_h = ifm.height() + 2
@@ -1160,14 +1474,24 @@ if not _IS_WORKER_PROCESS:
               fps_txt = "-- FPS"
             else:
               fv = max(0.0, float(item.progress_fps))
-              fps_txt = f"{fv:.2f} FPS" if fv < 0.1 else f"{fv:.1f} FPS"
+              cur_s = f"{fv:.2f}" if fv < 0.1 else f"{fv:.1f}"
+              if item.progress_avg_fps is not None:
+                afv = max(0.0, float(item.progress_avg_fps))
+                avg_s = f"{afv:.2f}" if afv < 0.1 else f"{afv:.1f}"
+                avg_lbl = self._win.t("prog_avg_fps_short")
+                fps_txt = f"{cur_s} / {avg_lbl}{avg_s} FPS"
+              else:
+                fps_txt = f"{cur_s} FPS"
             bar_text = f"{disp_pct}% | {fps_txt}"
           painter.setPen(QColor("#bcbcbc"))
           painter.drawRect(bar_rect.adjusted(0, 0, -1, -1))
-          assert self._prog_font is not None
+          assert self._prog_font is not None and self._prog_fm is not None
           painter.setFont(self._prog_font)
           painter.setPen(QColor("#111111"))
-          painter.drawText(bar_rect, Qt.AlignmentFlag.AlignCenter, bar_text)
+          elided_bar = self._prog_fm.elidedText(
+              bar_text, Qt.TextElideMode.ElideRight, max(24, bar_rect.width() - 6)
+          )
+          painter.drawText(bar_rect, Qt.AlignmentFlag.AlignCenter, elided_bar)
         else:
           painter.setFont(info_font)
           painter.setPen(QColor("#e8f2fc" if is_selected else info_fg_hex))
@@ -1304,6 +1628,7 @@ if not _IS_WORKER_PROCESS:
       self._drag_target_slot: int | None = None
       self._drag_target_gid: int | None = None
       self._drag_action: str = "normal"
+      self._drag_insert_above_stop: bool = False
       self._drop_line_y: int | None = None
       self._drop_line_color = QColor("#0078d7")
       self._drop_line_h = 2
@@ -1338,6 +1663,7 @@ if not _IS_WORKER_PROCESS:
       self._drag_target_slot = None
       self._drag_target_gid = None
       self._drag_action = "normal"
+      self._drag_insert_above_stop = False
       self._drop_line_y = None
       self._stop_drag_pending = False
       self._stop_drag_active = False
@@ -1421,9 +1747,32 @@ if not _IS_WORKER_PROCESS:
         raw_slot = 0 if y <= 0 else n
       target_slot = max(min_slot, min(n, raw_slot))
 
+      stop_id = self._win._stop_marker_after_id
+      stop_row = (
+          self._win._find_queue_index_by_id(stop_id)
+          if stop_id is not None
+          else None
+      )
+      insert_above_stop = False
+      if stop_row is not None and target_slot == stop_row + 1:
+        vr_stop = self.visualRect(self.model().index(stop_row, 0))
+        if vr_stop.isValid() and vr_stop.height() > 0:
+          stop_mid_y = vr_stop.bottom() - (QueueItemDelegate.STOP_MARKER_H / 2.0)
+          insert_above_stop = y < stop_mid_y
+      self._drag_insert_above_stop = insert_above_stop
+
       def _slot_to_line_y(slot: int, inside_gid: int | None = None) -> int:
         if n <= 0:
           return 1
+        if (
+            inside_gid is None
+            and insert_above_stop
+            and stop_row is not None
+            and slot == stop_row + 1
+        ):
+          vr_st = self.visualRect(self.model().index(stop_row, 0))
+          if vr_st.isValid() and vr_st.height() > 0:
+            return vr_st.bottom() - QueueItemDelegate.STOP_MARKER_H + 1
         if slot < n:
           vr_s = self.visualRect(self.model().index(slot, 0))
           if vr_s.isValid() and vr_s.height() > 0:
@@ -1871,6 +2220,7 @@ if not _IS_WORKER_PROCESS:
           target_slot = self._drag_target_slot
           target_gid = self._drag_target_gid
           action = self._drag_action
+          insert_above_stop = self._drag_insert_above_stop
           had_locked = self._drag_had_locked
           self.cancel_drag()
 
@@ -1890,6 +2240,7 @@ if not _IS_WORKER_PROCESS:
                   had_locked=had_locked,
                   drag_action=action,
                   target_gid=target_gid,
+                  insert_above_stop=insert_above_stop,
               )
           elif was_blocked:
             self._win.log(self._win.t("log_cannot_drag_locked"))
@@ -1909,7 +2260,7 @@ if not _IS_WORKER_PROCESS:
         if self._hit_stop_divider(pos):
           self.cancel_drag()
           if self._win.is_running and not self._win.stop_event.is_set():
-            self._win.stop_conversion()
+            self._win.stop_conversion(global_pos=_event_global_pos(event))
           event.accept()
           return
         gid = self._hit_merge_border_or_badge(pos)
@@ -2194,79 +2545,6 @@ if not _IS_WORKER_PROCESS:
           "notify_label": self.combo_notify.currentText(),
           "show_internal_params": bool(self.chk_show_internal.isChecked()),
       }
-
-
-  class StopConversionDialog(QDialog):
-    """中斷轉檔選擇視窗：可選「立即中斷」、「目前轉檔後中斷」（或已排程時「取消排程中斷」）"""
-
-    def __init__(
-        self,
-        window: "WebPConverterQtWindow",
-        active_count: int = 1,
-        already_scheduled: bool = False,
-    ):
-      super().__init__(window)
-      self.choice: str | None = None
-      self.setWindowTitle(window.t("dlg_stop_title"))
-      self.setModal(True)
-      self.setMinimumWidth(420)
-
-      root_lay = QVBoxLayout(self)
-      root_lay.setContentsMargins(12, 12, 12, 12)
-      root_lay.setSpacing(8)
-
-      cnt = max(1, int(active_count))
-      if already_scheduled:
-        msg = window.t("dlg_stop_scheduled_prompt", count=cnt)
-      else:
-        msg = window.t("dlg_stop_prompt", count=cnt)
-
-      lbl_msg = QLabel(msg)
-      mfont = QFont(window.ui_font_family, 9)
-      mfont.setBold(True)
-      lbl_msg.setFont(mfont)
-      lbl_msg.setWordWrap(True)
-      root_lay.addWidget(lbl_msg)
-
-      if not already_scheduled:
-        lbl_hint = QLabel(window.t("dlg_stop_hint"))
-        lbl_hint.setStyleSheet("color: #555555;")
-        lbl_hint.setFont(QFont(window.ui_font_family, 8))
-        lbl_hint.setWordWrap(True)
-        root_lay.addWidget(lbl_hint)
-
-      btn_row = QHBoxLayout()
-      btn_row.setSpacing(6)
-      btn_row.addStretch(1)
-
-      btn_now = QPushButton(window.t("btn_stop_now"))
-      btn_now.setMinimumWidth(92)
-      btn_now.clicked.connect(lambda: self._pick("immediate"))
-      btn_row.addWidget(btn_now)
-
-      if already_scheduled:
-        btn_alt = QPushButton(window.t("btn_cancel_stop_after"))
-        btn_alt.setMinimumWidth(140)
-        btn_alt.setDefault(True)
-        btn_alt.clicked.connect(lambda: self._pick("cancel_scheduled"))
-        btn_row.addWidget(btn_alt)
-        btn_cancel = QPushButton(window.t("dlg_stop_close"))
-      else:
-        btn_alt = QPushButton(window.t("btn_stop_after_current"))
-        btn_alt.setMinimumWidth(120)
-        btn_alt.setDefault(True)
-        btn_alt.clicked.connect(lambda: self._pick("after_current"))
-        btn_row.addWidget(btn_alt)
-        btn_cancel = QPushButton(window.t("dlg_pref_cancel"))
-
-      btn_cancel.setMinimumWidth(74)
-      btn_cancel.clicked.connect(self.reject)
-      btn_row.addWidget(btn_cancel)
-      root_lay.addLayout(btn_row)
-
-    def _pick(self, action: str):
-      self.choice = action
-      self.accept()
 
 
   class MergeGroupDialog(QDialog):
@@ -2646,6 +2924,8 @@ if not _IS_WORKER_PROCESS:
       self.enable_preview = bool(self.config.get("enable_preview", True))
       self._user_enable_preview = self.enable_preview
       self._preview_forced_off = False
+      self._preview_pane_collapsed = False
+      self._saved_preview_pane_width: int = 380
       self.exact_preview_size = bool(
           self.config.get("exact_preview_size", False)
       )
@@ -2671,11 +2951,12 @@ if not _IS_WORKER_PROCESS:
       self._mp_pool_lock = threading.Lock()
       self._mp_prewarm_gen = 0
 
-      self._item_live_progress: dict[int, tuple[float, float | None]] = {}
+      self._item_live_progress: dict[int, tuple[float, float | None, float | None]] = {}
       self._dirty_progress_ids: set[int] = set()
       self._progress_flush_scheduled = False
       self._batch_active = False
       self._stop_after_current = False
+      self._stop_expanded = False
       self._stop_marker_after_id: int | None = None
       self._batch_stop_allowed_ids: set[int] | None = None
       self._batch_generation = 0
@@ -2838,24 +3119,31 @@ if not _IS_WORKER_PROCESS:
       self._freeze_watchdog_timer.setInterval(2000)
       self._freeze_watchdog_timer.timeout.connect(self._tick_freeze_watchdog)
 
+      # 先套用統一字型再建構介面元件，避免建完後觸發全視窗 ApplicationFontChange 二次佈局重算
+      init_font = QFont(self.ui_font_family, 9)
+      app_inst = QApplication.instance()
+      if app_inst is not None:
+        app_inst.setFont(init_font)
+      self.setFont(init_font)
       self._build_ui()
       self._marquee_overlay = _MarqueeOverlayWidget(self)
-      app_inst = QApplication.instance()
       if app_inst is not None:
         app_inst.installEventFilter(self)
       self._apply_unified_font()
       self._restore_window_geometry()
       self._apply_splitter_initial_width()
+      self._sync_preview_pane_visibility(initial=True)
 
       # 啟動常駐待機預覽單執行緒
       threading.Thread(target=self._selection_preview_worker, daemon=True).start()
 
-      # 視窗現身後背景還原未完成清單、預載 PyAV、偵測硬體編碼器與預熱子行程池
+      # 視窗現身後錯峰執行背景作業：已有硬體快取時延後 PyAV 載入、硬體複驗與子行程池預熱，不搶佔首繪資源
       self._autoload_pending = True
       QTimer.singleShot(10, self._start_autoload_queue_async)
+      hw_probe_delay_ms = 1500 if self._hw_cache_loaded else 60
+      QTimer.singleShot(hw_probe_delay_ms, self._start_hw_encoder_probe)
       if self._hw_cache_loaded and self.saved_concurrency > 1:
-        QTimer.singleShot(150, self._start_initial_mp_prewarm)
-      QTimer.singleShot(60, self._start_hw_encoder_probe)
+        QTimer.singleShot(2200, self._start_initial_mp_prewarm)
 
     # ----------------- 基礎輔助：翻譯、主執行緒排程、字型、設定檔 -----------------
     def t(self, key: str, **kwargs) -> str:
@@ -2897,8 +3185,12 @@ if not _IS_WORKER_PROCESS:
       f = QFont(self.ui_font_family, 9)
       app = QApplication.instance()
       if app is not None:
-        app.setFont(f)
-      self.setFont(f)
+        cur_af = app.font()
+        if cur_af.family() != self.ui_font_family or cur_af.pointSize() != 9:
+          app.setFont(f)
+      cur_sf = self.font()
+      if cur_sf.family() != self.ui_font_family or cur_sf.pointSize() != 9:
+        self.setFont(f)
       if hasattr(self, "progress"):
         self.progress.set_font_family(self.ui_font_family)
       if hasattr(self, "preview_canvas"):
@@ -2921,6 +3213,10 @@ if not _IS_WORKER_PROCESS:
         bf.setBold(True)
         self.btn_start_pause.setFont(bf)
         self.btn_stop.setFont(bf)
+        if hasattr(self, "_btn_stop_sub"):
+          self._btn_stop_sub.setFont(bf)
+        if hasattr(self, "_stop_menu"):
+          self._stop_menu.setFont(bf)
       if sync_metrics and hasattr(self, "left_panel"):
         self._sync_left_panel_metrics()
 
@@ -2960,6 +3256,8 @@ if not _IS_WORKER_PROCESS:
           )
       target_w = max(540, min(640, row_hint_w + 4))
       self.left_panel.setFixedWidth(target_w)
+      if self._preview_pane_collapsed:
+        self.setMinimumWidth(max(720, target_w + 180 + 24))
 
     def _restore_window_geometry(self):
       parsed = _parse_geometry_str(self.config.get("geometry"))
@@ -2986,6 +3284,60 @@ if not _IS_WORKER_PROCESS:
         rem = max(220, self.width() - lw - 24 - self.saved_queue_width)
         self.right_splitter.setSizes([self.saved_queue_width, rem])
 
+    def _sync_preview_pane_visibility(self, initial: bool = False):
+      """依預覽啟用狀態自動收合／展開右欄預覽區（方式 B：主視窗向右縮窄／展開；僅在取消勾選預覽或多檔並行強制關閉時收合）"""
+      if not hasattr(self, "preview_group") or not hasattr(self, "right_splitter"):
+        return
+      should_collapse = bool(self._preview_forced_off or not self.enable_preview)
+      if should_collapse == self._preview_pane_collapsed and not initial:
+        return
+
+      lw = self.left_panel.width() if hasattr(self, "left_panel") else 540
+      min_collapsed_w = max(720, lw + 180 + 24)
+      handle_w = max(0, int(self.right_splitter.handleWidth()))
+
+      if should_collapse:
+        if not self._preview_pane_collapsed:
+          cur_w = self.width()
+          if initial:
+            prev_w = max(200, cur_w - lw - 24 - self.saved_queue_width)
+          else:
+            sizes = self.right_splitter.sizes()
+            p_w = sizes[1] if len(sizes) >= 2 else self.preview_group.width()
+            prev_w = max(200, int(p_w) + handle_w)
+          self._saved_preview_pane_width = prev_w
+          self._preview_pane_collapsed = True
+          self.preview_group.hide()
+          self.setMinimumWidth(min_collapsed_w)
+          if not self.isMaximized() and not self.isMinimized():
+            new_w = max(min_collapsed_w, cur_w - prev_w)
+            self.resize(new_w, self.height())
+      else:
+        if not self._preview_pane_collapsed:
+          return
+        cur_q_w = max(
+            180,
+            self.queue_group.width() if self.queue_group.width() >= 140 else self.saved_queue_width,
+        )
+        prev_w = max(200, int(self._saved_preview_pane_width))
+        self._preview_pane_collapsed = False
+        self.preview_group.show()
+        self.setMinimumWidth(MIN_WINDOW_WIDTH)
+        if not self.isMaximized() and not self.isMinimized():
+          target_w = max(MIN_WINDOW_WIDTH, self.width() + prev_w)
+          screen = self.screen() or QApplication.primaryScreen()
+          avail = screen.availableGeometry() if screen is not None else None
+          if avail is not None and avail.width() >= MIN_WINDOW_WIDTH:
+            target_w = min(target_w, avail.width())
+          self.resize(target_w, self.height())
+          if avail is not None and avail.width() > 200:
+            fg = self.frameGeometry()
+            if fg.right() > avail.right():
+              shift_x = fg.right() - avail.right()
+              new_x = max(avail.left(), self.x() - shift_x)
+              self.move(new_x, self.y())
+        self.right_splitter.setSizes([cur_q_w, max(200, prev_w - handle_w)])
+
     def _load_config(self) -> dict:
       try:
         if self.config_path.exists():
@@ -3002,8 +3354,23 @@ if not _IS_WORKER_PROCESS:
         geom = self.config.get("geometry", DEFAULT_GEOMETRY)
         queue_width = self.saved_queue_width
         if not self.isMinimized():
-          g = self.geometry()
-          geom = _format_geometry_str(g.width(), g.height(), g.x(), g.y())
+          if self.isMaximized():
+            ng = self.normalGeometry()
+            if ng.isValid() and ng.width() >= 200 and ng.height() >= 200:
+              save_w = (
+                  max(MIN_WINDOW_WIDTH, ng.width() + self._saved_preview_pane_width)
+                  if (self._preview_pane_collapsed and ng.width() < MIN_WINDOW_WIDTH)
+                  else ng.width()
+              )
+              geom = _format_geometry_str(save_w, ng.height(), ng.x(), ng.y())
+          else:
+            g = self.geometry()
+            save_w = (
+                max(MIN_WINDOW_WIDTH, g.width() + self._saved_preview_pane_width)
+                if self._preview_pane_collapsed
+                else g.width()
+            )
+            geom = _format_geometry_str(save_w, g.height(), g.x(), g.y())
           qw = self.queue_group.width()
           if qw >= 140:
             queue_width = qw
@@ -3454,14 +3821,19 @@ if not _IS_WORKER_PROCESS:
       self.btn_stop = QPushButton(self.t("btn_stop"))
       self.btn_stop.setFixedHeight(34)
       self.btn_stop.setEnabled(False)
-      self.btn_stop.clicked.connect(self.stop_conversion)
+      self.btn_stop.clicked.connect(self.on_stop_button_click)
+      self._btn_stop_sub = QPushButton(self)
+      self._btn_stop_sub.setFixedHeight(34)
+      self._btn_stop_sub.hide()
+      self._btn_stop_sub.clicked.connect(self._on_stop_sub_click)
+      self._stop_menu = QMenu(self.btn_stop)
+      self._stop_menu.aboutToShow.connect(self._populate_stop_menu)
       row_act.addWidget(self.btn_start_pause, 3)
       row_act.addWidget(self.btn_stop, 2)
       left_lay.addLayout(row_act)
 
       # 14. 執行紀錄區
-      self.log_box = QPlainTextEdit()
-      self.log_box.setReadOnly(True)
+      self.log_box = LogViewerWidget(self)
       left_lay.addWidget(self.log_box, 1)
 
       # ================= 中欄：待轉檔清單 =================
@@ -3770,11 +4142,7 @@ if not _IS_WORKER_PROCESS:
         self.btn_preferences.setText(self.t("btn_preferences"))
         self.lbl_overall_prog.setText(self.t("lbl_overall_prog"))
 
-        self.btn_stop.setText(
-            self.t("btn_stop_scheduled")
-            if (self.is_running and self._stop_after_current)
-            else self.t("btn_stop")
-        )
+        self._collapse_stop_options()
         if self.is_running:
           self.btn_start_pause.setText(
               self.t("btn_pause" if self.resume_event.is_set() else "btn_resume")
@@ -4002,6 +4370,7 @@ if not _IS_WORKER_PROCESS:
       self._user_enable_preview = self.enable_preview
       self.chk_exact_preview.setEnabled(self.enable_preview)
       self.chk_upscale_preview.setEnabled(self.enable_preview)
+      self._sync_preview_pane_visibility()
       if self.is_running:
         st = self.t("state_on" if self.enable_preview else "state_off")
         self.log(self.t("log_toggle_preview", status=st))
@@ -4193,11 +4562,14 @@ if not _IS_WORKER_PROCESS:
 
       threading.Thread(target=_prewarm_worker, daemon=True).start()
 
-    def log(self, message: str):
+    def log(
+        self,
+        message: str,
+        level: str | None = None,
+        path: Path | str | None = None,
+    ):
       def _append():
-        self.log_box.appendPlainText(message)
-        sb = self.log_box.verticalScrollBar()
-        sb.setValue(sb.maximum())
+        self.log_box.append_entry(message, level=level, path=path)
 
       self._call_ui(_append)
 
@@ -4263,6 +4635,7 @@ if not _IS_WORKER_PROCESS:
           btn_en = not self.stop_event.is_set()
           self.btn_start_pause.setEnabled(btn_en)
           self.btn_start_pause.setText(pause_txt)
+          self._collapse_stop_options()
           self.btn_stop.setEnabled(btn_en)
           self.btn_stop.setText(
               self.t("btn_stop_scheduled")
@@ -4283,6 +4656,7 @@ if not _IS_WORKER_PROCESS:
             self.chk_preview.setEnabled(True)
             self.chk_exact_preview.setEnabled(self.enable_preview)
             self.chk_upscale_preview.setEnabled(self.enable_preview)
+          self._sync_preview_pane_visibility()
           self._arm_freeze_watchdog()
         else:
           if self._preview_forced_off:
@@ -4296,6 +4670,8 @@ if not _IS_WORKER_PROCESS:
           self.chk_preview.setEnabled(True)
           self.chk_exact_preview.setEnabled(self.enable_preview)
           self.chk_upscale_preview.setEnabled(self.enable_preview)
+          self._sync_preview_pane_visibility()
+          self._collapse_stop_options()
           self.btn_start_pause.setEnabled(True)
           self.btn_start_pause.setText(self.t("btn_start"))
           self.btn_stop.setEnabled(False)
@@ -4921,18 +5297,26 @@ if not _IS_WORKER_PROCESS:
       etype = event.type()
 
       if etype == QEvent.Type.WindowDeactivate and obj is self:
+        if self._stop_expanded:
+          self._collapse_stop_options()
         if self._marquee_pending or self._marquee_active:
           self._cancel_marquee_selection(restore_prev=False)
         return False
 
+      if etype == QEvent.Type.Resize and obj is self and self._stop_expanded:
+        self._collapse_stop_options()
+        return False
+
       if etype == QEvent.Type.KeyPress:
-        if (
-            event.key() == Qt.Key.Key_Escape
-            and (self._marquee_pending or self._marquee_active)
-        ):
-          self._cancel_marquee_selection(restore_prev=True)
-          event.accept()
-          return True
+        if event.key() == Qt.Key.Key_Escape:
+          if self._stop_expanded:
+            self._collapse_stop_options()
+            event.accept()
+            return True
+          if self._marquee_pending or self._marquee_active:
+            self._cancel_marquee_selection(restore_prev=True)
+            event.accept()
+            return True
         return False
 
       if etype == QEvent.Type.Wheel and self._marquee_active:
@@ -4981,6 +5365,12 @@ if not _IS_WORKER_PROCESS:
         return False
 
       if etype == QEvent.Type.MouseButtonPress:
+        if self._stop_expanded and isinstance(obj, QWidget) and obj.window() is self:
+          if not (
+              self._is_widget_inside(obj, self.btn_stop)
+              or self._is_widget_inside(obj, self._btn_stop_sub)
+          ):
+            self._collapse_stop_options()
         if (
             event.button() != Qt.MouseButton.LeftButton
             or not isinstance(obj, QWidget)
@@ -5063,7 +5453,7 @@ if not _IS_WORKER_PROCESS:
         if self._batch_active and not self.stop_event.is_set():
           if it.status != "pending" or it.item_id in self._batch_current_item_ids:
             return False
-          return any(t[0] == it.item_id for t in self._batch_tasks)
+          return True
       return it.status in ("pending", "failed", "skipped")
 
     def _is_queue_item_removable(self, idx: int) -> bool:
@@ -5081,7 +5471,6 @@ if not _IS_WORKER_PROCESS:
       n = len(self.queue_items)
       with self._batch_lock:
         batch_active = self._batch_active and not self.stop_event.is_set()
-        queued_ids = {t[0] for t in self._batch_tasks} if batch_active else set()
         current_ids = set(self._batch_current_item_ids) if batch_active else set()
       last_locked = -1
       for i in range(n):
@@ -5092,7 +5481,6 @@ if not _IS_WORKER_PROCESS:
           is_mov = (
               it.status == "pending"
               and it.item_id not in current_ids
-              and it.item_id in queued_ids
           )
         else:
           is_mov = it.status in ("pending", "failed", "skipped")
@@ -5190,12 +5578,7 @@ if not _IS_WORKER_PROCESS:
 
       menu.exec(self.queue_view.viewport().mapToGlobal(pos))
 
-    def open_selected_file_folder(self):
-      selected = self._get_selected_file_indices()
-      if not selected:
-        return
-      target = self.queue_items[selected[0]].path
-
+    def _open_folder_for_path(self, target: Path):
       def _worker():
         try:
           ensure_path_ready_for_io(
@@ -5224,9 +5607,25 @@ if not _IS_WORKER_PROCESS:
               subprocess.Popen(["open", "-R", str(target)])
             elif target.parent.exists():
               subprocess.Popen(["open", str(target.parent)])
+            else:
+              self._call_ui(
+                  lambda t_p=target: QMessageBox.warning(
+                      self,
+                      self.t("dlg_title_info"),
+                      self.t("msg_not_found_path", target=t_p),
+                  )
+              )
           else:
             if target.parent.exists():
               subprocess.Popen(["xdg-open", str(target.parent)])
+            else:
+              self._call_ui(
+                  lambda t_p=target: QMessageBox.warning(
+                      self,
+                      self.t("dlg_title_info"),
+                      self.t("msg_not_found_path", target=t_p),
+                  )
+              )
         except Exception as e:
           err_msg = str(e)
           self._call_ui(
@@ -5238,6 +5637,50 @@ if not _IS_WORKER_PROCESS:
           )
 
       threading.Thread(target=_worker, daemon=True).start()
+
+    def _open_file_for_path(self, target: Path):
+      def _worker():
+        try:
+          ensure_path_ready_for_io(
+              target,
+              require_file=True,
+              cancel_check=lambda: self._closing,
+              on_waking=lambda drv: self.log(self.t("log_waking_drive", drive=drv)),
+          )
+          if self._closing:
+            return
+          if not target.exists():
+            self._call_ui(
+                lambda t_p=target: QMessageBox.warning(
+                    self,
+                    self.t("dlg_title_info"),
+                    self.t("msg_not_found_path", target=t_p),
+                )
+            )
+            return
+          if sys.platform == "win32":
+            os.startfile(str(target.resolve()))
+          elif sys.platform == "darwin":
+            subprocess.Popen(["open", str(target)])
+          else:
+            subprocess.Popen(["xdg-open", str(target)])
+        except Exception as e:
+          err_msg = str(e)
+          self._call_ui(
+              lambda em=err_msg: QMessageBox.critical(
+                  self,
+                  self.t("dlg_title_error"),
+                  self.t("msg_open_file_err", err=em),
+              )
+          )
+
+      threading.Thread(target=_worker, daemon=True).start()
+
+    def open_selected_file_folder(self):
+      selected = self._get_selected_file_indices()
+      if not selected:
+        return
+      self._open_folder_for_path(self.queue_items[selected[0]].path)
 
     def copy_selected_paths(self):
       selected = self._get_selected_file_indices()
@@ -5302,6 +5745,7 @@ if not _IS_WORKER_PROCESS:
         self.queue_items[i].status = "pending"
         self.queue_items[i].progress_pct = -1.0
         self.queue_items[i].progress_fps = None
+        self.queue_items[i].progress_avg_fps = None
       self.queue_model.notify_all_changed()
       self._update_queue_header()
       self._update_queue_toolbar_states()
@@ -5314,6 +5758,7 @@ if not _IS_WORKER_PROCESS:
         had_locked: bool = False,
         drag_action: str | None = None,
         target_gid: int | None = None,
+        insert_above_stop: bool = False,
     ):
       moved_ids: list[int] = []
       skipped_mid_drag = False
@@ -5345,9 +5790,7 @@ if not _IS_WORKER_PROCESS:
             continue
           st = self.queue_items[idx].status
           if batch_active:
-            is_mov = (
-                st == "pending" and iid not in current_ids and iid in queued_ids
-            )
+            is_mov = st == "pending" and iid not in current_ids
           else:
             is_mov = st in ("pending", "failed", "skipped")
           if is_mov:
@@ -5371,7 +5814,6 @@ if not _IS_WORKER_PROCESS:
             is_mov = (
                 it.status == "pending"
                 and it.item_id not in current_ids
-                and it.item_id in queued_ids
             )
           else:
             is_mov = it.status in ("pending", "failed", "skipped")
@@ -5390,18 +5832,26 @@ if not _IS_WORKER_PROCESS:
         )
 
         moved_ids = [self.queue_items[i].item_id for i in valid_moving]
-        membership_changing = (not batch_active) and (
-            drag_action in ("add_to_group", "remove_from_group")
-        )
-        if new_order == list(range(n)) and not membership_changing:
-          return
-
         old_stop_id = self._stop_marker_after_id
         old_stop_row = (
             self._find_queue_index_by_id(old_stop_id)
             if old_stop_id is not None
             else None
         )
+        stop_crossing = (
+            insert_above_stop
+            and old_stop_id is not None
+            and old_stop_row is not None
+            and clamped_slot == old_stop_row + 1
+            and old_stop_id not in set(moved_ids)
+            and bool(moved_ids)
+        )
+        membership_changing = (not batch_active) and (
+            drag_action in ("add_to_group", "remove_from_group")
+        )
+        if new_order == list(range(n)) and not membership_changing and not stop_crossing:
+          return
+
         if new_order != list(range(n)):
           self.queue_items = [self.queue_items[i] for i in new_order]
           # 若原先錨定的中斷線項目本身被拖走，讓中斷線保留在原本槽位；否則跟隨原錨點
@@ -5413,6 +5863,9 @@ if not _IS_WORKER_PROCESS:
           ):
             kept_row = max(0, min(len(self.queue_items) - 1, old_stop_row))
             self._stop_marker_after_id = self.queue_items[kept_row].item_id
+        if stop_crossing:
+          # 將拖入「中斷線正上方」的最後一筆設為新錨點，使拖入檔案直接落在中斷線上面那一欄
+          self._stop_marker_after_id = moved_ids[-1]
 
         if batch_active:
           self._batch_tasks = deque(
@@ -6048,7 +6501,11 @@ if not _IS_WORKER_PROCESS:
       try:
         items = self._serialize_queue_items(only_unfinished=False)
         self._write_queue_file(Path(save_file), items)
-        self.log(self.t("log_saved_queue", count=len(items), path=save_file))
+        self.log(
+            self.t("log_saved_queue", count=len(items), path=Path(save_file).name),
+            level="success",
+            path=save_file,
+        )
       except Exception as e:
         QMessageBox.critical(
             self, self.t("dlg_title_error"), self.t("msg_save_queue_err", err=e)
@@ -6273,8 +6730,10 @@ if not _IS_WORKER_PROCESS:
                 "log_loaded_queue",
                 count=loaded_cnt,
                 miss_note=miss_note,
-                path=load_file,
-            )
+                path=Path(load_file).name,
+            ),
+            level="success",
+            path=load_file,
         )
         if loaded_cnt == 0:
           QMessageBox.warning(
@@ -6716,7 +7175,6 @@ if not _IS_WORKER_PROCESS:
             can_attach = (
                 self._batch_active
                 and not self.stop_event.is_set()
-                and not self._stop_after_current
                 and (
                     not attach_to_running_batch
                     or batch_gen == self._batch_generation
@@ -6754,6 +7212,8 @@ if not _IS_WORKER_PROCESS:
                     keep_aspect=self._batch_keep_aspect,
                     auto_crop=self._batch_auto_crop,
                 )
+              if self._stop_after_current:
+                self._sync_stop_allowed_ids_locked()
               new_pct, new_eta = self._compute_overall_progress_locked(
                   force_eta=True, snap_eta=True
               )
@@ -6942,16 +7402,18 @@ if not _IS_WORKER_PROCESS:
         it.status = status
         if status == "processing":
           with self._batch_lock:
-            pct, fps_v = self._item_live_progress.setdefault(
-                item_id, (-1.0, None)
+            pct, fps_v, avg_fps_v = self._item_live_progress.setdefault(
+                item_id, (-1.0, None, None)
             )
           it.progress_pct = pct
           it.progress_fps = fps_v
+          it.progress_avg_fps = avg_fps_v
           if pct < 0.0 and not self._inline_anim_timer.isActive():
             self._inline_anim_timer.start()
         else:
           it.progress_pct = -1.0
           it.progress_fps = None
+          it.progress_avg_fps = None
         self.queue_model.notify_row_changed(idx)
         self._update_queue_header()
         self._update_remove_btn_state()
@@ -7425,6 +7887,7 @@ if not _IS_WORKER_PROCESS:
         percent: float | int | None = None,
         fps_val: float | None = None,
         completed_work: float | None = None,
+        avg_fps_val: float | None = None,
     ):
       schedule = False
       with self._batch_lock:
@@ -7452,20 +7915,25 @@ if not _IS_WORKER_PROCESS:
             self._batch_active_done_work[item_id] = clamped_w
             work_changed = True
 
-        cur_pct, cur_fps = self._item_live_progress.get(item_id, (-1.0, None))
+        cur_pct, cur_fps, cur_avg_fps = self._item_live_progress.get(
+            item_id, (-1.0, None, None)
+        )
         new_pct = (
             cur_pct
             if percent is None
             else max(-1.0, min(100.0, float(percent)))
         )
         new_fps = cur_fps if fps_val is None else float(fps_val)
+        new_avg_fps = (
+            cur_avg_fps if avg_fps_val is None else float(avg_fps_val)
+        )
         if (
             not work_changed
-            and (new_pct, new_fps) == (cur_pct, cur_fps)
+            and (new_pct, new_fps, new_avg_fps) == (cur_pct, cur_fps, cur_avg_fps)
             and item_id in self._item_live_progress
         ):
           return
-        self._item_live_progress[item_id] = (new_pct, new_fps)
+        self._item_live_progress[item_id] = (new_pct, new_fps, new_avg_fps)
         self._dirty_progress_ids.add(item_id)
         if not self._progress_flush_scheduled:
           self._progress_flush_scheduled = True
@@ -7498,6 +7966,7 @@ if not _IS_WORKER_PROCESS:
           continue
         self.queue_items[idx].progress_pct = snap[0]
         self.queue_items[idx].progress_fps = snap[1]
+        self.queue_items[idx].progress_avg_fps = snap[2]
         self.queue_model.notify_row_changed(idx)
 
       if overall_snap is not None:
@@ -9350,6 +9819,7 @@ if not _IS_WORKER_PROCESS:
           self._batch_pause_started_ts = None
         self._batch_cond.notify_all()
       self._set_stop_marker_after_id(None)
+      self._collapse_stop_options()
       self.btn_start_pause.setEnabled(False)
       self.btn_stop.setEnabled(False)
       self.btn_stop.setText(self.t("btn_stop"))
@@ -9358,6 +9828,7 @@ if not _IS_WORKER_PROCESS:
     def _schedule_stop_after_current(self):
       if not self.is_running or self.stop_event.is_set():
         return
+      self._collapse_stop_options()
       with self._batch_lock:
         if not self._batch_active:
           return
@@ -9383,6 +9854,7 @@ if not _IS_WORKER_PROCESS:
     def _cancel_stop_after_current(self):
       if not self.is_running or self.stop_event.is_set():
         return
+      self._collapse_stop_options()
       with self._batch_lock:
         if not self._stop_after_current:
           return
@@ -9399,27 +9871,97 @@ if not _IS_WORKER_PROCESS:
       self.btn_stop.setText(self.t("btn_stop"))
       self.log(self.t("log_stop_after_current_cancelled"))
 
-    def stop_conversion(self):
+    def _populate_stop_menu(self):
+      self._stop_menu.clear()
+      if not self.is_running or self.stop_event.is_set():
+        return
+      self._stop_menu.setFont(self.btn_stop.font())
+      self._stop_menu.setMinimumWidth(max(140, self.btn_stop.width()))
+      with self._batch_lock:
+        already_scheduled = bool(self._stop_after_current)
+
+      act_now = QAction(f"■ {self.t('btn_stop_now')}", self._stop_menu)
+      act_now.triggered.connect(self._execute_immediate_stop)
+      self._stop_menu.addAction(act_now)
+
+      if already_scheduled:
+        act_alt = QAction(
+            f"▶ {self.t('btn_cancel_stop_after')}", self._stop_menu
+        )
+        act_alt.triggered.connect(self._cancel_stop_after_current)
+      else:
+        act_alt = QAction(
+            f"⏳ {self.t('btn_stop_after_current')}", self._stop_menu
+        )
+        act_alt.triggered.connect(self._schedule_stop_after_current)
+      self._stop_menu.addAction(act_alt)
+
+    def _expand_stop_options(self):
       if not self.is_running or self.stop_event.is_set():
         return
       with self._batch_lock:
         already_scheduled = bool(self._stop_after_current)
-        active_cnt = max(
-            len(self._batch_current_item_ids), self._active_worker_count, 1
+      self._stop_expanded = True
+      self.btn_stop.setText(f"■ {self.t('btn_stop_now')}")
+      sub = self._btn_stop_sub
+      sub.setFont(self.btn_stop.font())
+      if already_scheduled:
+        sub.setText(f"▶ {self.t('btn_cancel_stop_after')}")
+      else:
+        sub.setText(f"⏳ {self.t('btn_stop_after_current')}")
+      btn_pos = self.btn_stop.mapTo(self, QPoint(0, 0))
+      btn_w = self.btn_stop.width()
+      btn_h = self.btn_stop.height()
+      need_w = max(btn_w, sub.sizeHint().width() + 16)
+      sub_x = max(8, btn_pos.x() + btn_w - need_w)
+      sub_y = btn_pos.y() + btn_h + 2
+      sub.setGeometry(sub_x, sub_y, need_w, btn_h)
+      sub.show()
+      sub.raise_()
+
+    def _collapse_stop_options(self):
+      self._stop_expanded = False
+      if hasattr(self, "_btn_stop_sub"):
+        self._btn_stop_sub.hide()
+      if hasattr(self, "btn_stop"):
+        self.btn_stop.setText(
+            self.t("btn_stop_scheduled")
+            if (self.is_running and self._stop_after_current and not self.stop_event.is_set())
+            else self.t("btn_stop")
         )
-      dlg = StopConversionDialog(
-          self, active_count=active_cnt, already_scheduled=already_scheduled
-      )
-      if dlg.exec() != int(QDialog.DialogCode.Accepted) or not dlg.choice:
+
+    def on_stop_button_click(self):
+      if not self.is_running or self.stop_event.is_set():
+        self._collapse_stop_options()
         return
+      if self._stop_expanded:
+        self._collapse_stop_options()
+        self._execute_immediate_stop()
+      else:
+        self._expand_stop_options()
+
+    def _on_stop_sub_click(self):
+      if not self.is_running or self.stop_event.is_set():
+        self._collapse_stop_options()
+        return
+      with self._batch_lock:
+        already_scheduled = bool(self._stop_after_current)
+      self._collapse_stop_options()
+      if already_scheduled:
+        self._cancel_stop_after_current()
+      else:
+        self._schedule_stop_after_current()
+
+    def stop_conversion(self, global_pos: QPoint | None = None):
       if not self.is_running or self.stop_event.is_set():
         return
-      if dlg.choice == "immediate":
-        self._execute_immediate_stop()
-      elif dlg.choice == "after_current":
-        self._schedule_stop_after_current()
-      elif dlg.choice == "cancel_scheduled":
-        self._cancel_stop_after_current()
+      if global_pos is not None:
+        self._collapse_stop_options()
+        self._populate_stop_menu()
+        if not self._stop_menu.isEmpty():
+          self._stop_menu.exec(global_pos)
+      else:
+        self.on_stop_button_click()
 
     def start_conversion(self):
       if self.is_running:
@@ -9446,6 +9988,7 @@ if not _IS_WORKER_PROCESS:
           it.status = "pending"
           it.progress_pct = -1.0
           it.progress_fps = None
+          it.progress_avg_fps = None
         for grp in self.merge_groups.values():
           grp["status"] = "pending"
         self.queue_model.notify_all_changed()
@@ -9616,7 +10159,7 @@ if not _IS_WORKER_PROCESS:
           return
 
       if self.log_box.toPlainText().strip():
-        self.log("\n" + ("─" * 48))
+        self.log("─" * 48, level="sep")
 
       self.progress.reset()
       self.is_running = True
@@ -10145,7 +10688,7 @@ if not _IS_WORKER_PROCESS:
         return
       if failed_ids or any(iid not in part_paths_map for iid in item_ids):
         self._set_merge_group_status(gid, "failed")
-        self.log(self.t("log_merge_skipped_failed", name=out_name))
+        self.log(self.t("log_merge_skipped_failed", name=out_name), level="warn", path=desired_mp4)
         return
 
       ordered_mp4s = [part_paths_map[iid] for iid in item_ids]
@@ -10159,7 +10702,7 @@ if not _IS_WORKER_PROCESS:
         return
       if any(not p.is_file() for p in ordered_mp4s):
         self._set_merge_group_status(gid, "failed")
-        self.log(self.t("log_merge_skipped_failed", name=out_name))
+        self.log(self.t("log_merge_skipped_failed", name=out_name), level="warn", path=desired_mp4)
         return
 
       target_mp4, reserved_key, was_renamed = self._reserve_merge_output_path(
@@ -10167,7 +10710,7 @@ if not _IS_WORKER_PROCESS:
       )
       if target_mp4 is None:
         self._set_merge_group_status(gid, "skipped")
-        self.log(self.t("log_merge_skipped_exists", name=out_name))
+        self.log(self.t("log_merge_skipped_exists", name=out_name), level="warn", path=desired_mp4)
         return
 
       try:
@@ -10175,10 +10718,12 @@ if not _IS_WORKER_PROCESS:
         self.log(
             self.t(
                 "log_merge_start", count=len(ordered_mp4s), name=target_mp4.name
-            )
+            ),
+            level="header",
+            path=target_mp4,
         )
         if was_renamed:
-          self.log(self.t("log_merge_renamed_output", name=target_mp4.name))
+          self.log(self.t("log_merge_renamed_output", name=target_mp4.name), level="detail", path=target_mp4)
         ok = merge_mp4_files_core(
             mp4_paths=ordered_mp4s,
             output_mp4=target_mp4,
@@ -10190,7 +10735,7 @@ if not _IS_WORKER_PROCESS:
             hw_caps=hw_caps,
             lang=self.language,
             stop_event=self.stop_event,
-            on_log=self.log,
+            on_log=lambda msg, p=target_mp4: self.log(msg, path=p),
             audio_mode=audio_mode,
             audio_bitrate_kbps=audio_bitrate_kbps,
             custom_ffmpeg_args=custom_ffmpeg_args,
@@ -10202,7 +10747,11 @@ if not _IS_WORKER_PROCESS:
         self._set_merge_group_status(gid, "done")
         with self._batch_lock:
           self._batch_merged_count += 1
-        self.log(self.t("log_merge_done", path=target_mp4))
+        self.log(
+            self.t("log_merge_done", path=target_mp4.name),
+            level="success",
+            path=target_mp4,
+        )
 
         if group_snap.get("delete_parts"):
           protected: set[str] = {_norm_path_key(target_mp4)}
@@ -10227,7 +10776,11 @@ if not _IS_WORKER_PROCESS:
             self.log(self.t("log_merge_deleted_parts", count=del_cnt))
       except Exception as exc:
         self._set_merge_group_status(gid, "failed")
-        self.log(self.t("log_merge_failed", name=target_mp4.name, err=exc))
+        self.log(
+            self.t("log_merge_failed", name=target_mp4.name, err=exc),
+            level="error",
+            path=target_mp4,
+        )
       finally:
         if reserved_key is not None:
           with self._batch_lock:
@@ -10425,7 +10978,8 @@ if not _IS_WORKER_PROCESS:
                 ffmpeg_note=ff_note,
                 del_status=del_status,
                 prev_status=prev_status,
-            )
+            ),
+            level="header",
         )
 
         effective_workers = min(worker_count, init_total)
@@ -10491,12 +11045,16 @@ if not _IS_WORKER_PROCESS:
                         idx=run_idx,
                         total=cur_total,
                         name=webp_path.name,
-                    )
+                    ),
+                    level="header",
+                    path=webp_path,
                 )
                 self.log(
                     self.t(
-                        "log_drive_wake_timeout", drive=drv_lbl, path=webp_path
-                    )
+                        "log_drive_wake_timeout", drive=drv_lbl, path=webp_path.name
+                    ),
+                    level="warn",
+                    path=webp_path,
                 )
                 continue
               try:
@@ -10511,9 +11069,15 @@ if not _IS_WORKER_PROCESS:
                         idx=run_idx,
                         total=cur_total,
                         name=webp_path.name,
-                    )
+                    ),
+                    level="header",
+                    path=webp_path,
                 )
-                self.log(self.t("log_missing_source", path=webp_path))
+                self.log(
+                    self.t("log_missing_source", path=webp_path.name),
+                    level="error",
+                    path=webp_path,
+                )
                 continue
 
               replace_mp4_mode = (
@@ -10534,11 +11098,15 @@ if not _IS_WORKER_PROCESS:
                         idx=run_idx,
                         total=cur_total,
                         name=webp_path.name,
-                    )
+                    ),
+                    level="header",
+                    path=webp_path,
                 )
                 existing_base = get_default_output_mp4_path(webp_path)
                 self.log(
-                    self.t("log_skipped_exists", name=existing_base.name)
+                    self.t("log_skipped_exists", name=existing_base.name),
+                    level="warn",
+                    path=existing_base,
                 )
                 if existing_base.is_file():
                   item_skipped_existing = existing_base
@@ -10553,10 +11121,16 @@ if not _IS_WORKER_PROCESS:
                       idx=run_idx,
                       total=cur_total,
                       name=webp_path.name,
-                  )
+                  ),
+                  level="header",
+                  path=webp_path,
               )
               if was_renamed:
-                self.log(self.t("log_renamed_output", name=output_mp4.name))
+                self.log(
+                    self.t("log_renamed_output", name=output_mp4.name),
+                    level="detail",
+                    path=output_mp4,
+                )
               elif (
                   webp_path.suffix.lower() == ".mp4"
                   and conflict_policy == "overwrite"
@@ -10564,11 +11138,23 @@ if not _IS_WORKER_PROCESS:
                   and output_mp4.exists()
               ):
                 self.log(
-                    self.t("log_overwrite_mp4_target", name=output_mp4.name)
+                    self.t("log_overwrite_mp4_target", name=output_mp4.name),
+                    level="detail",
+                    path=output_mp4,
                 )
 
               try:
+                item_avg_fps: list[float | None] = [None]
+
+                def _handle_item_metrics(m: dict):
+                  if isinstance(m, dict):
+                    af = m.get("avg_fps")
+                    if isinstance(af, (int, float)) and af > 0:
+                      item_avg_fps[0] = float(af)
+                  self._record_item_perf_metrics(item_id, m)
+
                 def _run_one() -> bool:
+                  item_avg_fps[0] = None
                   child = self._acquire_mp_worker(slot_idx) if use_mp else None
                   if child is not None:
                     w_proc, p_conn = child
@@ -10610,7 +11196,7 @@ if not _IS_WORKER_PROCESS:
                           break
                         k = evt[0]
                         if k == "log":
-                          self.log(evt[1])
+                          self.log(evt[1], path=webp_path)
                         elif k == "actual_work":
                           self._set_item_actual_work(item_id, evt[1])
                         elif k == "progress":
@@ -10619,9 +11205,10 @@ if not _IS_WORKER_PROCESS:
                               percent=evt[1],
                               fps_val=evt[2],
                               completed_work=evt[3],
+                              avg_fps_val=(evt[4] if len(evt) > 4 else None),
                           )
                         elif k == "metrics":
-                          self._record_item_perf_metrics(item_id, evt[1])
+                          _handle_item_metrics(evt[1])
                         elif k == "result":
                           ok_f = bool(evt[1])
                           w_err = evt[2]
@@ -10651,12 +11238,16 @@ if not _IS_WORKER_PROCESS:
                       lang=self.language,
                       resume_event=self.resume_event,
                       stop_event=self.stop_event,
-                      on_log=self.log,
+                      on_log=lambda msg, p=webp_path: self.log(msg, path=p),
                       on_actual_work=lambda w: self._set_item_actual_work(
                           item_id, w
                       ),
-                      on_progress=lambda pct, fps, work: self._report_item_progress(
-                          item_id, percent=pct, fps_val=fps, completed_work=work
+                      on_progress=lambda pct, fps, work, avg_fps=None: self._report_item_progress(
+                          item_id,
+                          percent=pct,
+                          fps_val=fps,
+                          completed_work=work,
+                          avg_fps_val=avg_fps,
                       ),
                       is_preview_enabled=lambda: self.enable_preview and not self._window_minimized,
                       on_claim_preview=lambda nm, sz: self._try_claim_preview(
@@ -10677,9 +11268,7 @@ if not _IS_WORKER_PROCESS:
                       custom_ffmpeg_args=custom_ffmpeg_args,
                       auto_crop=auto_crop,
                       show_internal_params=bool(self.show_internal_params),
-                      on_metrics=lambda m: self._record_item_perf_metrics(
-                          item_id, m
-                      ),
+                      on_metrics=_handle_item_metrics,
                       get_preview_max_size=lambda: self._conv_preview_max_size,
                   )
 
@@ -10712,7 +11301,11 @@ if not _IS_WORKER_PROCESS:
                 if not completed:
                   item_aborted = True
                   self._set_queue_item_status_by_id(item_id, "pending")
-                  self.log(self.t("log_aborted_file", name=output_mp4.name))
+                  self.log(
+                      self.t("log_aborted_file", name=output_mp4.name),
+                      level="warn",
+                      path=webp_path,
+                  )
                   continue
 
                 item_completed = True
@@ -10727,15 +11320,31 @@ if not _IS_WORKER_PROCESS:
                 with self._batch_lock:
                   self._batch_success_count += 1
 
+                avg_fps_suffix = ""
+                if item_avg_fps[0] is not None and item_avg_fps[0] > 0:
+                  af_v = item_avg_fps[0]
+                  af_str = f"{af_v:.2f}" if af_v < 0.1 else f"{af_v:.1f}"
+                  avg_fps_suffix = self.t("log_avg_fps_note", fps=af_str)
+
                 if self.delete_after_convert:
                   if _is_same_file_path(webp_path, output_mp4):
-                    self.log(self.t("log_done_file", path=output_mp4))
                     self.log(
-                        self.t("log_delete_skip_same_file", name=webp_path.name)
+                        f"{self.t('log_done_file', path=output_mp4.name)}{avg_fps_suffix}",
+                        level="success",
+                        path=output_mp4,
+                    )
+                    self.log(
+                        self.t("log_delete_skip_same_file", name=webp_path.name),
+                        level="detail",
+                        path=webp_path,
                     )
                   else:
                     if not used_staging:
-                      self.log(self.t("log_done_file", path=output_mp4))
+                      self.log(
+                          f"{self.t('log_done_file', path=output_mp4.name)}{avg_fps_suffix}",
+                          level="success",
+                          path=output_mp4,
+                      )
                     del_ok = False
                     try:
                       d_mode, d_reason = delete_source_file(
@@ -10744,7 +11353,9 @@ if not _IS_WORKER_PROCESS:
                       del_ok = True
                       if d_mode == "direct":
                         self.log(
-                            self.t("log_deleted_source", name=webp_path.name)
+                            self.t("log_deleted_source", name=webp_path.name),
+                            level="detail",
+                            path=webp_path,
                         )
                       elif d_mode == "permanent":
                         self.log(
@@ -10752,17 +11363,23 @@ if not _IS_WORKER_PROCESS:
                                 "log_deleted_source_virtual",
                                 name=webp_path.name,
                                 reason=d_reason,
-                            )
+                            ),
+                            level="detail",
+                            path=webp_path,
                         )
                       else:
                         self.log(
                             self.t(
                                 "log_deleted_source_recycle", name=webp_path.name
-                            )
+                            ),
+                            level="detail",
+                            path=webp_path,
                         )
                     except OSError as e:
                       self.log(
-                          self.t("log_delete_warn", name=webp_path.name, err=e)
+                          self.t("log_delete_warn", name=webp_path.name, err=e),
+                          level="warn",
+                          path=webp_path,
                       )
 
                     if del_ok and is_mp4_src and conflict_policy == "overwrite":
@@ -10770,8 +11387,11 @@ if not _IS_WORKER_PROCESS:
                         os.replace(output_mp4, webp_path)
                         item_output_mp4 = webp_path
                         item_replaced_source = True
+                        rename_suffix = avg_fps_suffix if used_staging else ""
                         self.log(
-                            self.t("log_renamed_back_source", path=webp_path)
+                            f"{self.t('log_renamed_back_source', path=webp_path.name)}{rename_suffix}",
+                            level="success",
+                            path=webp_path,
                         )
                       except OSError as e:
                         self.log(
@@ -10779,12 +11399,22 @@ if not _IS_WORKER_PROCESS:
                                 "log_rename_back_warn",
                                 name=webp_path.name,
                                 err=e,
-                            )
+                            ),
+                            level="warn",
+                            path=webp_path,
                         )
                         if used_staging:
-                          self.log(self.t("log_done_file", path=output_mp4))
+                          self.log(
+                              f"{self.t('log_done_file', path=output_mp4.name)}{avg_fps_suffix}",
+                              level="success",
+                              path=output_mp4,
+                          )
                     elif used_staging:
-                      self.log(self.t("log_done_file", path=output_mp4))
+                      self.log(
+                          f"{self.t('log_done_file', path=output_mp4.name)}{avg_fps_suffix}",
+                          level="success",
+                          path=output_mp4,
+                      )
                 else:
                   if used_staging:
                     with self._batch_lock:
@@ -10798,10 +11428,18 @@ if not _IS_WORKER_PROCESS:
                         item_output_mp4 = default_out
                       except OSError:
                         pass
-                  self.log(self.t("log_done_file", path=item_output_mp4))
+                  self.log(
+                      f"{self.t('log_done_file', path=item_output_mp4.name)}{avg_fps_suffix}",
+                      level="success",
+                      path=item_output_mp4,
+                  )
               except Exception as e:
                 self._set_queue_item_status_by_id(item_id, "failed")
-                self.log(self.t("log_convert_err", err=e))
+                self.log(
+                    self.t("log_convert_err", err=e),
+                    level="error",
+                    path=webp_path,
+                )
             finally:
               overall_snap: tuple[float, float | None] | None = None
               ready_merge_snap: dict | None = None
